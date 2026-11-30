@@ -1,12 +1,17 @@
-//! VRAM-derived longform slice length for nemotron-transcribe.
+//! Longform slice length for nemotron-transcribe: a 30 s quality cap narrowed
+//! further by detected device memory where memory is the binding constraint.
 //!
 //! The PE encoder runs full (bidirectional) flash attention over every mel
 //! frame of a slice, so its graph scratch grows ~linearly with slice length:
 //! measured on the discrete card at 1.70 GiB for 11 s (`jfk`) and 13.6 GiB for
-//! 88 s. A fixed slice length therefore either wastes a large card or cannot
-//! be admitted on a small one. This module derives the largest safe slice from
-//! the detected device memory instead, so the same code admits GPU inference
-//! on a 10 GB, 12 GB, or 16 GB card (and a larger card gets longer slices).
+//! 88 s. The memory-derived bound therefore still matters on 10/12/16 GB cards,
+//! where it cuts the slice below 30 s so GPU inference can be admitted.
+//!
+//! Above that floor, longer is not better for transcript quality. A 2026-11-30
+//! sweep of the 33-clip `test/` suite on gfx1151 / 112 GiB GTT found the
+//! headroom-derived 192-245 s caps roughly halved suite Recall vs 20-30 s
+//! slices (e.g. q2 0.516 at auto 245 s vs 0.776 at 20 s / 0.710 at 30 s), so
+//! the runtime cap is now 30 s: `min(30 s, memory-derived bound)`.
 
 use crate::ggml_runtime::GgmlCpuGraphBackend;
 use crate::metrics::gtt_memory_bytes;
@@ -52,37 +57,45 @@ const NON_LEDGER_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// counter is unavailable. Invalid or non-positive values are ignored.
 const APU_DEVICE_HEAP_BYTES_ENV: &str = "OPENASR_NEMOTRON_DEVICE_HEAP_BYTES";
 
-/// Env override for the discrete-GPU slice target. When unset, the slice is
-/// derived from detected headroom instead of a fixed 20 s default, so larger
-/// cards get longer slices. The override still lets the same binary profile
-/// the throughput/seam trade-off at specific targets.
+/// Env override for the discrete-GPU slice target. The operative slice is
+/// always `min(target, memory-derived bound, SLICE_CAP_SECONDS)`; when unset,
+/// the target is the 30 s quality cap. The override still lets the same binary
+/// profile shorter slices, but cannot raise the 30 s bound.
 const DISCRETE_TARGET_SLICE_SECONDS_ENV: &str = "OPENASR_NEMOTRON_TARGET_SLICE_SECONDS";
 
-/// Slice length used only to price the provisional offload budget before the
-/// headroom-derived cap is known. It is not a slice ceiling: on cards where
-/// the cap is smaller (10/12/16 GiB) the final slice is re-priced at the cap,
-/// and on larger cards the cap is what governs.
-pub(crate) const PROVISIONAL_PRICING_SLICE_SECONDS: u64 = 20;
+/// Slice length used to price the provisional offload budget before the
+/// memory-derived bound is known. It is the same 30 s default as the operative
+/// slice; on cards where memory binds first (10/12/16 GiB) the final slice is
+/// re-priced at that smaller bound.
+pub(crate) const PROVISIONAL_PRICING_SLICE_SECONDS: u64 = SLICE_CAP_SECONDS;
 
 /// Explicit discrete-GPU slice target, when the env override is set. Clamped
-/// to the family's bounds so a malformed override cannot create an invalid
-/// window. `None` means "derive the slice from headroom".
+/// to the quality cap so a malformed or oversized override cannot create a
+/// window longer than 30 s. `None` means "use the 30 s default, further
+/// narrowed by memory where it binds".
 pub(crate) fn discrete_target_slice_override() -> Option<u64> {
     let raw = std::env::var(DISCRETE_TARGET_SLICE_SECONDS_ENV).ok()?;
     raw.trim()
         .parse::<u64>()
         .ok()
-        .map(|seconds| seconds.clamp(MIN_SLICE_SECONDS, MAX_SLICE_SECONDS))
+        .map(|seconds| seconds.clamp(MIN_SLICE_SECONDS, SLICE_CAP_SECONDS))
 }
 
 /// Floor so a tiny detected budget still yields a usable slice; the family's
 /// 640-position KV span covers it comfortably.
 pub(crate) const MIN_SLICE_SECONDS: u64 = 10;
 
+/// Quality cap on the operative slice, independent of device memory. Measured
+/// on gfx1151 with the 33-clip suite: the headroom-derived 192-245 s slices
+/// lost about half the suite Recall compared with 20-30 s slices (seam shifts
+/// change VAD skips, degenerate-repeat guard firings and recovery-ladder
+/// behaviour). 30 s is the robust single default; memory may still narrow it.
+pub(crate) const SLICE_CAP_SECONDS: u64 = 30;
+
 /// Hard ceiling from the family's advertised invocation span (one hour,
 /// `OpenAsrInvocationSpan::Bounded { max_seconds: 3600 }`), independent of any
-/// device. Even a machine with unlimited memory never exceeds one hour per
-/// slice; memory only ever narrows it further.
+/// device. This is the descriptor's invocation bound, not the operative slice
+/// cap: `SLICE_CAP_SECONDS` bounds the slice far below it.
 pub(crate) const MAX_SLICE_SECONDS: u64 = 3600;
 
 /// The model-level hard ceiling a slice may never exceed, regardless of the
@@ -90,7 +103,8 @@ pub(crate) const MAX_SLICE_SECONDS: u64 = 3600;
 pub(crate) const NEMOTRON_SLICE_HARD_CEILING_SECONDS: u32 = MAX_SLICE_SECONDS as u32;
 
 /// Derive the largest safe longform slice (seconds) from the memory left
-/// after resident weights. Pure over the budget so it is unit-testable.
+/// after resident weights, capped at the 30 s quality bound. Pure over the
+/// budget so it is unit-testable.
 ///
 /// The pack weights are already committed when a slice's encoder graph is
 /// admitted, so they must be subtracted first: a 36.7 GB q8 pack leaves far
@@ -102,19 +116,20 @@ pub(crate) fn slice_seconds_from_budget(available_bytes: u64, pack_weight_bytes:
         u128::from(headroom) * u128::from(ENCODER_GRAPH_MEMORY_FRACTION_BASIS_POINTS) / 10_000,
     )
     .unwrap_or(u64::MAX);
-    (encoder_budget / ENCODER_SCRATCH_BYTES_PER_SECOND).clamp(MIN_SLICE_SECONDS, MAX_SLICE_SECONDS)
+    (encoder_budget / ENCODER_SCRATCH_BYTES_PER_SECOND).clamp(MIN_SLICE_SECONDS, SLICE_CAP_SECONDS)
 }
 
 /// Admission-side bound: the scheduler charges the graph against the live-free
 /// device heap at the measured quote rate, after an explicit reserve for memory
 /// the broker does not ledger. `admission_ceiling` is that device domain; when
 /// it is unknown (APU with no `APU_DEVICE_HEAP_BYTES_ENV` override) this bound
-/// is absent and the policy bound alone governs, as before.
+/// is absent and the policy bound alone governs, as before. The quality cap
+/// applies here too, so ample memory never produces a slice over 30 s.
 fn admission_slice_seconds(resident_bytes: u64, admission_ceiling: Option<u64>) -> Option<u64> {
     let usable = admission_ceiling?
         .saturating_sub(resident_bytes)
         .saturating_sub(NON_LEDGER_RESERVE_BYTES);
-    Some((usable / ADMISSION_GRAPH_BYTES_PER_SECOND).clamp(MIN_SLICE_SECONDS, MAX_SLICE_SECONDS))
+    Some((usable / ADMISSION_GRAPH_BYTES_PER_SECOND).clamp(MIN_SLICE_SECONDS, SLICE_CAP_SECONDS))
 }
 
 /// Both bounds: the policy share of post-weight headroom, and the admission
@@ -179,17 +194,19 @@ fn unified_memory_budget(
     Some((available, ceiling))
 }
 
-/// Derive the runtime slice length for the given backend.
+/// Derive the runtime slice length for the given backend: the 30 s quality
+/// cap (`SLICE_CAP_SECONDS`), narrowed further when detected memory cannot
+/// fund it.
 ///
 /// - GPU and APU: one shared resolver in `offload.rs`, priced against the
 ///   device's real memory domain (VRAM on a discrete card, GTT on a unified
-///   APU). Residency and slice are solved together, and with no explicit
-///   `discrete_target_slice_override()` the headroom-derived cap is the slice.
-/// - CPU: host RAM with the 40% policy bound.
+///   APU). Residency and slice are solved together; with no explicit
+///   `discrete_target_slice_override()` the result is `min(30 s, memory cap)`.
+/// - CPU: host RAM with the 40% policy bound, likewise capped at 30 s.
 ///
 /// The host-RAM/GTT budget remains only as a fallback for a GPU backend with
-/// no device-memory reading at all; without any cap a long clip would request
-/// one enormous graph that fails admission.
+/// no device-memory reading at all; it keeps constrained hosts on GPU instead
+/// of requesting a graph that fails admission.
 pub(crate) fn runtime_slice_seconds(
     backend: GgmlCpuGraphBackend,
     tensor_index: &crate::ggml_runtime::GgufTensorIndex,
@@ -258,20 +275,15 @@ mod tests {
     }
 
     #[test]
-    fn large_apu_bigger_pack_gets_shorter_slice() {
-        // On the 112 GB APU nothing is offloaded, so the whole pack is resident.
-        // q8 (36.7 GB) must get a shorter slice than q2 (15.2 GB).
-        let total = 112 * 1024u64 * 1024 * 1024;
-        let ceiling = binding_ceiling(total, free_of(total)).unwrap();
-        let q2 = slice_seconds_from_budget(ceiling, Q2_PACK);
-        let q8 = slice_seconds_from_budget(ceiling, Q8_PACK);
+    fn bigger_pack_gets_a_shorter_slice_under_memory_pressure() {
+        // At a 30 GiB budget the memory bound is below the 30 s quality cap,
+        // so the larger pack must still get a materially shorter slice.
+        let budget = 30 * GIB;
+        let q2 = slice_seconds_from_budget(budget, Q2_PACK);
+        let q8 = slice_seconds_from_budget(budget, Q8_PACK);
+        assert_eq!(q2, SLICE_CAP_SECONDS);
         assert!(q8 < q2, "q8 slice {q8} should be shorter than q2 {q2}");
-        assert!(
-            q2 > q8 + 30,
-            "difference should be material: q2 {q2} q8 {q8}"
-        );
-        assert!((MIN_SLICE_SECONDS..=MAX_SLICE_SECONDS).contains(&q2));
-        assert!((MIN_SLICE_SECONDS..=MAX_SLICE_SECONDS).contains(&q8));
+        assert!((MIN_SLICE_SECONDS..=SLICE_CAP_SECONDS).contains(&q8));
     }
 
     #[test]
@@ -280,52 +292,55 @@ mod tests {
             let total = gb * 1024 * 1024 * 1024;
             let seconds =
                 slice_seconds_from_budget(binding_ceiling(total, free_of(total)).unwrap(), Q2_PACK);
-            assert!((MIN_SLICE_SECONDS..=MAX_SLICE_SECONDS).contains(&seconds));
+            assert!((MIN_SLICE_SECONDS..=SLICE_CAP_SECONDS).contains(&seconds));
         }
     }
 
     #[test]
-    fn hard_ceiling_caps_an_absurd_budget() {
-        // Even unbounded memory cannot exceed the model's 3600 s invocation.
+    fn quality_cap_caps_an_absurd_budget() {
+        // Even unbounded memory cannot exceed the measured 30 s quality cap.
         let seconds = slice_seconds_from_budget(u64::MAX / 2, 0);
-        assert_eq!(seconds, MAX_SLICE_SECONDS);
+        assert_eq!(seconds, SLICE_CAP_SECONDS);
     }
 
     #[test]
     fn iq4_pack_is_between_q2_and_q8() {
-        let total = 112 * 1024u64 * 1024 * 1024;
-        let ceiling = binding_ceiling(total, free_of(total)).unwrap();
-        let q2 = slice_seconds_from_budget(ceiling, Q2_PACK);
-        let iq4 = slice_seconds_from_budget(ceiling, IQ4_PACK);
-        let q8 = slice_seconds_from_budget(ceiling, Q8_PACK);
+        let budget = 30 * GIB;
+        let q2 = slice_seconds_from_budget(budget, Q2_PACK);
+        let iq4 = slice_seconds_from_budget(budget, IQ4_PACK);
+        let q8 = slice_seconds_from_budget(budget, Q8_PACK);
         assert!(q2 > iq4 && iq4 > q8, "q2 {q2} iq4 {iq4} q8 {q8}");
     }
 
-    /// With the observed device heap the admission bound does not bind, so all
-    /// three quants keep their known-good slices. This calibrates the 1 GiB
-    /// non-ledger reserve against the gfx1151 evidence instead of guessing.
+    /// On gfx1151 the 112 GiB GTT leaves ample headroom, so the 30 s quality
+    /// cap binds for every quant instead of the old 232/220/189 s memory caps.
     #[test]
-    fn apu_heap_bound_reproduces_observed_quant_slices() {
-        for (pack, expected) in [(Q2_PACK, 232), (IQ4_PACK, 220), (Q8_PACK, 189)] {
+    fn apu_heap_allows_the_full_quality_cap() {
+        for pack in [Q2_PACK, IQ4_PACK, Q8_PACK] {
             let seconds = slice_seconds_from_budget_with_admission(
                 APU_MEM_AVAILABLE,
                 pack,
                 Some(APU_DEVICE_HEAP),
             );
-            assert_eq!(seconds, expected, "pack {pack}");
+            assert_eq!(seconds, SLICE_CAP_SECONDS, "pack {pack}");
         }
     }
 
-    /// A smaller device heap makes the admission bound bind; the largest pack
-    /// must shrink first, which is the gfx1151/q8 OOM failure mode.
+    /// A tighter device heap still makes the admission bound bind below the
+    /// quality cap; the largest pack shrinks first, which is the gfx1151/q8 OOM
+    /// failure mode the memory reduction exists to prevent.
     #[test]
     fn apu_heap_bound_binds_for_the_largest_pack_first() {
-        let tight_heap = 50 * 1024u64 * 1024 * 1024;
+        let tight_heap = 36 * GIB;
         let q2 =
             slice_seconds_from_budget_with_admission(APU_MEM_AVAILABLE, Q2_PACK, Some(tight_heap));
         let q8 =
             slice_seconds_from_budget_with_admission(APU_MEM_AVAILABLE, Q8_PACK, Some(tight_heap));
-        assert!(q8 < 189, "q8 {q8} should shrink under a tight heap");
+        assert_eq!(q2, SLICE_CAP_SECONDS);
+        assert!(
+            q8 < SLICE_CAP_SECONDS,
+            "q8 {q8} should shrink under a tight heap"
+        );
         assert!(q2 > q8, "q2 {q2} should stay longer than q8 {q8}");
     }
 
@@ -365,21 +380,18 @@ mod tests {
         assert_eq!(ceiling, None);
     }
 
-    /// On gfx1151 the GTT ceiling (112 GiB) is tighter than MemAvailable (123
-    /// GiB), so it must be the binding capacity: every quant is pack-aware and
-    /// the q8 slice is shorter than the old host-RAM-derived one.
+    /// A tight GTT ceiling is the binding capacity and keeps the slice
+    /// pack-aware below the quality cap; with ample host RAM the cap applies.
     #[test]
-    fn apu_gtt_budget_is_pack_aware_and_tighter_than_host_ram() {
+    fn tight_gtt_budget_is_pack_aware_below_the_quality_cap() {
         let (available, ceiling) =
-            unified_memory_budget(Some((112 * GIB, 0)), Some(123 * GIB), None).expect("budget");
+            unified_memory_budget(Some((30 * GIB, 0)), Some(123 * GIB), None).expect("budget");
         let q2 = slice_seconds_from_budget_with_admission(available, Q2_PACK, ceiling);
         let q8 = slice_seconds_from_budget_with_admission(available, Q8_PACK, ceiling);
-        let old_q8 = slice_seconds_from_budget(123 * GIB, Q8_PACK);
+        let host_only_q8 = slice_seconds_from_budget(123 * GIB, Q8_PACK);
+        assert_eq!(q2, SLICE_CAP_SECONDS);
         assert!(q8 < q2, "q8 {q8} should be shorter than q2 {q2}");
-        assert!(
-            q8 < old_q8,
-            "GTT q8 {q8} should be shorter than host-RAM {old_q8}"
-        );
+        assert_eq!(host_only_q8, SLICE_CAP_SECONDS);
     }
 
     /// The extra admission bound must not change the discrete-GPU path: its

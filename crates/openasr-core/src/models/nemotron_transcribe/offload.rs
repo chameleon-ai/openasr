@@ -265,8 +265,9 @@ fn resolve_offload_budget(
 
 /// Slice length the post-residency headroom can fund: half of it, budgeted at
 /// the encoder scratch rate. The other half stays reserved for context/state,
-/// the admission margin and driver transients. This is the ceiling that binds
-/// on small cards and the grown slice on large cards or a big APU.
+/// the admission margin and driver transients. This memory bound binds below
+/// the 30 s quality cap on small cards; where memory is ample the quality cap
+/// is the operative slice instead.
 fn headroom_slice_cap(ceiling: u64, resident: u64) -> u64 {
     const DISCRETE_CAP_BASIS_POINTS: u128 = 5_000; // 50%
     let headroom = ceiling.saturating_sub(resident);
@@ -278,17 +279,21 @@ fn headroom_slice_cap(ceiling: u64, resident: u64) -> u64 {
     .unwrap_or(u64::MAX)
     .clamp(
         super::slice::MIN_SLICE_SECONDS,
-        super::slice::MAX_SLICE_SECONDS,
+        super::slice::SLICE_CAP_SECONDS,
     )
 }
 
-/// Pick the final slice from the headroom-derived cap and an optional explicit
-/// target. With no override the cap is the slice: on small cards it is exactly
-/// the value that already bound (13/15/14 s), while larger cards grow instead
-/// of being pinned at the old fixed 20 s. An explicit override is still capped
-/// so a profiling target can never exceed the safety ceiling.
+/// Pick the final slice from the explicit target and the memory-derived cap,
+/// bounded by the 30 s quality cap. With no override the slice is
+/// `min(30 s, memory cap)`: on small cards the memory bound still gives the
+/// known-good 13/15/14 s, while larger cards and the big APU use the full 30 s
+/// instead of growing the slice at the cost of transcript quality. An explicit
+/// override can shorten it but can never exceed the quality cap.
 fn resolve_slice_seconds(explicit_target: Option<u64>, cap: u64) -> u64 {
-    explicit_target.map_or(cap, |target| target.min(cap))
+    explicit_target
+        .unwrap_or(super::slice::SLICE_CAP_SECONDS)
+        .min(cap)
+        .min(super::slice::SLICE_CAP_SECONDS)
 }
 
 /// The resolved discrete plan: offload budget and the slice length that fits
@@ -300,15 +305,17 @@ pub(crate) struct DiscreteResidencyPlan {
 }
 
 /// Resolve the discrete plan in one pass:
-/// 1. price the graph at the explicit target (or the 20 s default when deriving
+/// 1. price the graph at the explicit target (or the 30 s default when deriving
 ///    it) and see which layers that would offload (provisional residency);
-/// 2. cap the slice to 50% of the headroom that residency actually leaves;
+/// 2. cap the slice to the memory-derived bound (50% of the headroom that
+///    residency actually leaves) and to the 30 s quality cap;
 /// 3. re-price the graph at the chosen slice for the final budget.
 ///
-/// With no explicit target the cap itself is the slice: on 10/12/16 GiB cards
-/// it is already the binding value (13/15/14 s), while larger cards grow with
-/// headroom instead of being pinned at 20 s. The cap is a safety ceiling, not
-/// a feedback term: the final budget uses the chosen slice, so a smaller card
+/// With no explicit target the slice is `min(30 s, memory cap)`: on 10/12/16 GB
+/// cards the memory bound still gives 13/15/14 s, while hosts with ample
+/// memory use the full 30 s rather than the old 192-245 s headroom slices that
+/// roughly halved suite Recall. The memory bound is a safety ceiling, not a
+/// feedback term: the final budget uses the chosen slice, so a smaller card
 /// loads more experts instead of requesting an over-sized graph. No fixed-point
 /// loop and no 1.67x margin amplification.
 pub(crate) fn resolve_discrete_residency(
@@ -319,8 +326,8 @@ pub(crate) fn resolve_discrete_residency(
     let ceiling = binding_ceiling(total, free)?;
     let pack = pack_weight_bytes(tensor_index);
     let explicit_target = super::slice::discrete_target_slice_override();
-    // The provisional budget is priced at the explicit target, or at the old
-    // 20 s default when deriving the slice. It only decides the starting
+    // The provisional budget is priced at the explicit target, or at the 30 s
+    // default when deriving the slice. It only decides the starting
     // residency; the final budget is re-priced at the chosen slice below.
     let pricing_slice = explicit_target.unwrap_or(super::slice::PROVISIONAL_PRICING_SLICE_SECONDS);
 
@@ -450,47 +457,62 @@ mod tests {
     }
 
     #[test]
-    fn auto_slice_uses_the_headroom_cap() {
-        // No override: the cap is the slice. On a 16 GiB card it is 14 s; a
-        // 32 GiB card grows to 43 s instead of being pinned at 20 s.
+    fn auto_slice_uses_the_memory_cap_or_the_quality_cap() {
+        // No override: memory still binds on small cards (14 s), while ample
+        // memory stops at the 30 s quality cap instead of growing the slice.
         assert_eq!(resolve_slice_seconds(None, 14), 14);
-        assert_eq!(resolve_slice_seconds(None, 43), 43);
+        assert_eq!(resolve_slice_seconds(None, 43), 30);
+        assert_eq!(resolve_slice_seconds(None, 30), 30);
     }
 
     #[test]
     fn explicit_target_is_still_capped_for_safety() {
         assert_eq!(resolve_slice_seconds(Some(20), 14), 14);
         assert_eq!(resolve_slice_seconds(Some(10), 14), 10);
-        assert_eq!(resolve_slice_seconds(Some(60), 43), 43);
+        assert_eq!(resolve_slice_seconds(Some(60), 43), 30);
+        assert_eq!(resolve_slice_seconds(Some(245), 30), 30);
     }
 
-    /// gfx1151 has 112 GiB of GTT. Routing it through the shared resolver with
-    /// no override gives 245/230/192 s caps for q2/iq4/q8 (whole pack resident,
-    /// no expert offload), replacing the old 40%-policy 208/196/166 s slices.
+    /// With 112 GiB of GTT the memory bound is above the quality cap, so every
+    /// quant resolves to the same 30 s slice. The old 245/230/192 s headroom
+    /// slices were tested as transcript quality and lost about half the suite
+    /// Recall vs 20-30 s.
     #[test]
-    fn unified_apu_cap_grows_with_gtt_headroom() {
+    fn unified_apu_cap_is_bounded_by_the_quality_cap() {
         let gtt_total = 112 * GIB;
         let ceiling = binding_ceiling(gtt_total, gtt_total).expect("ceiling");
-        for (pack, expected) in [(Q2_PACK, 245), (IQ4_PACK, 230), (Q8_PACK, 192)] {
-            assert_eq!(headroom_slice_cap(ceiling, pack), expected, "pack {pack}");
+        for pack in [Q2_PACK, IQ4_PACK, Q8_PACK] {
+            assert_eq!(headroom_slice_cap(ceiling, pack), 30, "pack {pack}");
         }
     }
 
-    /// At those longer APU slices the whole pack still fits under the 95%-of-GTT
-    /// ceiling, so the shared resolver offloads nothing on gfx1151.
+    /// A tighter memory domain still cuts the slice below 30 s, with the
+    /// largest pack shrinking first (the gfx1151/q8 OOM failure mode).
+    #[test]
+    fn headroom_cap_still_binds_under_memory_pressure() {
+        let tight_ceiling = binding_ceiling(40 * GIB, 40 * GIB).expect("ceiling");
+        let q2 = headroom_slice_cap(tight_ceiling, Q2_PACK);
+        let q8 = headroom_slice_cap(tight_ceiling, Q8_PACK);
+        assert_eq!(q2, 30);
+        assert!(q8 < 30, "q8 {q8} should shrink under a tight heap");
+        assert!(q2 > q8);
+    }
+
+    /// At 30 s the whole pack still fits under the 95%-of-GTT ceiling, so the
+    /// shared resolver offloads nothing on gfx1151.
     #[test]
     fn unified_apu_keeps_the_whole_pack_resident() {
         let gtt_total = 112 * GIB;
-        for (pack, slice) in [(Q2_PACK, 245), (IQ4_PACK, 230), (Q8_PACK, 192)] {
+        for pack in [Q2_PACK, IQ4_PACK, Q8_PACK] {
             let budget = resolve_offload_budget(
                 gtt_total,
                 gtt_total,
                 pack,
                 ADMISSION_SAFETY_MARGIN_BYTES,
-                slice,
+                30,
             )
             .expect("budget");
-            assert_eq!(budget, 0, "pack {pack} at {slice} s");
+            assert_eq!(budget, 0, "pack {pack} at 30 s");
         }
     }
 

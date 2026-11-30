@@ -401,12 +401,13 @@ pub(crate) const NEMOTRON_TRANSCRIBE_EXECUTOR_COMPONENT_ID: &str =
 ///
 /// This is the descriptor's static ceiling only. The *operative* slice length
 /// is derived at runtime from detected memory in
-/// `models::nemotron_transcribe::slice::runtime_slice_seconds`: more memory
-/// yields longer slices, less memory yields shorter ones, and every backend
-/// (discrete GPU, APU, CPU) stays in inference instead of falling back. The
-/// runtime value is always clamped to this ceiling, so the four descriptor
+/// `models::nemotron_transcribe::slice::runtime_slice_seconds`: it is the 30 s
+/// quality cap narrowed further when memory cannot fund 30 s, so constrained
+/// backends (discrete GPU, APU, CPU) stay in inference instead of falling back.
+/// The runtime value is always clamped to this ceiling, so the four descriptor
 /// declaration sites (integral/target/max slice window + encoder memory cap)
-/// stay internally consistent while no fixed seconds value governs a run.
+/// stay internally consistent. The one-hour value is the model's invocation
+/// span, not the slice that runs.
 ///
 /// Measurements behind the VRAM derivation (ad_q2_0_m, gfx1030 16 GB): the PE
 /// encoder's flash-attention graph scratch is ~155 MiB/s of audio (1.7 GiB @
