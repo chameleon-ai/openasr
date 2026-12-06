@@ -150,6 +150,19 @@ fn nemotron_recovery_adoptable(
         }
 }
 
+/// Where a truncated decode's transcript stops describing the slice's audio.
+///
+/// Nemotron emits intra-decode timestamps (the CTC alignment below), unlike
+/// the families that pass `None` to `into_decode_truncation`: the last placed
+/// word's end is an honest coverage anchor, so `truncated[]` and the
+/// provenance string can report it instead of `?`. No words -- alignment was
+/// unavailable, or the decode stopped before content -- means no honest
+/// anchor, same as the timestamp-less families.
+fn truncated_coverage_seconds(words: &[crate::api::backend::WordTimestamp]) -> Option<f32> {
+    let end = words.iter().map(|word| word.end).fold(0.0_f32, f32::max);
+    (end.is_finite() && end > 0.0).then_some(end)
+}
+
 fn nemotron_temperature_ladder() -> Vec<f32> {
     match std::env::var("OPENASR_NEMOTRON_TEMPERATURE_LADDER") {
         Ok(raw) => {
@@ -1160,6 +1173,9 @@ impl NemotronTranscribeGgmlExecutor {
                     }
                 };
 
+                // Compute the anchor before the word list moves into the
+                // segment below.
+                let coverage_seconds = truncated_coverage_seconds(&words);
                 Ok(GgmlAsrExecutionResult {
                     transcription: Transcription {
                         truncated_decodes: Vec::new(),
@@ -1180,7 +1196,9 @@ impl NemotronTranscribeGgmlExecutor {
                         ..Default::default()
                     },
                     carry_context: None,
-                    decode_truncation: result.stop_reason.into_decode_truncation(None),
+                    decode_truncation: result
+                        .stop_reason
+                        .into_decode_truncation(coverage_seconds),
                 })
             })
             .map_err(Self::map_unified_actor_error)?
@@ -1379,6 +1397,33 @@ mod tests {
         assert!(!nemotron_recovery_adoptable(5.0, 4, 0, Some((4.0, 10))));
         assert!(!nemotron_recovery_adoptable(4.02, 10, 0, Some((4.0, 10))));
         assert!(nemotron_recovery_adoptable(4.1, 10, 0, Some((4.0, 10))));
+    }
+
+    #[test]
+    fn truncated_coverage_uses_the_last_placed_word_end() {
+        let word = |start: f32, end: f32| crate::api::backend::WordTimestamp {
+            word: "word".to_string(),
+            start,
+            end,
+            confidence: None,
+        };
+        let words = [word(0.0, 1.0), word(2.5, 7.75), word(8.0, 3.0)];
+        assert_eq!(truncated_coverage_seconds(&words), Some(7.75));
+    }
+
+    #[test]
+    fn truncated_coverage_without_usable_words_is_unknown() {
+        assert_eq!(truncated_coverage_seconds(&[]), None);
+        let word = |start: f32, end: f32| crate::api::backend::WordTimestamp {
+            word: "word".to_string(),
+            start,
+            end,
+            confidence: None,
+        };
+        // A failed alignment can leave non-finite or zero-span words; none of
+        // them is an honest coverage point.
+        assert_eq!(truncated_coverage_seconds(&[word(0.0, f32::NAN)]), None);
+        assert_eq!(truncated_coverage_seconds(&[word(0.0, 0.0)]), None);
     }
 
     /// Real pack for the opt-in scaling probe; never committed (a 15-37 GB
