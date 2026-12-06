@@ -112,6 +112,43 @@ const NEMOTRON_MIN_ADOPT_CTC_SCORE: f32 = 3.0;
 /// much to be adopted (scores are log-probs; the elided full-vocab term is a
 /// per-frame constant, so comparisons across rounds on the same audio hold).
 const NEMOTRON_LADDER_SCORE_MARGIN: f32 = 0.05;
+/// Minimum aligned words before a recovery round's text is trusted.
+const NEMOTRON_MIN_ADOPT_WORDS: usize = 3;
+
+/// Decide whether a recovery round (a temperature-ladder rung or the music/noise
+/// fallback prompt) may replace the incumbent text for a slice.
+///
+/// WHY THE FAILED COUNT IS ONLY "AT LEAST ONE WORD ANCHORED", NOT A BUDGET:
+/// `failed` is `failed_streams + unmatched_words`. A failed CTC stream scores
+/// -inf, so the mean per-frame score floor above already rejects it; all a
+/// budget can act on is `unmatched_words`, the words whose start falls outside
+/// a Sortformer activity interval. That count grows with the sung, noisy and
+/// repeated audio in a slice -- exactly the audio whose greedy decode trips
+/// the degenerate-repeat guard. On a 19 s "and they don't stop coming" loop
+/// 40 of 61 correctly placed words are unmatched; on bibi's and rye's
+/// "yeah"/"beeky" cuts the fallback's 39-69 word recoveries have 4. The old
+/// flat `failed <= 3` and "no more failures than the incumbent" rules rejected
+/// all three with per-frame scores of 9.65, 7.90 and 7.37, far above the floor
+/// that does reject real hallucinations (0.74-1.86 on music beds, negative on
+/// ali). A guard cut is a hard stop, so rejecting its recovery leaves the rest
+/// of the slice with no decode at all. Keep only the requirement that at least
+/// one word anchored to the audio; the score floor is the calibrated gate.
+fn nemotron_recovery_adoptable(
+    score: f32,
+    words: usize,
+    failed: usize,
+    incumbent: Option<(f32, usize)>,
+) -> bool {
+    score >= NEMOTRON_MIN_ADOPT_CTC_SCORE
+        && words >= NEMOTRON_MIN_ADOPT_WORDS
+        && failed < words
+        && match incumbent {
+            Some((incumbent_score, incumbent_words)) => {
+                score > incumbent_score + NEMOTRON_LADDER_SCORE_MARGIN && words >= incumbent_words
+            }
+            None => true,
+        }
+}
 
 fn nemotron_temperature_ladder() -> Vec<f32> {
     match std::env::var("OPENASR_NEMOTRON_TEMPERATURE_LADDER") {
@@ -937,16 +974,12 @@ impl NemotronTranscribeGgmlExecutor {
                             continue;
                         };
                         let (score, words, failed) = evidence;
-                        let eligible = score >= NEMOTRON_MIN_ADOPT_CTC_SCORE
-                            && words >= 3
-                            && match &incumbent {
-                                Some((inc_score, inc_words, inc_failed)) => {
-                                    score > *inc_score + NEMOTRON_LADDER_SCORE_MARGIN
-                                        && words >= *inc_words
-                                        && failed <= *inc_failed
-                                }
-                                None => true,
-                            };
+                        let eligible = nemotron_recovery_adoptable(
+                            score,
+                            words,
+                            failed,
+                            incumbent.map(|(inc_score, inc_words, _)| (inc_score, inc_words)),
+                        );
                         let better = eligible
                             && best_round
                                 .as_ref()
@@ -1009,9 +1042,7 @@ impl NemotronTranscribeGgmlExecutor {
                         // timestamps requested) keep the historical behavior.
                         let accept = match ctc_evidence(&fallback_text) {
                             Some((score, words, failed)) => {
-                                let ok = score >= NEMOTRON_MIN_ADOPT_CTC_SCORE
-                                    && words >= 3
-                                    && failed <= 3;
+                                let ok = nemotron_recovery_adoptable(score, words, failed, None);
                                 if !ok {
                                     eprintln!(
                                         "openasr_nemotron_transcribe stage=decode event=empty_transcript_fallback status=rejected_evidence score={score:.3} words={words} failed={failed} text={fallback_text:?}"
@@ -1312,6 +1343,42 @@ mod tests {
         // so this shape takes the same recovery as a step-zero stop token.
         let raw = "<ev:audio> <ev:ev-step end=\"true\" type=\"text\"> </ev:ev-step> </ev:audio>";
         assert_eq!(strip_scaffolding_markup(raw, false), "");
+    }
+
+    /// A guard-cut recovery whose text sits on the audio must not be rejected
+    /// just because the speaker-activity intervals are sparse. These are the
+    /// measured bibi / rye / coming rounds that the flat failed budget dropped.
+    #[test]
+    fn recovery_adoption_ignores_activity_interval_sparsity() {
+        // bibi's fallback: the whole 18 s "Your Mario's in prison" passage.
+        assert!(nemotron_recovery_adoptable(7.901, 69, 4, None));
+        // rye's fallback: the "kelp from Spongebob" passage past the "beeky" cut.
+        assert!(nemotron_recovery_adoptable(7.367, 39, 4, None));
+        // coming's ladder rung: "and they don't stop coming" x8; most of the
+        // sung words fall outside a Sortformer activity interval.
+        assert!(nemotron_recovery_adoptable(
+            9.654,
+            61,
+            40,
+            Some((8.835, 30))
+        ));
+    }
+
+    /// The per-frame score floor, not the failed count, rejects hallucinations.
+    #[test]
+    fn recovery_adoption_rejects_hallucinations_and_unanchored_rounds() {
+        // ali's fallbacks over the tap bed: fluent text, negative CTC scores.
+        assert!(!nemotron_recovery_adoptable(-0.904, 106, 24, None));
+        assert!(!nemotron_recovery_adoptable(-2.849, 101, 40, None));
+        // A music-bed hallucination measured below the adoption floor.
+        assert!(!nemotron_recovery_adoptable(1.86, 20, 1, None));
+        // Nothing anchored to the audio: no word to adopt.
+        assert!(!nemotron_recovery_adoptable(5.0, 10, 10, None));
+        // The short-text and incumbent guards still hold.
+        assert!(!nemotron_recovery_adoptable(5.0, 2, 0, None));
+        assert!(!nemotron_recovery_adoptable(5.0, 4, 0, Some((4.0, 10))));
+        assert!(!nemotron_recovery_adoptable(4.02, 10, 0, Some((4.0, 10))));
+        assert!(nemotron_recovery_adoptable(4.1, 10, 0, Some((4.0, 10))));
     }
 
     /// Real pack for the opt-in scaling probe; never committed (a 15-37 GB
