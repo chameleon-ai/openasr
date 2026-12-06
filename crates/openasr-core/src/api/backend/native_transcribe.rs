@@ -3327,7 +3327,7 @@ fn run_native_transcription_impl(
                         carry_context,
                         decode_truncation,
                     } = result;
-                    // A guard cut mid-window orphans the window's tail (see
+                    // A cut mid-window orphans the window's tail (see
                     // `guard_cut_tail_slice`): queue the tail re-decode right
                     // behind this slice, ahead of the next planned window, so
                     // it inherits this slice's carry prompt.
@@ -3350,13 +3350,13 @@ fn run_native_transcription_impl(
                         );
                         slices_to_run.insert(run_cursor, (tail, false, false, None));
                     }
-                    // A guard-cut slice only describes its audio up to its last
+                    // A cut slice only describes its audio up to its last
                     // placed word; remember that cut so the push below commits
                     // up to the words, not the window end. Otherwise the
                     // assembler's overlap trim treats the orphaned tail as a
                     // region this slice already owns and deletes the recovery
                     // decode's words wholesale.
-                    let guard_cut_commit_end = guard_cut_content_end_sample(
+                    let cut_commit_end = guard_cut_content_end_sample(
                         &slice,
                         decode_truncation.as_ref(),
                         &transcription,
@@ -3571,14 +3571,15 @@ fn run_native_transcription_impl(
                         prev_slice_tail_words = tail_normalized_words(&transcription.segments);
                     }
                     let mut transcript_slice = slice;
-                    // A slice whose words stop mid-window -- a guard cut or a
-                    // mid-span clean stop with a refill behind it -- describes
-                    // its audio only up to its last placed word. Remember that
-                    // end so the push below commits up to the words, not the
-                    // window end. Otherwise the assembler's overlap trim treats
-                    // the orphaned tail as a region this slice already owns and
-                    // deletes the recovery decode's words wholesale.
-                    let commit_end = guard_cut_commit_end.or(midspan_refill_commit_end);
+                    // A slice whose words stop mid-window -- a guard or budget
+                    // cut, or a mid-span clean stop with a refill behind it --
+                    // describes its audio only up to its last placed word.
+                    // Remember that end so the push below commits up to the
+                    // words, not the window end. Otherwise the assembler's
+                    // overlap trim treats the orphaned tail as a region this
+                    // slice already owns and deletes the recovery decode's
+                    // words wholesale.
+                    let commit_end = cut_commit_end.or(midspan_refill_commit_end);
                     if let Some(cut_end) = commit_end {
                         transcript_slice.content_end_sample =
                             transcript_slice.content_end_sample.min(cut_end);
@@ -3898,12 +3899,12 @@ fn format_truncation_anchor(truncation: &DecodeTruncation) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-/// Minimum audio, in seconds, that must remain past a guard cut's last placed
+/// Minimum audio, in seconds, that must remain past a cut decode's last placed
 /// word for a tail re-decode to be worth running. Below this the lost span is
 /// a sliver the usual window overlap would swallow anyway.
 const GUARD_TAIL_MIN_UNCOVERED_SECONDS: f32 = 1.0;
 
-/// How far back of the guard cut a tail re-decode's window starts. The re-read
+/// How far back of the cut a tail re-decode's window starts. The re-read
 /// re-seats the decode on the loop's tail (whose audio is still there) and
 /// gives the assembler overlap to stitch the re-decoded words against; the
 /// width matches the planner's standard slice overlap.
@@ -3933,16 +3934,18 @@ fn last_word_end_sample(
     Some((end.round() as usize).min(slice.end_sample))
 }
 
-/// The sample (in the slice's audio buffer) to which a guard-cut decode's
-/// transcript still describes the audio: its last placed word's end, for a
-/// guard cut that has word timestamps. `None` when there is no guard
-/// truncation, or the family emitted no words -- a decode without intra-decode
-/// timestamps cannot measure where its coverage ended, so both consumers below
-/// fall back to the window end exactly as before.
+/// The sample (in the slice's audio buffer) to which a cut decode's transcript
+/// still describes the audio: its last placed word's end, for a cut that has
+/// word timestamps. `None` when there is no cut the tail rescue can act on --
+/// an untruncated decode, a truncation without placed words (no measurable cut
+/// point), or `StopTokenBeforeContent` (a step-zero stop leaves no words AND
+/// no tail geometry: there is nothing to anchor and no evidence the abandoned
+/// span is speech rather than the model answering a bed -- the same evidence
+/// bar a clean stop must clear before a midspan refill).
 ///
-/// Used twice: the committed-boundary shrink (a guard-cut slice only owns its
-/// audio up to its last word, so recovery decodes are not trimmed away as
-/// phantom overlap) and the tail re-decode's start point.
+/// Used twice: the committed-boundary shrink (a cut slice only owns its audio
+/// up to its last word, so recovery decodes are not trimmed away as phantom
+/// overlap) and the tail re-decode's start point.
 fn guard_cut_content_end_sample(
     slice: &AudioSlice,
     truncation: Option<&DecodeTruncation>,
@@ -3950,28 +3953,36 @@ fn guard_cut_content_end_sample(
     sample_rate_hz: u32,
 ) -> Option<usize> {
     let truncation = truncation?;
-    if truncation.reason != DecodeTruncationReason::DegenerateRepeatGuard {
+    if !matches!(
+        truncation.reason,
+        DecodeTruncationReason::DegenerateRepeatGuard | DecodeTruncationReason::BudgetExhausted
+    ) {
         return None;
     }
     last_word_end_sample(slice, transcription, sample_rate_hz)
 }
 
-/// The follow-up slice a guard cut mid-window turns into a tail re-decode, or
-/// `None` when there is nothing to recover.
+/// The follow-up slice a cut mid-window turns into a tail re-decode, or `None`
+/// when there is nothing to recover.
 ///
-/// The degenerate-repeat guard is a hard stop: when it trips partway through a
-/// window, everything after the loop's start has no decode at all -- the cut
-/// slice is finished, and the next window begins only the standard overlap
-/// past this window's end, so any speech the loop swallowed mid-window is
-/// orphaned. The rescue is to re-run exactly that orphaned span as an ordinary
-/// slice: it starts a little before the cut (see
-/// [`GUARD_TAIL_OVERLAP_SECONDS`]), ends where the cut window ended, and --
-/// queued directly behind the cut slice by the caller -- inherits the cut
-/// slice's carry prompt, whose tail ends at the loop the guard dropped.
+/// Both hard-stop truncations orphan the window's tail. The degenerate-repeat
+/// guard cuts at the loop's start, and everything after it has no decode at
+/// all -- the next window begins only the standard overlap past this window's
+/// end, so any speech the loop swallowed mid-window is orphaned. A budget cut
+/// is the same geometry at a different edge: the cap runs out before EOT and
+/// the salvage stops at the last placed word, which -- measured -- can be 0.46 s
+/// into a 19 s window, so "the next window's overlap picks up there" only holds
+/// when the cut lands near the window end. The rescue is the same in both
+/// cases: re-run exactly the orphaned span as an ordinary slice. It starts a
+/// little before the cut (see [`GUARD_TAIL_OVERLAP_SECONDS`]), ends where the
+/// cut window ended, and -- queued directly behind the cut slice by the caller
+/// -- inherits the cut slice's carry prompt, whose tail ends at the loop the
+/// guard dropped (or at the word where the budget ran out).
 ///
-/// Non-guard cuts are left alone on purpose: a budget-exhausted slice ends on
-/// real speech at its own edge, and the next window's overlap is what picks up
-/// there by design.
+/// A budget-cut slice that ends ON real speech at its own edge still leaves
+/// less than [`GUARD_TAIL_MIN_UNCOVERED_SECONDS`] uncovered, so the sliver
+/// case above filters it without a reason check: the next window's overlap is
+/// what picks up there by design.
 ///
 /// `planned_slice_count` is the planner's slice count; `index` is the index to
 /// assign the tail (planner indices are `0..planned_slice_count`, so a
@@ -6591,19 +6602,78 @@ mod guard_tail_tests {
     }
 
     #[test]
-    fn non_guard_truncation_spawns_nothing() {
+    fn non_guard_non_budget_truncation_spawns_nothing() {
         let parent = slice(662.5, 689.5);
         assert!(
             guard_cut_tail_slice(
                 &parent,
-                Some(&truncation(DecodeTruncationReason::BudgetExhausted)),
+                Some(&truncation(DecodeTruncationReason::StopTokenBeforeContent)),
                 &words_ending_at(&[10.0]),
                 RATE,
                 4,
                 4,
             )
             .is_none(),
-            "a budget-exhausted slice ends on real speech at its edge; the next window picks up"
+            "a step-zero stop leaves no words and no evidence the abandoned span is speech"
+        );
+    }
+
+    #[test]
+    fn budget_cut_with_open_tail_spawns_the_recovery_slice() {
+        // The oregon shape: a 19 s window whose budget ran out 0.46 s in.
+        // The next window's overlap reaches back only to the window start,
+        // so everything past the last placed word is orphaned; the tail
+        // rescue re-decodes it.
+        let parent = slice(0.0, 19.0);
+        let tail = guard_cut_tail_slice(
+            &parent,
+            Some(&truncation(DecodeTruncationReason::BudgetExhausted)),
+            &words_ending_at(&[0.46]),
+            RATE,
+            4,
+            4,
+        )
+        .expect("a budget cut early in the window must spawn a tail");
+        // The tail starts at the cut (0.46 s) minus the 0.5 s overlap
+        // margin, clamped to the slice start.
+        assert_eq!(tail.start_sample, parent.start_sample);
+        assert_eq!(tail.end_sample, parent.end_sample);
+        assert_eq!(tail.index, 4);
+    }
+
+    #[test]
+    fn budget_cut_on_real_speech_at_the_edge_spawns_nothing() {
+        // A budget cut whose last word lands within the minimum uncovered
+        // span is the sliver the next window's overlap swallows anyway.
+        let parent = slice(0.0, 19.0);
+        assert!(
+            guard_cut_tail_slice(
+                &parent,
+                Some(&truncation(DecodeTruncationReason::BudgetExhausted)),
+                &words_ending_at(&[18.6]),
+                RATE,
+                4,
+                4,
+            )
+            .is_none(),
+            "less than the minimum uncovered span is not worth a re-decode"
+        );
+    }
+
+    #[test]
+    fn budget_cut_without_words_spawns_nothing() {
+        let parent = slice(662.5, 689.5);
+        assert!(
+            guard_cut_tail_slice(
+                &parent,
+                Some(&truncation(DecodeTruncationReason::BudgetExhausted)),
+                &Transcription::default(),
+                RATE,
+                4,
+                4,
+            )
+            .is_none(),
+            "no word timestamps means no measurable cut point"
         );
     }
 
@@ -6700,20 +6770,23 @@ mod guard_tail_tests {
         assert!(
             guard_cut_content_end_sample(
                 &parent,
-                Some(&truncation(DecodeTruncationReason::BudgetExhausted)),
-                &words_ending_at(&[16.64]),
-                RATE,
-            )
-            .is_none()
-        );
-        assert!(
-            guard_cut_content_end_sample(
-                &parent,
                 Some(&truncation(DecodeTruncationReason::DegenerateRepeatGuard)),
                 &Transcription::default(),
                 RATE,
             )
             .is_none()
+        );
+        // A budget cut anchors the same way: its last placed word is its
+        // coverage end, whether the tail rescue spawns or the sliver rule
+        // declines it.
+        assert_eq!(
+            guard_cut_content_end_sample(
+                &parent,
+                Some(&truncation(DecodeTruncationReason::BudgetExhausted)),
+                &words_ending_at(&[16.64]),
+                RATE,
+            ),
+            Some(parent.start_sample + 266_240)
         );
     }
 
