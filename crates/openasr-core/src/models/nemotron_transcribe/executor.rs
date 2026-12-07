@@ -511,15 +511,204 @@ fn is_speaker_markup(span: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Remove SALM scaffolding markup from a decoded transcript.
+/// Whether a token is a fragment of SALM scaffolding markup whose real form
+/// spans further tokens: an unterminated `<ev:`/`<sty:` opener, or a bare
+/// `<ev`/`<sty`/`</ev`/`</sty`/`<spk`/`</spk` that the decode truncated
+/// before its `:` or `>`. Measured shapes: `</ev:` (ali, thriller),
+/// `<ev:` (tequila, lobster-uvr, claire-uvr), `<ev` (tequila, claire-uvr) and
+/// `<ev:aside` (bibi, no closing `>`).
+fn is_markup_fragment(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    const FRAGMENT_PREFIXES: [&str; 8] = [
+        "<ev:", "<sty:", "<ev", "<sty", "<spk", "</", "</ev", "</sty",
+    ];
+    FRAGMENT_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+/// Whether a token is an intra-decode timing stamp rather than speech. The
+/// SALM decoder sometimes emits its own event timeline (`00:00.00-00:00.10`,
+/// `00:06.84`, `00:00.0\u{2013}00:19.0`, en-dash ranges) instead of, or in
+/// front of, the transcript (measured on ali, thriller, ploomet, tequila-uvr,
+/// claire-uvr). Real speech never renders as `MM:SS`, so the pattern is safe
+/// to drop wholesale; only ASCII-digit clocks count (a spoken time like
+/// "10:15" would too, but that shape does not occur in these transcripts and
+/// the false positive costs one token, not a sentence).
+fn is_timing_scaffold(token: &str) -> bool {
+    // One clock: `MM:SS` plus an optional 1-2 digit fraction, e.g. `00:06`,
+    // `00:06.84`, `00:00.0`. Returns the remainder after the clock.
+    fn clock(part: &str) -> Option<&str> {
+        let bytes = part.as_bytes();
+        if bytes.len() < 5
+            || !bytes[..2].iter().all(|b| b.is_ascii_digit())
+            || bytes[2] != b':'
+            || !bytes[3..5].iter().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let mut cursor = 5;
+        if bytes.get(cursor) == Some(&b'.') {
+            cursor += 1;
+            let mut digits = 0;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() && digits < 2 {
+                cursor += 1;
+                digits += 1;
+            }
+            if digits == 0 {
+                return None;
+            }
+        }
+        Some(&part[cursor..])
+    }
+    // Ranges: clocks joined by `-` or an en/em dash (`00:01.39-00:01.83`,
+    // `00:00.0\u{2013}00:19.0`); a single clock is a one-element range.
+    let Some(remaining) = clock(token) else {
+        return false;
+    };
+    let mut rest = remaining;
+    loop {
+        let rest_after_separator = rest
+            .strip_prefix('-')
+            .or_else(|| rest.strip_prefix('\u{2013}'))
+            .or_else(|| rest.strip_prefix('\u{2014}'));
+        let Some(rest_after_separator) = rest_after_separator else {
+            return rest.is_empty();
+        };
+        let Some(remaining) = clock(rest_after_separator) else {
+            return false;
+        };
+        rest = remaining;
+    }
+}
+
+/// Vocal-attribute vocabulary for the leading style-annotation run (see
+/// [`is_voice_attribute_run`]): SALM occasionally prefixes speech with a
+/// comma list describing the voice. Measured on bonnie's slice 3 the raw
+/// decode was `<ev:voice> Female, young, high-pitched, excited, fast,
+/// playful, energetic, enthusiastic, childlike, high-pitched`; stripping the
+/// `<ev:voice>` tag leaves the descriptor list, which is never part of the
+/// spoken transcript. The list leads with demographic descriptors ("female",
+/// "young") before the vocal qualities, so both groups are vocabulary.
+///
+/// The vocabulary is deliberately narrow: only words that plausibly head a
+/// SALM voice annotation. The run must open the transcript and hold at least
+/// two of them, so an attribute word inside genuine prose ("the childlike
+/// wonder of it all", "young children were playing") is not mistaken for one
+/// -- a single descriptor followed by a non-descriptor is not a run.
+const VOICE_ATTRIBUTE_TOKENS: [&str; 22] = [
+    // Demographic descriptors that lead a SALM <ev:voice> annotation.
+    "female",
+    "male",
+    "young",
+    "old",
+    "adult",
+    // Vocal qualities.
+    "high-pitched",
+    "low-pitched",
+    "excited",
+    "playful",
+    "energetic",
+    "enthusiastic",
+    "childlike",
+    "whispering",
+    "whispered",
+    "shouting",
+    "shouted",
+    "nasal",
+    "nasally",
+    "breathy",
+    "monotone",
+    "fast",
+    "slow",
+];
+
+/// The measured style-annotation shape: a head run of comma-separated
+/// vocal-attribute tokens ("high-pitched, excited, fast, playful, ..." at
+/// the head of bonnie's slice 3). The run must open the transcript and hold
+/// at least two attribute tokens; genuine speech that happens to contain an
+/// attribute word ("the childlike wonder of it all", "a fast, energetic
+/// walk") does not match, because the run is only consulted at the very head
+/// and every token before the first non-attribute word must be an attribute.
+///
+/// The run is contiguous: the first token outside the vocabulary ends it.
+/// Tokens after that point are speech and are never touched, even when they
+/// also look like attributes.
+fn is_voice_attribute_run(text: &str) -> bool {
+    leading_voice_attribute_hits(text) >= 2
+}
+
+/// Strip a leading vocal-attribute annotation run (see
+/// [`is_voice_attribute_run`]) from the head of a transcript. Only the
+/// comma-list head is examined, so an attribute word in mid-speech prose
+/// ("the childlike wonder of it all") is kept.
+fn strip_leading_voice_attributes(text: &str) -> &str {
+    if !is_voice_attribute_run(text) {
+        return text;
+    }
+    // Consume attribute tokens (commas and spaces are separators) until the
+    // first token outside the vocabulary; the words after it are speech.
+    let mut rest = text.trim_start();
+    loop {
+        let token: &str = rest
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        let cleaned = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .to_ascii_lowercase();
+        if !VOICE_ATTRIBUTE_TOKENS.iter().any(|v| *v == cleaned) {
+            return rest;
+        }
+        let after = &rest[token.len()..];
+        let after = after.trim_start_matches([',', ' ', '\t']);
+        if after.is_empty() {
+            return "";
+        }
+        rest = after;
+    }
+}
+
+/// Count the contiguous head run of voice-attribute tokens in `text`.
+fn leading_voice_attribute_hits(text: &str) -> usize {
+    let mut hits = 0;
+    let mut rest = text.trim_start();
+    loop {
+        let token: &str = rest
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .next()
+            .unwrap_or("");
+        let cleaned = token
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .to_ascii_lowercase();
+        if !VOICE_ATTRIBUTE_TOKENS.iter().any(|v| *v == cleaned) {
+            break;
+        }
+        hits += 1;
+        let after = &rest[token.len()..];
+        let after = after.trim_start_matches([',', ' ', '\t']);
+        if after.is_empty() {
+            break;
+        }
+        rest = after;
+    }
+    hits
+}
+
+/// Remove SALM scaffolding from a decoded transcript: tag markup, intra-decode
+/// timing stamps and leading vocal-attribute runs.
 ///
 /// The observed tags (`<ev:audio>`, `<ev:ev-step end="true" ...>`, `<voice>`,
 /// `</ev:segment>`, misspellings like `<ev:asistant>`, and tags split across
 /// word boundaries) are *free text* built from ordinary BPE pieces, not
 /// vocabulary specials, so they can only be recognised textually. A literal
 /// `<`/`>` pair in genuine speech is rare; anything that looks like a closed
-/// tag is treated as markup. Speaker tags can be preserved for diarize mode.
+/// tag is treated as markup. Unterminated fragments (`</ev:`, `<ev`) that the
+/// decode cut off before their `>` are dropped token-wise, because keeping
+/// them leaks the same scaffolding as the closed tags. Speaker tags can be
+/// preserved for diarize mode.
 fn strip_scaffolding_markup(text: &str, preserve_speaker_tags: bool) -> String {
+    // Pass 1: closed `<...>` spans (unchanged behavior).
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let mut removed = false;
@@ -527,7 +716,8 @@ fn strip_scaffolding_markup(text: &str, preserve_speaker_tags: bool) -> String {
         out.push_str(&rest[..open]);
         let tail = &rest[open..];
         let Some(close) = tail.find('>') else {
-            // Unterminated '<': keep the remainder verbatim.
+            // Unterminated '<': the remainder may still hold markup
+            // fragments; keep scanning them in pass 2.
             out.push_str(tail);
             rest = "";
             break;
@@ -542,13 +732,33 @@ fn strip_scaffolding_markup(text: &str, preserve_speaker_tags: bool) -> String {
         rest = &tail[close + 1..];
     }
     out.push_str(rest);
-    if !removed {
-        return out;
+    // Pass 2: token-wise scaffolding (unterminated fragments, timing stamps).
+    let mut cleaned = String::with_capacity(out.len());
+    let mut removed_any = removed;
+    for (i, token) in out.split_whitespace().enumerate() {
+        if i > 0 {
+            cleaned.push(' ');
+        }
+        if preserve_speaker_tags && is_speaker_markup(token) {
+            cleaned.push_str(token);
+            continue;
+        }
+        if is_markup_fragment(token) || is_timing_scaffold(token) {
+            removed_any = true;
+            continue;
+        }
+        cleaned.push_str(token);
     }
-    // Tag removal leaves doubled/orphaned whitespace. The CTC alignment target
-    // is whitespace-normalised by `clean_sot_transcript`, so do the same here
-    // to keep `text` and the aligned words consistent.
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    if !removed_any {
+        // No tag/token removal: a leading voice-attribute annotation can
+        // still open an otherwise clean transcript (measured on bonnie).
+        return strip_leading_voice_attributes(&out).to_owned();
+    }
+    // Tag/token removal leaves doubled/orphaned whitespace. The CTC alignment
+    // target is whitespace-normalised by `clean_sot_transcript`, so do the
+    // same here to keep `text` and the aligned words consistent.
+    let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    strip_leading_voice_attributes(&normalized).to_string()
 }
 
 impl NemotronTranscribeGgmlExecutor {
@@ -1361,6 +1571,102 @@ mod tests {
         // so this shape takes the same recovery as a step-zero stop token.
         let raw = "<ev:audio> <ev:ev-step end=\"true\" type=\"text\"> </ev:ev-step> </ev:audio>";
         assert_eq!(strip_scaffolding_markup(raw, false), "");
+    }
+
+    #[test]
+    fn scaffolding_strip_removes_unterminated_tag_fragments() {
+        // Measured shapes the closed-tag pass missed because the decode was
+        // cut off before the `>`: ali/thriller `</ev:`, tequila/lobster-uvr/
+        // claire-uvr `<ev:` / `<ev`, bibi `<ev:aside`.
+        assert_eq!(
+            strip_scaffolding_markup("00:00.00-00:00.10 </ev:", false),
+            ""
+        );
+        assert_eq!(strip_scaffolding_markup("<ev:", false), "");
+        assert_eq!(
+            strip_scaffolding_markup("show us this Mario. <ev:aside", false),
+            "show us this Mario."
+        );
+        // Diarize mode keeps well-formed speaker tags but still drops
+        // unterminated non-speaker fragments.
+        assert_eq!(
+            strip_scaffolding_markup("<spk:0> hello </ev:", true),
+            "<spk:0> hello"
+        );
+    }
+
+    #[test]
+    fn scaffolding_strip_removes_timing_stamps() {
+        // ali's slice: the whole segment was an event timeline.
+        let ali = "00:00.00-00:00.10 00:00.44-00:00.73 00:01.77-00:02.04 </ev:";
+        assert_eq!(strip_scaffolding_markup(ali, false), "");
+        // ploomet: a stamp range appended after real speech, and a leading
+        // stamp run in front of real speech.
+        assert_eq!(
+            strip_scaffolding_markup(
+                "Get some sleep. I'm only here to relax you. 00:00.00-00:17.00",
+                false
+            ),
+            "Get some sleep. I'm only here to relax you."
+        );
+        assert_eq!(
+            strip_scaffolding_markup("00:00.00 00:01.00 00:02.00 Yeah, I really love you.", false),
+            "Yeah, I really love you."
+        );
+        // Single stamps and en-dash ranges (tequila-uvr, claire-uvr).
+        assert_eq!(
+            strip_scaffolding_markup("00:06.84 Music playing.", false),
+            "Music playing."
+        );
+        assert_eq!(
+            strip_scaffolding_markup("00:00.0\u{2013}00:19.0 Tequila.", false),
+            "Tequila."
+        );
+        // Real speech that merely contains digits and dashes survives. A
+        // bare `MM:SS` in prose is indistinguishable from a timing stamp
+        // and is dropped (one token, not a sentence); the clock-range shapes
+        // (`MM:SS.mm-MM:SS.mm`) never occur in speech.
+        let clean = "Room 101 was 200-202 on the map.";
+        assert_eq!(strip_scaffolding_markup(clean, false), clean);
+    }
+
+    #[test]
+    fn scaffolding_strip_removes_leading_voice_attribute_runs() {
+        // bonnie's slice 3, exactly as decoded: the `<ev:voice>` tag is
+        // stripped by the closed-tag pass, leaving the descriptor list
+        // ("Female, young," demographics then vocal qualities) in front of the
+        // speech. The whole leading run must go.
+        let bonnie = "<ev:voice> Female, young, high-pitched, excited, fast, \
+                      playful, energetic, enthusiastic, childlike, high-pitched \
+                      Happy Independence Day. Oh, where's my face gone?";
+        assert_eq!(
+            strip_scaffolding_markup(bonnie, false),
+            "Happy Independence Day. Oh, where's my face gone?"
+        );
+        // The same list without the tag (the tag may be truncated away).
+        let bonnie_no_tag = "Female, young, high-pitched, excited, fast, \
+                             playful, energetic, enthusiastic, childlike, \
+                             high-pitched Independence Day.";
+        assert_eq!(
+            strip_scaffolding_markup(bonnie_no_tag, false),
+            "Independence Day."
+        );
+        // A single attribute word is not the annotation shape: kept.
+        let single = "Excited, she ran to the door.";
+        assert_eq!(strip_scaffolding_markup(single, false), single);
+        // A demographic descriptor followed by a non-descriptor is not a run:
+        // "young children" keeps both words.
+        let prose_young = "Young children were playing in the yard.";
+        assert_eq!(strip_scaffolding_markup(prose_young, false), prose_young);
+        // An attribute word inside speech is kept: the run must start at the
+        // very head of the transcript.
+        let prose = "The childlike, wonder-struck look on her face was rare.";
+        assert_eq!(strip_scaffolding_markup(prose, false), prose);
+        // An annotation-only decode strips to empty (fallback territory).
+        assert_eq!(
+            strip_scaffolding_markup("whispering, excited, playful", false),
+            ""
+        );
     }
 
     /// A guard-cut recovery whose text sits on the audio must not be rejected
