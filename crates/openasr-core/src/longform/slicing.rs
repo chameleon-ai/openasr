@@ -805,6 +805,19 @@ fn plan_energy_auto_slices(
 /// `vad_speech_spans` gate `EnergyAuto` and `Auto` use). Only a speech-detecting
 /// provider qualifies -- the energy provider cannot arbitrate its own gate.
 /// Callers opt in via `LongFormOptions::energy_vad_decode_gate`.
+///
+/// The request VAD is trusted to call a slice's interior span-free, but a
+/// below-gate slice can still hold content the VAD's threshold and minimum-
+/// duration settings miss (soft voice under a music bed, a low-energy
+/// narration voice, sub-minimum speech islands): a slice the carrier would
+/// skip that holds sustained audible content vetoes the carrier wholesale,
+/// exactly like the energy-VAD branch of [`attach_energy_auto_decode_gate`]
+/// and for the same reason. The veto is measured against
+/// [`layout_audibility_reference`] -- the recording-relative reference that
+/// never reads the energy VAD's silence floor -- and "sustained" carries the
+/// same one-second two-window meaning as there: a single audible window in a
+/// below-gate slice is seam residue the neighbouring overlapping slice
+/// already re-reads.
 fn attach_energy_vad_decode_gate(
     layout: &mut LongFormPlanningLayout,
     vad_provider: Option<&dyn LongFormVadProvider>,
@@ -829,12 +842,53 @@ fn attach_energy_vad_decode_gate(
         .iter()
         .any(|span| span.end_sample > span.start_sample)
     {
+        if would_gate_slice_with_sustained_audible_content(
+            layout,
+            samples,
+            sample_rate_hz,
+            &vad_spans,
+        ) {
+            layout.selection_provenance.push(
+                "core.longform.energy.vad-decode-gate:vetoed:audible_slice_below_decode_gate"
+                    .to_string(),
+            );
+            return Ok(());
+        }
         layout.selection_provenance.push(
             "core.longform.energy.vad-decode-gate:spans-carried:provider=request-vad".to_string(),
         );
         layout.vad_speech_spans = Some(vad_spans);
     }
     Ok(())
+}
+
+/// Whether carrying `spans` as the decode gate would make the driver skip a
+/// slice that holds sustained audible content -- the veto condition shared by
+/// the `Energy` and `EnergyAuto` carriers. The layout must already hold the
+/// planned slices for the spans' plan.
+fn would_gate_slice_with_sustained_audible_content(
+    layout: &LongFormPlanningLayout,
+    samples: &[f32],
+    sample_rate_hz: u32,
+    spans: &[LongFormVadSlice],
+) -> bool {
+    let reference = layout_audibility_reference(samples, sample_rate_hz, layout);
+    layout.slices.iter().any(|slice| {
+        let Some(overlap) = vad_speech_spans_overlap_samples(Some(spans), slice) else {
+            return false;
+        };
+        if overlap >= VAD_SLICE_DECODE_MIN_SPEECH_SAMPLES {
+            return false;
+        }
+        let Some(first) =
+            reference.find_audible_window(samples, slice.start_sample, slice.end_sample)
+        else {
+            return false;
+        };
+        reference
+            .find_audible_window(samples, first.1, slice.end_sample)
+            .is_some()
+    })
 }
 
 fn attach_energy_auto_decode_gate(
@@ -895,24 +949,12 @@ fn attach_energy_auto_decode_gate(
         // (empty) span list would suppress every slice.
         return Ok(());
     }
-    let reference = layout_audibility_reference(samples, sample_rate_hz, layout);
-    let would_skip_sustained_audible = layout.slices.iter().any(|slice| {
-        let Some(overlap) = vad_speech_spans_overlap_samples(Some(&speech_spans), slice) else {
-            return false;
-        };
-        if overlap >= VAD_SLICE_DECODE_MIN_SPEECH_SAMPLES {
-            return false;
-        }
-        let Some(first) =
-            reference.find_audible_window(samples, slice.start_sample, slice.end_sample)
-        else {
-            return false;
-        };
-        reference
-            .find_audible_window(samples, first.1, slice.end_sample)
-            .is_some()
-    });
-    if would_skip_sustained_audible {
+    if would_gate_slice_with_sustained_audible_content(
+        layout,
+        samples,
+        sample_rate_hz,
+        &speech_spans,
+    ) {
         layout.selection_provenance.push(
             "core.longform.energy_auto.vad-decode-gate:vetoed:audible_slice_below_decode_gate"
                 .to_string(),
@@ -3075,6 +3117,25 @@ mod tests {
         }
     }
 
+    /// A VAD provider that reports speech only at the head of the recording:
+    /// the tail stays span-free without the leading/tailing shape that would
+    /// make the audibility veto fire.
+    struct HeadOnlyVadProvider;
+
+    impl LongFormVadProvider for HeadOnlyVadProvider {
+        fn compute_speech_slices(
+            &self,
+            samples: &[f32],
+            _sample_rate_hz: u32,
+            _options: &LongFormOptions,
+        ) -> Result<Vec<LongFormVadSlice>, String> {
+            Ok(vec![LongFormVadSlice {
+                start_sample: 0,
+                end_sample: samples.len().min(16_000),
+            }])
+        }
+    }
+
     /// The decode gate (see `api::backend::native_transcribe`) consumes the VAD's
     /// speech spans to skip decoding slices with no speech. Those spans are only
     /// carried out of planning when the winning plan is an *identity* timeline
@@ -5059,7 +5120,13 @@ mod tests {
     /// changing the full-coverage timeline (unlike a packed/eliding plan).
     #[test]
     fn energy_vad_decode_gate_flag_attaches_spans_without_eliding_timeline() {
-        let samples = tone(16_000 * 60);
+        // Tone at the edges with a digital-silence middle: the middle slice is
+        // below the gate *and* reads as silence against the recording's own
+        // speech level, so the audibility veto clears the carrier (a loud
+        // span-free middle would veto it -- see the veto test below).
+        let mut samples = tone(16_000 * 10);
+        samples.extend(vec![0.0_f32; 16_000 * 40]);
+        samples.extend(tone(16_000 * 10));
         let provider = FixedVadProvider; // speech only in the first/last second
         let mut options = options_with_mode(LongFormMode::Energy);
         options.chunk_seconds = 20.0;
@@ -5086,6 +5153,49 @@ mod tests {
         assert!(
             suppressed >= 1,
             "the speech-free middle slice must be gated"
+        );
+    }
+
+    /// The `Energy` gate's audibility veto, request-VAD carrier: a slice the
+    /// spans would gate that holds sustained audible content vetoes the carrier
+    /// wholesale, the same protection `attach_energy_auto_decode_gate`'s
+    /// energy branch applies. Soft voice under a music bed -- audible against
+    /// the recording's own speech level but below the VAD's threshold -- is
+    /// the shape this recovers: without the veto the whole carrier (and every
+    /// below-gate slice's content with it) is dropped with no trace.
+    #[test]
+    fn energy_vad_decode_gate_is_vetoed_for_an_audible_slice_the_request_vad_missed() {
+        let mut samples = scaled_tone(16_000 * 30, 0.35);
+        // A second stretch of tone far below the VAD's threshold but still
+        // audible against the recording's own speech level: the provider
+        // reports speech only in the head, so the request-VAD carrier would
+        // gate the tail slices -- and they hold sustained audible content.
+        samples.extend(scaled_tone(16_000 * 30, 0.057));
+        let provider = HeadOnlyVadProvider;
+        let mut options = options_with_mode(LongFormMode::Energy);
+        options.chunk_seconds = 20.0;
+        options.max_chunk_seconds = 20.0;
+        options.energy_vad_decode_gate = true;
+
+        let plan = plan_longform_slices(&samples, 16_000, &options, Some(&provider)).unwrap();
+        assert!(
+            plan.vad_speech_spans.is_none(),
+            "the audible below-gate tail must veto the carrier: {:?}",
+            plan.stats.provenance
+        );
+        assert!(
+            plan.stats
+                .provenance
+                .iter()
+                .any(|line| line.contains("energy.vad-decode-gate:vetoed")),
+            "provenance must record the veto: {:?}",
+            plan.stats.provenance
+        );
+        assert_eq!(
+            plan.slices.last().unwrap().end_sample,
+            samples.len(),
+            "the timeline must stay full-coverage: {:?}",
+            plan.slices
         );
     }
 

@@ -5568,7 +5568,11 @@ fn apply_scoped_slice_longform_window_policy(
     // Nemotron is a seq2seq decoder like whisper: a slice the VAD finds to
     // hold no speech is a slice the model can fill with fluent scaffolding
     // over a music bed. Gate those slices from decoding -- the timeline stays
-    // contiguous, so no audio is elided from the diarization context.
+    // contiguous, so no audio is elided from the diarization context. The
+    // gate itself is opt-in per family (`LongFormOptions::energy_vad_decode_
+    // gate`) and carries an audibility veto in planning: a slice the VAD
+    // would skip that holds sustained audible content vetoes the carrier
+    // wholesale, so the family policy here only asks for the gate.
     if model_architecture == crate::arch::NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID {
         options.energy_vad_decode_gate = true;
         provenance.push("core.native.longform.policy:scoped-slices-vad-decode-gate=on".to_string());
