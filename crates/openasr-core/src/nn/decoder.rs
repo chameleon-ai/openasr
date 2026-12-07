@@ -2683,8 +2683,11 @@ mod tests {
         cross_v_values: &[f32],
     ) -> Vec<f32> {
         const HIDDEN: usize = 4;
-        const HEAD_DIM: usize = 2;
-        const HEADS: usize = 2;
+        // HEAD_DIM=4 (not 2): stock ggml >= 1.2.0 asserts 16-byte flash-attn q
+        // plane strides and an F32 head plane is head_dim * 4 bytes. HEADS keeps
+        // the HIDDEN == HEAD_DIM * HEADS coupling.
+        const HEAD_DIM: usize = 4;
+        const HEADS: usize = 1;
         const MAX_POSITIONS: usize = 3;
         const CROSS_FRAMES: usize = 2;
         const IDENTITY_4D: [f32; 16] = [
@@ -3139,8 +3142,10 @@ mod tests {
             .expect("attention mask");
 
         let norm = graph.new_tensor_1d_f32(2, "norm").expect("norm");
-        let qkv = graph.new_tensor_2d_f32(2, 8, "qkv").expect("qkv");
-        let output = graph.new_tensor_2d_f32(4, 2, "output").expect("output");
+        // head_dim=4 (not 2): stock ggml >= 1.2.0 asserts 16-byte flash-attn q
+        // plane strides; q_width = 4 * 2 = 8, fused qkv = 8 + 2 * 4 = 16 columns.
+        let qkv = graph.new_tensor_2d_f32(2, 16, "qkv").expect("qkv");
+        let output = graph.new_tensor_2d_f32(8, 2, "output").expect("output");
         let ffn = graph.new_tensor_2d_f32(2, 2, "ffn").expect("ffn");
 
         let stack = compose_llm_decoder_layer_stack(
@@ -3148,16 +3153,16 @@ mod tests {
             1,
             LlmDecoderStackConfig {
                 d_model: 2,
-                head_dim: 2,
+                head_dim: 4,
                 q_heads: 2,
                 kv_heads: 1,
-                q_width: 4,
-                k_width: 2,
-                v_width: 2,
+                q_width: 8,
+                k_width: 4,
+                v_width: 4,
                 token_count: 1,
                 n_seq: 2,
                 rms_norm_epsilon: 1.0e-6,
-                rope: GgmlRopeExtParams::qwen_neox(2, 3, 10_000.0).expect("rope params"),
+                rope: GgmlRopeExtParams::qwen_neox(4, 3, 10_000.0).expect("rope params"),
                 use_native_gqa: false,
                 use_flash_attention: true,
                 flash_attention_precision: GgmlFlashAttentionPrecision::Default,
@@ -3253,9 +3258,15 @@ mod tests {
         initial_value_history: Option<&[f32]>,
     ) -> LlmTestStackOutput {
         const D_MODEL: usize = 2;
-        const HEAD_DIM: usize = 2;
+        // HEAD_DIM=4 (not 2): stock ggml >= 1.2.0 asserts 16-byte flash-attn q
+        // plane strides and an F32 head plane is head_dim * 4 bytes. q_width is
+        // HEAD_DIM * HEADS = 4, decoupled from d_model.
+        const HEAD_DIM: usize = 4;
         const HEADS: usize = 1;
         const MAX_POSITIONS: usize = 3;
+        // q/k/v projections are [d_model=2, q_width=4]; the leading 2x2 block is
+        // identity so the projected head keeps the caller's state values.
+        const IDENTITY_QKV: [f32; 8] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
         const IDENTITY_2D: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
         const NORM: [f32; 2] = [1.0, 1.0];
 
@@ -3281,17 +3292,20 @@ mod tests {
             .new_tensor_4d_f16(MAX_POSITIONS, token_count, 1, n_seq, "attention_mask")
             .expect("attention mask");
         let norm = graph.new_tensor_1d_f32(D_MODEL, "norm").expect("norm");
+        // q/k/v projections are [d_model, q_width] = [2, HEAD_DIM * HEADS] = [2, 4].
+        let q_width = HEAD_DIM * HEADS;
         let q = graph
-            .new_tensor_2d_f32(D_MODEL, D_MODEL, "q")
+            .new_tensor_2d_f32(D_MODEL, q_width, "q")
             .expect("q weight");
         let k = graph
-            .new_tensor_2d_f32(D_MODEL, D_MODEL, "k")
+            .new_tensor_2d_f32(D_MODEL, q_width, "k")
             .expect("k weight");
         let v = graph
-            .new_tensor_2d_f32(D_MODEL, D_MODEL, "v")
+            .new_tensor_2d_f32(D_MODEL, q_width, "v")
             .expect("v weight");
+        // output projection is [q_width, d_model] = [4, 2].
         let output = graph
-            .new_tensor_2d_f32(D_MODEL, D_MODEL, "output")
+            .new_tensor_2d_f32(q_width, D_MODEL, "output")
             .expect("output weight");
         let ffn = graph
             .new_tensor_2d_f32(D_MODEL, D_MODEL, "ffn")
@@ -3321,9 +3335,9 @@ mod tests {
                 head_dim: HEAD_DIM,
                 q_heads: HEADS,
                 kv_heads: HEADS,
-                q_width: D_MODEL,
-                k_width: D_MODEL,
-                v_width: D_MODEL,
+                q_width: HEAD_DIM * HEADS,
+                k_width: HEAD_DIM * HEADS,
+                v_width: HEAD_DIM * HEADS,
                 token_count,
                 n_seq,
                 rms_norm_epsilon: 1.0e-6,
@@ -3397,17 +3411,29 @@ mod tests {
         graph
             .set_f32_slice(norm, &NORM, "norm")
             .expect("norm upload");
-        for (tensor, name) in [
-            (q, "q"),
-            (k, "k"),
-            (v, "v"),
-            (output, "output"),
-            (ffn, "ffn"),
+        for (tensor, values, name) in [
+            (q, &IDENTITY_QKV, "q"),
+            (k, &IDENTITY_QKV, "k"),
+            (v, &IDENTITY_QKV, "v"),
         ] {
             graph
-                .set_f32_slice(tensor, &IDENTITY_2D, name)
+                .set_f32_slice(tensor, values, name)
                 .expect("weight upload");
         }
+        // output projection is [q_width=4, d_model=2] = 8 elements; ffn is
+        // [d_model=2, d_model=2] = 4 elements.
+        const IDENTITY_OUTPUT: [f32; 8] = [
+            1.0, 0.0, //
+            0.0, 1.0, //
+            0.0, 0.0, //
+            0.0, 0.0,
+        ];
+        graph
+            .set_f32_slice(output, &IDENTITY_OUTPUT, "output")
+            .expect("output weight upload");
+        graph
+            .set_f32_slice(ffn, &IDENTITY_2D, "ffn")
+            .expect("ffn weight upload");
         for (key_history, value_history) in stack.kv_inputs {
             let zero_history = vec![0.0_f32; HEAD_DIM * MAX_POSITIONS * HEADS * n_seq];
             let key_history_values = initial_key_history.unwrap_or(zero_history.as_slice());
@@ -3422,11 +3448,14 @@ mod tests {
 
         let projected_k = stack.kv_outputs[0].0;
         let projected_v = stack.kv_outputs[0].1;
+        // Projected K/V are [HEAD_DIM * HEADS, output_tokens] (the q_width plane),
+        // while the residual state stays [D_MODEL, output_tokens].
+        let kv_elements = HEAD_DIM * HEADS * output_tokens;
         let mut outputs = graph
             .compute_outputs_f32(&[
                 (stack.state, D_MODEL * output_tokens),
-                (projected_k, D_MODEL * output_tokens),
-                (projected_v, D_MODEL * output_tokens),
+                (projected_k, kv_elements),
+                (projected_v, kv_elements),
             ])
             .expect("LLM stack should compute");
         let projected_v = outputs.pop().expect("projected V output");
@@ -3528,10 +3557,11 @@ mod tests {
         );
         let serial0 =
             compute_single_layer_llm_stack_outputs(1, 1, &token0, &[0], &[0], &[1], None, None);
-        let mut seeded_k = vec![0.0_f32; 2 * 3];
-        let mut seeded_v = vec![0.0_f32; 2 * 3];
-        seeded_k[0..2].copy_from_slice(&serial0.projected_k);
-        seeded_v[0..2].copy_from_slice(&serial0.projected_v);
+        // Projected K/V carry the full [HEAD_DIM * HEADS = 4] head plane per token.
+        let mut seeded_k = vec![0.0_f32; 4 * 3];
+        let mut seeded_v = vec![0.0_f32; 4 * 3];
+        seeded_k[0..4].copy_from_slice(&serial0.projected_k);
+        seeded_v[0..4].copy_from_slice(&serial0.projected_v);
         let serial1 = compute_single_layer_llm_stack(
             1,
             1,
@@ -3631,7 +3661,9 @@ mod tests {
         options: GqaStackOptions,
     ) -> Vec<f32> {
         const D_MODEL: usize = 4;
-        const HEAD_DIM: usize = 2;
+        // HEAD_DIM=4 (not 2): stock ggml >= 1.2.0 asserts 16-byte flash-attn q
+        // plane strides and an F32 head plane is head_dim * 4 bytes.
+        const HEAD_DIM: usize = 4;
         const Q_HEADS: usize = 2;
         const KV_HEADS: usize = 1;
         const Q_WIDTH: usize = Q_HEADS * HEAD_DIM;

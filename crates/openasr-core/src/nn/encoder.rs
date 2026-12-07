@@ -1363,19 +1363,25 @@ mod tests {
     }
 
     // Mirrors the tiny fixed-size harness `nn/decoder.rs` uses for its shared
-    // seq2seq block tests (HIDDEN=4, HEAD_DIM=2, HEADS=2): small enough to hand
-    // -verify, big enough to actually exercise 2 attention heads.
-    const HIDDEN: usize = 4;
-    const HEAD_DIM: usize = 2;
+    // seq2seq block tests: small enough to hand-verify, big enough to actually
+    // exercise 2 attention heads. HEAD_DIM=4 (not 2) because stock ggml >= 1.2.0
+    // asserts 16-byte flash-attn q plane strides and an F32 head plane is
+    // head_dim * 4 bytes; HIDDEN keeps the HEAD_DIM * HEADS coupling.
+    const HIDDEN: usize = 8;
+    const HEAD_DIM: usize = 4;
     const HEADS: usize = 2;
     const TOKENS: usize = 3;
-    const IDENTITY_4X4: [f32; HIDDEN * HIDDEN] = [
-        1.0, 0.0, 0.0, 0.0, //
-        0.0, 1.0, 0.0, 0.0, //
-        0.0, 0.0, 1.0, 0.0, //
-        0.0, 0.0, 0.0, 1.0,
+    const IDENTITY_HIDDEN: [f32; HIDDEN * HIDDEN] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
-    const ZERO_4X4: [f32; HIDDEN * HIDDEN] = [0.0; HIDDEN * HIDDEN];
+    const ZERO_HIDDEN: [f32; HIDDEN * HIDDEN] = [0.0; HIDDEN * HIDDEN];
     const NORM_WEIGHT: [f32; HIDDEN] = [1.0; HIDDEN];
     const ZERO_1D: [f32; HIDDEN] = [0.0; HIDDEN];
 
@@ -1525,15 +1531,15 @@ mod tests {
             .set_f32_slice(ffn_bias, &ZERO_1D, "ffn_bias")
             .expect("ffn_bias upload");
         for (tensor, values, name) in [
-            (attn_q_weight, &IDENTITY_4X4, "attn_q_weight"),
-            (attn_k_weight, &IDENTITY_4X4, "attn_k_weight"),
-            (attn_v_weight, &IDENTITY_4X4, "attn_v_weight"),
-            (attn_out_weight, &IDENTITY_4X4, "attn_out_weight"),
+            (attn_q_weight, &IDENTITY_HIDDEN, "attn_q_weight"),
+            (attn_k_weight, &IDENTITY_HIDDEN, "attn_k_weight"),
+            (attn_v_weight, &IDENTITY_HIDDEN, "attn_v_weight"),
+            (attn_out_weight, &IDENTITY_HIDDEN, "attn_out_weight"),
             // Zero the FFN so the block degenerates to a residual passthrough
             // after attention; this test's job is comparing the ATTENTION
             // branches, not exercising the (config-shared, unmodified) FFN.
-            (ffn_up_weight, &ZERO_4X4, "ffn_up_weight"),
-            (ffn_down_weight, &ZERO_4X4, "ffn_down_weight"),
+            (ffn_up_weight, &ZERO_HIDDEN, "ffn_up_weight"),
+            (ffn_down_weight, &ZERO_HIDDEN, "ffn_down_weight"),
         ] {
             graph.set_f32_slice(tensor, values, name).expect(name);
         }
@@ -1546,9 +1552,9 @@ mod tests {
     #[test]
     fn naive_fallback_builds_and_stays_finite_when_flash_disabled() {
         let state = [
-            0.4, -0.3, 0.2, 0.1, //
-            -0.1, 0.5, -0.2, 0.3, //
-            0.2, 0.1, 0.4, -0.4,
+            0.4, -0.3, 0.2, 0.1, 0.0, 0.0, 0.0, 0.0, //
+            -0.1, 0.5, -0.2, 0.3, 0.0, 0.0, 0.0, 0.0, //
+            0.2, 0.1, 0.4, -0.4, 0.0, 0.0, 0.0, 0.0,
         ];
         let zero_mask = [0.0_f32; TOKENS * TOKENS];
         let output = run_transformer_layer(GgmlCpuGraphBackend::Cpu, false, &state, &zero_mask);
@@ -1567,9 +1573,9 @@ mod tests {
     #[test]
     fn flash_attention_matches_naive_within_tolerance_on_cpu() {
         let state = [
-            0.4, -0.3, 0.2, 0.1, //
-            -0.1, 0.5, -0.2, 0.3, //
-            0.2, 0.1, 0.4, -0.4,
+            0.4, -0.3, 0.2, 0.1, 0.0, 0.0, 0.0, 0.0, //
+            -0.1, 0.5, -0.2, 0.3, 0.0, 0.0, 0.0, 0.0, //
+            0.2, 0.1, 0.4, -0.4, 0.0, 0.0, 0.0, 0.0,
         ];
         let mut mask = [0.0_f32; TOKENS * TOKENS];
         // Mask token 2 out of every other token's attention (row-major
@@ -1748,7 +1754,7 @@ mod tests {
             .set_f32_slice(attn_qkv_bias, &[0.0f32; 3 * SANM_D_MODEL], "sanm_qkv_bias")
             .expect("attn_qkv_bias upload");
         graph
-            .set_f32_slice(attn_out_weight, &ZERO_4X4, "sanm_out_weight")
+            .set_f32_slice(attn_out_weight, &ZERO_HIDDEN, "sanm_out_weight")
             .expect("attn_out_weight upload");
         graph
             .set_f32_slice(attn_out_bias, &ZERO_1D, "sanm_out_bias")
@@ -1767,13 +1773,13 @@ mod tests {
             .set_f32_slice(ffn_norm_bias, &ZERO_1D, "sanm_ffn_norm_bias")
             .expect("ffn_norm_bias upload");
         graph
-            .set_f32_slice(ffn_up_weight, &ZERO_4X4, "sanm_ffn_up_weight")
+            .set_f32_slice(ffn_up_weight, &ZERO_HIDDEN, "sanm_ffn_up_weight")
             .expect("ffn_up_weight upload");
         graph
             .set_f32_slice(ffn_up_bias, &ZERO_1D, "sanm_ffn_up_bias")
             .expect("ffn_up_bias upload");
         graph
-            .set_f32_slice(ffn_down_weight, &ZERO_4X4, "sanm_ffn_down_weight")
+            .set_f32_slice(ffn_down_weight, &ZERO_HIDDEN, "sanm_ffn_down_weight")
             .expect("ffn_down_weight upload");
         graph
             .set_f32_slice(ffn_down_bias, &ZERO_1D, "sanm_ffn_down_bias")
@@ -1787,9 +1793,9 @@ mod tests {
     #[test]
     fn sanm_residual_adds_input_when_input_dim_matches_d_model() {
         let input = [
-            0.4, -0.3, 0.2, 0.1, //
-            -0.1, 0.5, -0.2, 0.3, //
-            0.2, 0.1, 0.4, -0.4,
+            0.4, -0.3, 0.2, 0.1, 0.0, 0.0, 0.0, 0.0, //
+            -0.1, 0.5, -0.2, 0.3, 0.0, 0.0, 0.0, 0.0, //
+            0.2, 0.1, 0.4, -0.4, 0.0, 0.0, 0.0, 0.0,
         ];
         let output = run_sanm_fsmn_encoder_layer_zeroed(SANM_D_MODEL, &input);
         assert_eq!(output.len(), input.len());

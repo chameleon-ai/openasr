@@ -1812,15 +1812,13 @@ impl TinyGgufFixtureSpec {
         embedding_length: usize,
         encoder_mels_count: usize,
     ) -> Self {
-        let encoder_attention_heads = if embedding_length.is_multiple_of(6) {
-            6
-        } else if embedding_length.is_multiple_of(4) {
-            4
-        } else if embedding_length.is_multiple_of(2) {
-            2
-        } else {
-            1
-        };
+        // Prefer the largest divisor head count, but keep head_dim >= 4: stock
+        // ggml >= 1.2.0 asserts 16-byte flash-attn q plane strides and an F32
+        // head plane is head_dim * 4 bytes, so head_dim=2 would abort.
+        let encoder_attention_heads = [6usize, 4, 2, 1]
+            .into_iter()
+            .find(|heads| embedding_length.is_multiple_of(*heads) && embedding_length / *heads >= 4)
+            .unwrap_or(1);
         let encoder_context_length = WHISPER_DEFAULT_POSITIONAL_FRAMES;
         self.metadata.insert(
             "general.architecture".to_string(),

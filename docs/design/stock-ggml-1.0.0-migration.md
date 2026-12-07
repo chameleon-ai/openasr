@@ -7,9 +7,14 @@ fork commits) to stock upstream **v1.0.0** (`ggml-org/ggml`, tag `v1.0.0` =
 `ggml-migration-report.md` (repo root) for the pre-migration analysis this
 change implements.
 
-Update: the vendored pin has since moved to stock **v1.1.0** (`2ca32666`).
-Everything below describes the initial v1.0.0 migration and remains the
-baseline for the Rust-side reimplementations of the fork's removed APIs.
+Update: the vendored pin has since moved to stock **v1.1.0** (`2ca32666`),
+then **v1.2.0** (`4b326040`). The v1.2.0 bump is ABI/FFI-compatible with the
+Rust bindings, with one behavioral change: `ggml_flash_attn_ext_impl` now
+asserts 16-byte-aligned q plane strides (`q->nb[1..4] % 16 == 0`), so the CPU
+graph builder preflight-rejects unaligned q (F32 head_dim < 4) with a typed
+error instead of letting the C assert abort the process. Everything below
+describes the initial v1.0.0 migration and remains the baseline for the
+Rust-side reimplementations of the fork's removed APIs.
 
 ## What changed
 

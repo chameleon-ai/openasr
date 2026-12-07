@@ -1996,6 +1996,14 @@ pub enum GgmlCpuGraphError {
         supported: &'static [usize],
     },
     #[error(
+        "ggml_flash_attn_ext q plane stride nb[{dim}] = {stride_bytes} bytes is not a multiple of {alignment_bytes} bytes; stock ggml >= 1.2.0 asserts this alignment and aborts the process, so the graph shape cannot use flash attention (F32 q needs head_dim >= 4); use a naive-attention fallback"
+    )]
+    FlashAttnExtQStrideUnaligned {
+        dim: usize,
+        stride_bytes: usize,
+        alignment_bytes: usize,
+    },
+    #[error(
         "ggml_flash_attn_rel_pos is CPU-only; backend={backend:?} must keep the naive mul_mat + rel_shift fallback"
     )]
     FlashAttnRelPosCpuOnly { backend: GgmlCpuGraphBackend },
@@ -6420,6 +6428,9 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         }
         self.ensure_flash_attn_ext_compatible(q, k, v)?;
         self.ensure_flash_attn_ext_metal_head_dim_supported(q)?;
+        // Mirrors the stock ggml >= 1.2.0 plane-stride assert; runs last so
+        // callers keep seeing the more specific typed errors above first.
+        self.ensure_flash_attn_ext_q_plane_stride_aligned(q)?;
 
         let mask_raw = if let Some(mask) = mask {
             self.ensure_tensor_type(mask, ffi::GGML_TYPE_F16, "ggml_flash_attn_ext mask")?;
@@ -10465,6 +10476,31 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                 },
             })
         }
+    }
+
+    /// Preflight for the plane-stride alignment stock ggml >= 1.2.0 asserts in
+    /// `ggml_flash_attn_ext_impl` (`q->nb[1] % 16 == 0 && q->nb[2] % 16 == 0 &&
+    /// q->nb[3] % 16 == 0`). The C assert has no size-1 exemption and aborts the
+    /// whole process, so this mirror must not exempt them either: an F32 q with
+    /// head_dim < 4 produces 8-byte head-plane strides and would abort the test
+    /// harness (or, worse, a served request). Reject with a typed error first --
+    /// same fail-closed contract as the contiguity checks above.
+    fn ensure_flash_attn_ext_q_plane_stride_aligned(
+        &self,
+        q: GgmlCpuTensor<'a>,
+    ) -> Result<(), GgmlCpuGraphError> {
+        const MIN_PLANE_STRIDE_BYTES: usize = 16;
+        let layout = self.tensor_layout_prefix(q);
+        for (dim, stride_bytes) in layout.nb.iter().enumerate().skip(1) {
+            if !stride_bytes.is_multiple_of(MIN_PLANE_STRIDE_BYTES) {
+                return Err(GgmlCpuGraphError::FlashAttnExtQStrideUnaligned {
+                    dim,
+                    stride_bytes: *stride_bytes,
+                    alignment_bytes: MIN_PLANE_STRIDE_BYTES,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn type_block_size(&self, type_: i32) -> Result<usize, GgmlCpuGraphError> {
@@ -20118,14 +20154,16 @@ mod tests {
             let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
                 .expect("cpu graph runner should initialize");
             let mut graph = runner.start_graph();
+            // head_dim=4 (not 2): stock ggml >= 1.2.0 asserts 16-byte flash-attn
+            // q plane strides; an F32 head plane is head_dim * 4 bytes.
             let q = graph
-                .new_tensor_4d_f32(2, 1, 1, n_seq, "q")
+                .new_tensor_4d_f32(4, 1, 1, n_seq, "q")
                 .expect("q should allocate");
             let k = graph
-                .new_tensor_4d_f32(2, 2, 1, n_seq, "k")
+                .new_tensor_4d_f32(4, 2, 1, n_seq, "k")
                 .expect("k should allocate");
             let v = graph
-                .new_tensor_4d_f32(2, 2, 1, n_seq, "v")
+                .new_tensor_4d_f32(4, 2, 1, n_seq, "v")
                 .expect("v should allocate");
             let mask = graph
                 .new_tensor_4d_typed(2, 1, 1, n_seq, ffi::GGML_TYPE_F16, "mask")
@@ -20135,7 +20173,7 @@ mod tests {
             graph.set_input(v).expect("v should be input");
             graph.set_input(mask).expect("mask should be input");
             let output = graph
-                .flash_attn_ext(q, k, v, Some(mask), (2.0_f32).sqrt().recip(), 0.0, 0.0)
+                .flash_attn_ext(q, k, v, Some(mask), (4.0_f32).sqrt().recip(), 0.0, 0.0)
                 .expect("flash_attn_ext should build");
             graph.set_output(output).expect("output should be settable");
             graph
@@ -20151,23 +20189,32 @@ mod tests {
                 .set_f16_bits_slice(mask, mask_bits, "mask")
                 .expect("mask upload should succeed");
             graph
-                .compute_output_f32(output, 2 * n_seq)
+                .compute_output_f32(output, 4 * n_seq)
                 .expect("flash_attn_ext should compute")
         }
 
         let neg_inf = f32_to_f16_bits_for_test(f32::NEG_INFINITY);
         let zero = f32_to_f16_bits_for_test(0.0);
-        let q = [1.0, 0.0, 0.0, 1.0];
-        let k = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0];
-        let v = [10.0, 20.0, 30.0, 40.0, -5.0, -6.0, 50.0, 60.0];
+        // head_dim=4: q is one 4-vector per sequence; k/v are two 4-vectors.
+        let q = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let k = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        ];
+        let v = [
+            10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, -5.0, -6.0, 50.0, 60.0, 70.0, 80.0,
+            90.0, 100.0,
+        ];
+        // The flash mask is indexed per KV column (`mp[ic]`), so each sequence
+        // plane carries one entry per KV column. Sequence 0 masks its second KV
+        // column; sequence 1 masks its first.
         let mask = [zero, neg_inf, neg_inf, zero];
 
         let batched = compute_flash_attn(2, &q, &k, &v, &mask);
-        let serial0 = compute_flash_attn(1, &q[0..2], &k[0..4], &v[0..4], &mask[0..2]);
-        let serial1 = compute_flash_attn(1, &q[2..4], &k[4..8], &v[4..8], &mask[2..4]);
+        let serial0 = compute_flash_attn(1, &q[0..4], &k[0..8], &v[0..8], &mask[0..2]);
+        let serial1 = compute_flash_attn(1, &q[4..8], &k[8..16], &v[8..16], &mask[2..4]);
 
-        assert_f32_close(&batched[0..2], &serial0, 1.0e-4);
-        assert_f32_close(&batched[2..4], &serial1, 1.0e-4);
+        assert_f32_close(&batched[0..4], &serial0, 1.0e-4);
+        assert_f32_close(&batched[4..8], &serial1, 1.0e-4);
     }
 
     #[test]
@@ -20540,42 +20587,46 @@ mod tests {
         let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
             .expect("cpu graph runner should initialize");
         let mut graph = runner.start_graph();
+        // head_dim=4 (not 2): stock ggml >= 1.2.0 asserts 16-byte flash-attn q
+        // plane strides, and an F32 head plane is head_dim * 4 bytes.
         let q = graph
-            .new_tensor_3d_f32(2, 1, 1, "q")
+            .new_tensor_3d_f32(4, 1, 1, "q")
             .expect("q allocation should succeed");
         let k = graph
-            .new_tensor_3d_f32(2, 2, 1, "k")
+            .new_tensor_3d_f32(4, 2, 1, "k")
             .expect("k allocation should succeed");
         let v = graph
-            .new_tensor_3d_f32(2, 2, 1, "v")
+            .new_tensor_3d_f32(4, 2, 1, "v")
             .expect("v allocation should succeed");
         graph.set_input(q).expect("q should be input");
         graph.set_input(k).expect("k should be input");
         graph.set_input(v).expect("v should be input");
 
-        let scale = (2.0_f32).sqrt().recip();
+        let scale = (4.0_f32).sqrt().recip();
         let output = graph
             .flash_attn_ext(q, k, v, None, scale, 0.0, 0.0)
             .expect("flash attention should build");
         graph.set_output(output).expect("output should be settable");
 
         graph
-            .set_f32_slice(q, &[1.0, 0.0], "q")
+            .set_f32_slice(q, &[1.0, 0.0, 0.0, 0.0], "q")
             .expect("q upload should succeed");
         graph
-            .set_f32_slice(k, &[1.0, 0.0, 0.0, 1.0], "k")
+            .set_f32_slice(k, &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], "k")
             .expect("k upload should succeed");
         graph
-            .set_f32_slice(v, &[10.0, 20.0, 30.0, 40.0], "v")
+            .set_f32_slice(v, &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0], "v")
             .expect("v upload should succeed");
 
         let actual = graph
-            .compute_output_f32(output, 2)
+            .compute_output_f32(output, 4)
             .expect("flash attention should compute");
         let weights = reference_softmax(&[scale, 0.0]);
         let expected = [
-            weights[0] * 10.0 + weights[1] * 30.0,
-            weights[0] * 20.0 + weights[1] * 40.0,
+            weights[0] * 10.0 + weights[1] * 50.0,
+            weights[0] * 20.0 + weights[1] * 60.0,
+            weights[0] * 30.0 + weights[1] * 70.0,
+            weights[0] * 40.0 + weights[1] * 80.0,
         ];
         for (actual, expected) in actual.iter().copied().zip(expected) {
             assert!(
@@ -21641,6 +21692,55 @@ mod tests {
                 }
             ),
         }
+    }
+
+    /// Stock ggml >= 1.2.0 asserts `q->nb[1..4] % 16 == 0` in
+    /// `ggml_flash_attn_ext_impl` and aborts the process on violation. The
+    /// builder must reject such a q with a typed error instead, with no
+    /// size-1 exemption (the C assert has none either).
+    #[test]
+    fn flash_attn_ext_rejects_unaligned_q_plane_strides_fail_closed() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
+            .expect("cpu graph runner should initialize");
+        let graph = runner.start_graph();
+        // head_dim=2 gives an 8-byte F32 head plane: nb[1] = 8, not a 16-byte
+        // multiple. nb[2] = nb[3] = 8 as well (ne[1..4] chain), so dim 1 fires.
+        let q = graph
+            .new_tensor_2d_f32(2, 2, "q")
+            .expect("q allocation should succeed");
+        let k = graph
+            .new_tensor_2d_f32(2, 2, "k")
+            .expect("k allocation should succeed");
+        let v = graph
+            .new_tensor_2d_f32(2, 2, "v")
+            .expect("v allocation should succeed");
+        match graph.flash_attn_ext(q, k, v, None, 1.0, 0.0, 0.0) {
+            Ok(_) => panic!("unaligned flash_attn_ext q strides must fail closed"),
+            Err(error) => assert_eq!(
+                error,
+                GgmlCpuGraphError::FlashAttnExtQStrideUnaligned {
+                    dim: 1,
+                    stride_bytes: 8,
+                    alignment_bytes: 16,
+                }
+            ),
+        }
+
+        // head_dim=4 keeps every plane stride a 16-byte multiple and must build.
+        let aligned_q = graph
+            .new_tensor_2d_f32(4, 1, "aligned_q")
+            .expect("aligned q allocation should succeed");
+        let aligned_k = graph
+            .new_tensor_2d_f32(4, 2, "aligned_k")
+            .expect("aligned k allocation should succeed");
+        let aligned_v = graph
+            .new_tensor_2d_f32(4, 2, "aligned_v")
+            .expect("aligned v allocation should succeed");
+        assert!(
+            graph
+                .flash_attn_ext(aligned_q, aligned_k, aligned_v, None, 1.0, 0.0, 0.0)
+                .is_ok()
+        );
     }
 
     #[test]

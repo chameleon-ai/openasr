@@ -6456,24 +6456,38 @@ mod tests {
 
     #[test]
     fn tiny_synthetic_one_step_logits_are_finite() {
+        // hidden=8 with 2 heads (head_dim=4, not 2): stock ggml >= 1.2.0 asserts
+        // 16-byte flash-attn q plane strides and an F32 head plane is
+        // head_dim * 4 bytes, so the cross-attention flash path needs head_dim >= 4.
+        const HIDDEN: usize = 8;
+        const HEADS: usize = 2;
+        const VOCAB: usize = 16;
+        const FRAMES: usize = 2;
+        const MLP_HIDDEN: usize = 2 * HIDDEN;
         let metadata = WhisperDecoderGraphMetadata {
             decoder_layers: 1,
-            decoder_hidden_size: 4,
-            decoder_attention_heads: 2,
-            vocab_size: 16,
+            decoder_hidden_size: HIDDEN,
+            decoder_attention_heads: HEADS,
+            vocab_size: VOCAB,
             semantic_context_positions: 8,
         };
         let binding = WhisperDecoderTensorBindingSeam {
-            token_embedding_weight: Some(tensor("model.decoder.embed_tokens.weight", &[16, 4])),
+            token_embedding_weight: Some(tensor(
+                "model.decoder.embed_tokens.weight",
+                &[VOCAB as u64, HIDDEN as u64],
+            )),
             position_embedding_weight: Some(tensor(
                 "model.decoder.embed_positions.weight",
-                &[8, 4],
+                &[8, HIDDEN as u64],
             )),
-            final_norm_weight: Some(tensor("model.decoder.layer_norm.weight", &[4])),
-            final_norm_bias: Some(tensor("model.decoder.layer_norm.bias", &[4])),
-            output_projection_weight: Some(tensor("model.decoder.embed_tokens.weight", &[16, 4])),
+            final_norm_weight: Some(tensor("model.decoder.layer_norm.weight", &[HIDDEN as u64])),
+            final_norm_bias: Some(tensor("model.decoder.layer_norm.bias", &[HIDDEN as u64])),
+            output_projection_weight: Some(tensor(
+                "model.decoder.embed_tokens.weight",
+                &[VOCAB as u64, HIDDEN as u64],
+            )),
             output_projection_bias: None,
-            layers: vec![one_layer_binding()],
+            layers: vec![tiny_synthetic_layer_binding(HIDDEN, MLP_HIDDEN)],
         };
         let materialization = WhisperDecoderTensorMaterializationSeam {
             source_label: "test-fixture",
@@ -6481,28 +6495,30 @@ mod tests {
         };
         let input_shape = WhisperDecoderGraphInputShape {
             token_count: 3,
-            encoder_frames: 2,
-            hidden_size: 4,
+            encoder_frames: FRAMES,
+            hidden_size: HIDDEN,
         };
         let plan =
             build_whisper_decoder_graph_plan(metadata, &binding, &materialization, input_shape)
                 .expect("decoder graph plan should succeed");
         let source = MockTensorSource::from_plan(&plan);
 
+        // [encoder_frames, hidden] = [2, 8] = 16 elements.
+        let encoder_hidden_state = vec![
+            0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, //
+            0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6,
+        ];
         for use_cross_flash_attention in [false, true] {
             let output = run_whisper_decoder_greedy_step_ggml_v0(
                 &plan,
                 &WhisperDecoderGraphExecutionInput {
                     decoder_prefix_tokens: vec![1],
-                    encoder_hidden_state: vec![
-                        0.1, 0.2, 0.3, 0.4, //
-                        0.5, 0.6, 0.7, 0.8,
-                    ],
+                    encoder_hidden_state: encoder_hidden_state.clone(),
                     encoder_layout: WhisperDecoderHiddenStateLayout::SequenceHidden,
                 },
                 &source,
                 WhisperDecoderGraphExecutionConfig {
-                    attention_heads: 2,
+                    attention_heads: HEADS,
                     use_self_flash_attention: false,
                     use_cross_flash_attention,
                     collect_cross_attention: false,
@@ -6512,8 +6528,8 @@ mod tests {
             .expect("one-step decoder graph must execute");
 
             assert_eq!(output.prefix_len, 1);
-            assert_eq!(output.vocab_size, 16);
-            assert_eq!(output.logits.len(), 16);
+            assert_eq!(output.vocab_size, VOCAB);
+            assert_eq!(output.logits.len(), VOCAB);
             assert!(
                 output.logits.iter().all(|value| value.is_finite()),
                 "decoder logits should be finite with cross_flash={use_cross_flash_attention}: {:?}",
@@ -6524,15 +6540,12 @@ mod tests {
             &plan,
             &WhisperDecoderGraphExecutionInput {
                 decoder_prefix_tokens: vec![1],
-                encoder_hidden_state: vec![
-                    0.1, 0.2, 0.3, 0.4, //
-                    0.5, 0.6, 0.7, 0.8,
-                ],
+                encoder_hidden_state,
                 encoder_layout: WhisperDecoderHiddenStateLayout::SequenceHidden,
             },
             &source,
             WhisperDecoderGraphExecutionConfig {
-                attention_heads: 2,
+                attention_heads: HEADS,
                 use_self_flash_attention: false,
                 use_cross_flash_attention: true,
                 collect_cross_attention: true,
@@ -6543,7 +6556,7 @@ mod tests {
         let frame_probs = output
             .last_token_cross_attention_frame_probs
             .expect("cross-attention collection should return frame probabilities");
-        assert_eq!(frame_probs.len(), 2);
+        assert_eq!(frame_probs.len(), FRAMES);
         assert!(frame_probs.iter().all(|value| value.is_finite()));
         let sum = frame_probs.iter().sum::<f32>();
         assert!((sum - 1.0).abs() < 1.0e-4, "sum={sum}");
@@ -6976,6 +6989,94 @@ mod tests {
                 delta <= tolerance,
                 "mismatch at {idx}: actual={actual} expected={expected} delta={delta}"
             );
+        }
+    }
+
+    /// Layer binding sized for the synthetic one-step test's hidden width
+    /// (`hidden` with a 2x MLP), keeping head_dim = hidden / heads at 4 so the
+    /// flash-attention q plane strides satisfy the stock ggml >= 1.2.0 contract.
+    fn tiny_synthetic_layer_binding(
+        hidden: usize,
+        mlp_hidden: usize,
+    ) -> WhisperDecoderLayerTensorBinding {
+        let h = hidden as u64;
+        let m = mlp_hidden as u64;
+        WhisperDecoderLayerTensorBinding {
+            self_attn_norm_weight: Some(tensor(
+                "model.decoder.layers.0.self_attn_layer_norm.weight",
+                &[h],
+            )),
+            self_attn_norm_bias: Some(tensor(
+                "model.decoder.layers.0.self_attn_layer_norm.bias",
+                &[h],
+            )),
+            self_attn_q_weight: Some(tensor(
+                "model.decoder.layers.0.self_attn.q_proj.weight",
+                &[h, h],
+            )),
+            self_attn_q_bias: Some(tensor("model.decoder.layers.0.self_attn.q_proj.bias", &[h])),
+            self_attn_k_weight: Some(tensor(
+                "model.decoder.layers.0.self_attn.k_proj.weight",
+                &[h, h],
+            )),
+            self_attn_v_weight: Some(tensor(
+                "model.decoder.layers.0.self_attn.v_proj.weight",
+                &[h, h],
+            )),
+            self_attn_v_bias: Some(tensor("model.decoder.layers.0.self_attn.v_proj.bias", &[h])),
+            self_attn_out_weight: Some(tensor(
+                "model.decoder.layers.0.self_attn.out_proj.weight",
+                &[h, h],
+            )),
+            self_attn_out_bias: Some(tensor(
+                "model.decoder.layers.0.self_attn.out_proj.bias",
+                &[h],
+            )),
+            cross_attn_norm_weight: Some(tensor(
+                "model.decoder.layers.0.encoder_attn_layer_norm.weight",
+                &[h],
+            )),
+            cross_attn_norm_bias: Some(tensor(
+                "model.decoder.layers.0.encoder_attn_layer_norm.bias",
+                &[h],
+            )),
+            cross_attn_q_weight: Some(tensor(
+                "model.decoder.layers.0.encoder_attn.q_proj.weight",
+                &[h, h],
+            )),
+            cross_attn_q_bias: Some(tensor(
+                "model.decoder.layers.0.encoder_attn.q_proj.bias",
+                &[h],
+            )),
+            cross_attn_k_weight: Some(tensor(
+                "model.decoder.layers.0.encoder_attn.k_proj.weight",
+                &[h, h],
+            )),
+            cross_attn_v_weight: Some(tensor(
+                "model.decoder.layers.0.encoder_attn.v_proj.weight",
+                &[h, h],
+            )),
+            cross_attn_v_bias: Some(tensor(
+                "model.decoder.layers.0.encoder_attn.v_proj.bias",
+                &[h],
+            )),
+            cross_attn_out_weight: Some(tensor(
+                "model.decoder.layers.0.encoder_attn.out_proj.weight",
+                &[h, h],
+            )),
+            cross_attn_out_bias: Some(tensor(
+                "model.decoder.layers.0.encoder_attn.out_proj.bias",
+                &[h],
+            )),
+            mlp_norm_weight: Some(tensor(
+                "model.decoder.layers.0.final_layer_norm.weight",
+                &[h],
+            )),
+            mlp_norm_bias: Some(tensor("model.decoder.layers.0.final_layer_norm.bias", &[h])),
+            mlp_fc1_weight: Some(tensor("model.decoder.layers.0.fc1.weight", &[m, h])),
+            mlp_fc1_bias: Some(tensor("model.decoder.layers.0.fc1.bias", &[m])),
+            mlp_fc2_weight: Some(tensor("model.decoder.layers.0.fc2.weight", &[h, m])),
+            mlp_fc2_bias: Some(tensor("model.decoder.layers.0.fc2.bias", &[h])),
         }
     }
 
