@@ -29,7 +29,10 @@ pub(crate) const NEMOTRON_TRANSCRIBE_CHAT_SUFFIX: &str =
 pub(crate) const NEMOTRON_TRANSCRIBE_AUDIO_LOCATOR: &str = "<|audio|>";
 
 /// Served default transcription prompt (verbatim; keep the same language).
-pub(crate) const NEMOTRON_TRANSCRIBE_TRANSCRIBE_PROMPT: &str = "Produce a verbatim transcript of the audio. Preserve named entities, abbreviations, numbers, dates, measurements, acronyms, and technical terms as clearly as possible. Keep the same language as spoken and do not translate. <|audio|>";
+/// EXPERIMENT (uncommitted): NVIDIA's prompt-guide verbatim instruction, which
+/// adds the explicit "Output: transcript only" constraint absent from the
+/// reference served default. A/B against the old prompt on claire-uvr.
+pub(crate) const NEMOTRON_TRANSCRIBE_TRANSCRIBE_PROMPT: &str = "Audio transcription. Language: as spoken. Wording: verbatim, including fillers and repetitions. Formatting: punctuation and capitalization. Output: transcript only. <|audio|>";
 /// Diarize prompt (in-decoder speaker tags). Served only when the request
 /// asks for speaker diarization.
 pub(crate) const NEMOTRON_TRANSCRIBE_DIARIZE_PROMPT: &str = "Transcribe this audio. Include all spoken words and verbal fillers. Write numbers as spoken. Use no punctuation and no capitalization. Start every speaker turn with a speaker tag such as <spk:0>, <spk:1>, <spk:2>, etc.; assign one stable tag per speaker and keep speaker identities consistent. Output only the speaker-tagged transcript. <|audio|>";

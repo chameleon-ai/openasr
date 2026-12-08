@@ -519,12 +519,66 @@ fn is_speaker_markup(span: &str) -> bool {
 /// `<ev:aside` (bibi, no closing `>`).
 fn is_markup_fragment(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
-    const FRAGMENT_PREFIXES: [&str; 8] = [
+    const MARKERS: [&str; 8] = [
         "<ev:", "<sty:", "<ev", "<sty", "<spk", "</", "</ev", "</sty",
     ];
-    FRAGMENT_PREFIXES
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
+    // A truncated tag can be glued to a metadata value ("1</ev:",
+    // "audio</ev:source-modality"), so check anywhere in the token, not just
+    // at its start. Genuine speech with a literal '<' is rare.
+    MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// If `span` is a bare opening event/style tag (`<ev:key>`, `<sty:key>`),
+/// return its key. Tags with attributes (`<ev:ev-step end="true">`) and all
+/// closing tags return `None`: those are removed as ordinary spans.
+fn event_tag_key(span: &str) -> Option<&str> {
+    let inner = span.strip_prefix('<')?.strip_suffix('>')?;
+    if inner.starts_with('/') || inner.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = inner.to_ascii_lowercase();
+    let is_event = lower.starts_with("ev:")
+        || lower.starts_with("sty:")
+        || matches!(
+            lower.as_str(),
+            "voice" | "tone" | "emotion" | "manner" | "style"
+        );
+    is_event.then_some(inner)
+}
+
+/// Case-insensitive substring index, or `None`.
+fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .to_ascii_lowercase()
+        .find(&needle.to_ascii_lowercase())
+}
+
+/// Strip a JSON metadata tail the model sometimes appends after a transcript
+/// (`...", "duration": "00:17.52", "speaker": "female", "transcript":`).
+/// The fields are model meta-commentary, never spoken words. Only a field
+/// preceded by `", ` is a delimiter, so ordinary speech is untouched.
+fn strip_json_metadata_tail(text: &str) -> &str {
+    const FIELDS: [&str; 8] = [
+        "duration",
+        "speaker",
+        "transcript",
+        "language",
+        "format",
+        "confidence",
+        "start",
+        "end",
+    ];
+    let mut cut = text.len();
+    for field in FIELDS {
+        let needle = format!("\", \"{field}\":");
+        if let Some(i) = text.find(&needle) {
+            cut = cut.min(i);
+        }
+    }
+    if cut == text.len() {
+        return text;
+    }
+    text[..cut].trim_end_matches(|c: char| c == '"' || c.is_whitespace())
 }
 
 /// Whether a token is an intra-decode timing stamp rather than speech. The
@@ -723,13 +777,37 @@ fn strip_scaffolding_markup(text: &str, preserve_speaker_tags: bool) -> String {
             break;
         };
         let span = &tail[..=close];
+        let after = &tail[close + 1..];
+        // A SALM metadata block is a run of `<ev:key>value</ev:key>` pairs.
+        // The values ("synthetic", "wav", "16", ...) are annotation data, not
+        // speech, so drop the whole matched pair instead of just its tags.
+        // A decode cut off before the closing tag leaves a value followed by
+        // a truncated fragment, handled token-wise in pass 2.
+        if let Some(key) = event_tag_key(span) {
+            let close_tag = format!("</{key}>");
+            if let Some(end) = find_ci(after, &close_tag).filter(|&i| i <= 128) {
+                // Only a simple value pair (`<ev:key>value</ev:key>`) is
+                // metadata: its value is one short token (a number, a clock,
+                // "wav", "linear-pcm"). A wrapper around speech or another tag
+                // keeps its content: "<ev:window-message>Two minute</ev:...>".
+                let value = &after[..end];
+                if !value.contains('<')
+                    && !value.chars().any(char::is_whitespace)
+                    && value.len() <= 24
+                {
+                    rest = &after[end + close_tag.len()..];
+                    removed = true;
+                    continue;
+                }
+            }
+        }
         let keep = preserve_speaker_tags && is_speaker_markup(span);
         if !keep {
             removed = true;
         } else {
             out.push_str(span);
         }
-        rest = &tail[close + 1..];
+        rest = after;
     }
     out.push_str(rest);
     // Pass 2: token-wise scaffolding (unterminated fragments, timing stamps).
@@ -749,16 +827,18 @@ fn strip_scaffolding_markup(text: &str, preserve_speaker_tags: bool) -> String {
         }
         cleaned.push_str(token);
     }
-    if !removed_any {
+    let result = if !removed_any {
         // No tag/token removal: a leading voice-attribute annotation can
         // still open an otherwise clean transcript (measured on bonnie).
-        return strip_leading_voice_attributes(&out).to_owned();
-    }
-    // Tag/token removal leaves doubled/orphaned whitespace. The CTC alignment
-    // target is whitespace-normalised by `clean_sot_transcript`, so do the
-    // same here to keep `text` and the aligned words consistent.
-    let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    strip_leading_voice_attributes(&normalized).to_string()
+        strip_leading_voice_attributes(&out).to_owned()
+    } else {
+        // Tag/token removal leaves doubled/orphaned whitespace. The CTC
+        // alignment target is whitespace-normalised by `clean_sot_transcript`,
+        // so do the same here to keep `text` and the aligned words consistent.
+        let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        strip_leading_voice_attributes(&normalized).to_string()
+    };
+    strip_json_metadata_tail(&result).to_owned()
 }
 
 impl NemotronTranscribeGgmlExecutor {
@@ -1666,6 +1746,39 @@ mod tests {
         assert_eq!(
             strip_scaffolding_markup("whispering, excited, playful", false),
             ""
+        );
+    }
+
+    #[test]
+    fn scaffolding_strip_removes_metadata_blocks_and_json_tails() {
+        // claire-uvr's format-metadata block, cut off before its last `>`.
+        // The `<ev:key>value</ev:key>` values are annotation data, not speech;
+        // the truncated `1</ev:` is an embedded fragment. Whole slice -> empty.
+        let claire = "<ev:audio> <ev:segment> <ev:channel>0</ev:channel> \
+                      <ev:start>00:00.00</ev:start> <ev:end>00:20.00</ev:end> \
+                      <ev:source>synthetic</ev:source> <ev:modality>audio</ev:modality> \
+                      <ev:format>wav</ev:format> <ev:encoding>linear-pcm</ev:encoding> \
+                      <ev:bitdepth>16</ev:bitdepth> <ev:channels>1</ev:";
+        assert_eq!(strip_scaffolding_markup(claire, false), "");
+        // The other measured shape ends in `audio</ev:source-modality` (tag
+        // truncated before its closing `y>`).
+        let claire2 = "<ev:audio> <ev:segment> <ev:channel>0</ev:channel> \
+                       <ev:source-channel>0</ev:source-channel> \
+                       <ev:source-modality>audio</ev:source-modality";
+        assert_eq!(strip_scaffolding_markup(claire2, false), "");
+        // Real speech that merely contains a '<' unrelated to SALM markup is
+        // kept (the marker scan is narrow).
+        let speech = "I'm sorry I sound really high-pitched all the time, okay?";
+        assert_eq!(strip_scaffolding_markup(speech, false), speech);
+        // ali's JSON metadata tail: the model appended response fields after
+        // the transcript. Only the JSON fields are dropped, not the speech.
+        let ali = "Hey. Hey. Hey, I know that you're awake. No, no, no, it's okay. \
+                   I can smell those nightmares a mile away. recording.\", \
+                   \"duration\": \"00:17.52\", \"speaker\": \"female\", \"transcript\":";
+        assert_eq!(
+            strip_scaffolding_markup(ali, false),
+            "Hey. Hey. Hey, I know that you're awake. No, no, no, it's okay. \
+             I can smell those nightmares a mile away. recording."
         );
     }
 
