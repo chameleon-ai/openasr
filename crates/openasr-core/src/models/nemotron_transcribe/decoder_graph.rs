@@ -609,17 +609,25 @@ fn attention_block<'a>(
         )
         .map_err(map)?;
     // Keep (head_dim, span, kv_heads) layout; q permuted to (head_dim, t, heads).
-    let k3 = graph.cont(k_span).map_err(map)?;
-    let v3 = graph.cont(v_span).map_err(map)?;
+    // The span views are row-contiguous slices of the resident arenas: dim 0 is
+    // head_dim with the element-size stride, which is all `mul_mat` requires of
+    // its LHS (the CPU kernel indexes rows via nb01/nb02, and the HIP backend's
+    // supports_op checks only nb0). Passing the strided view straight in avoids
+    // a full-span contiguous copy of K per layer per step.
     let q3 = graph
         .cont(graph.permute(q4, 0, 2, 1, 3).map_err(map)?)
         .map_err(map)?;
-    let scores = graph.mul_mat(k3, q3).map_err(map)?; // (span, t, heads)
+    let scores = graph.mul_mat(k_span, q3).map_err(map)?; // (span, t, heads)
     let probs = graph
         .soft_max_ext(scores, prefill_mask, NEMOTRON_TRANSCRIBE_ATTN_SCALE, 0.0)
         .map_err(map)?;
+    // The context matmul contracts over the span, so its LHS needs the span as
+    // dim 0 with the element-size stride -- a layout the head_dim-innermost
+    // arena cannot expose as a view. Permute the strided span view and make it
+    // contiguous in one pass; the old code made two full-span copies here (a
+    // contiguous (head_dim, span, kv_heads) intermediate, then its transpose).
     let v_t = graph
-        .cont(graph.permute(v3, 1, 0, 2, 3).map_err(map)?)
+        .cont(graph.permute(v_span, 1, 0, 2, 3).map_err(map)?)
         .map_err(map)?; // (span, head_dim, kv_heads)
     let context = graph.mul_mat(v_t, probs).map_err(map)?; // (head_dim, t, heads)
     let merged = graph
