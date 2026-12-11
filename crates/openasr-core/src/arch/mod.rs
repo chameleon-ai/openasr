@@ -71,6 +71,10 @@ const COHERE_V2_EXECUTION: ExecutionCapabilities = ExecutionCapabilities::new(tr
         AcceleratedPlacementCapabilities::FULL_DEVICE,
     )
     .with_provider(
+        ExecutionProvider::Hip,
+        AcceleratedPlacementCapabilities::FULL_DEVICE,
+    )
+    .with_provider(
         ExecutionProvider::Vulkan,
         AcceleratedPlacementCapabilities::FULL_DEVICE,
     );
@@ -3785,6 +3789,7 @@ mod tests {
                             provider,
                             ExecutionProvider::Metal
                                 | ExecutionProvider::Cuda
+                                | ExecutionProvider::Hip
                                 | ExecutionProvider::Vulkan
                         )
                     );
