@@ -19,11 +19,17 @@ use crate::metrics::gtt_memory_bytes;
 #[cfg(test)]
 use super::offload::binding_ceiling;
 
-/// Encoder graph scratch per second of audio, with safety margin. Measurements
-/// on the discrete card (all experts offloaded to host): 1.70 GiB @ 11 s and
-/// 13.6 GiB @ 88 s, i.e. ~155 MiB/s. Reserve 192 MiB/s (~24% margin) for
-/// driver allocation spikes and the CTC/encoder projection buffers.
-pub(crate) const ENCODER_SCRATCH_BYTES_PER_SECOND: u64 = 192 * 1024 * 1024;
+/// Encoder graph scratch per second of audio, re-based from the old 192 MiB/s
+/// budget. Measurements on the discrete card (all experts offloaded to host):
+/// 1.70 GiB @ 11 s and 13.6 GiB @ 88 s, i.e. ~155 MiB/s. Budget 170 MiB/s:
+/// a ~10% margin over the measured rate. The old 192 MiB/s budgeted a ~24%
+/// margin that priced one whole expert block out of residency on a 16 GB card;
+/// dropping to the measured rate left too little live VRAM for first-candidate
+/// graph admission (frequent CapacityUnavailable retries). At 170 the 16 GB
+/// plan frees one Q2_0 block and keeps the 19 s slice. The separate 512 MiB
+/// admission margin (offload.rs) and 50% post-residency headroom cap remain
+/// as the larger safety reserves.
+pub(crate) const ENCODER_SCRATCH_BYTES_PER_SECOND: u64 = 170 * 1024 * 1024;
 
 /// Fraction of the post-weight headroom reserved for the encoder graph.
 ///
@@ -39,10 +45,9 @@ pub(crate) const ENCODER_SCRATCH_BYTES_PER_SECOND: u64 = 192 * 1024 * 1024;
 const ENCODER_GRAPH_MEMORY_FRACTION_BASIS_POINTS: u64 = 4_000; // 40%
 
 /// Rate at which the ggml scheduler actually *charges* the encoder graph when
-/// admitting it, i.e. the measured 155 MiB/s flash-attention graph scratch
-/// (`arch/mod.rs`) without the 24% budgeting margin added to
-/// `ENCODER_SCRATCH_BYTES_PER_SECOND`. Admission is the binding constraint, so
-/// the second bound below uses this rate, not the budgeting rate.
+/// admitting it: the measured 155 MiB/s flash-attention graph scratch
+/// (`arch/mod.rs`). Kept as its own constant, separate from the higher
+/// budgeting rate, because admission is the binding constraint.
 const ADMISSION_GRAPH_BYTES_PER_SECOND: u64 = 155 * 1024 * 1024;
 
 /// Memory the broker ledger does not account for on a unified-memory host:
@@ -254,7 +259,7 @@ mod tests {
     #[test]
     fn small_card_gets_a_short_slice() {
         // ~10 GB, q2 pack fully offloaded on a discrete card -> ~4 GB resident.
-        // Observed ceiling ~9.0 GB minus ~4 GB resident = ~5 GB, half / 192MiB ~= 13 s.
+        // Observed ceiling ~9.0 GB minus ~4 GB resident = ~5 GB, half / 170MiB ~= 15 s.
         let total = 10 * 1024 * 1024 * 1024;
         let seconds = slice_seconds_from_budget(
             binding_ceiling(total, free_of(total)).unwrap(),

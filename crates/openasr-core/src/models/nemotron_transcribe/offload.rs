@@ -233,8 +233,8 @@ fn spec_for_budget(budget: u64, tensor_index: &GgufTensorIndex) -> Option<HostWe
 }
 
 /// Device footprint of the encoder graph for a slice of `seconds`, using the
-/// same budgeting rate the slice policy uses (measured 155 MiB/s plus a 24%
-/// margin). The decoder graph is prefix-chunked and the topology spans the
+/// same budgeting rate the slice policy uses (170 MiB/s, measured ~155 plus a
+/// ~10% margin). The decoder graph is prefix-chunked and the topology spans the
 /// derived slice, so the encoder is the component that actually scales with
 /// slice length; the context/state arena is accounted separately below.
 fn graph_footprint_bytes(seconds: u64) -> u64 {
@@ -617,8 +617,11 @@ mod tests {
     }
 
     /// The Windows report's 10 GB card: both published AD tiers fit at a 10 s
-    /// slice with 23 of 24 expert blocks offloaded. Their dense payload is the
-    /// same 4,107,332,096 B; only the expert tensor sizes differ.
+    /// slice with 23 of 24 expert blocks offloaded. The rebased 170 MiB/s
+    /// budget leaves that 10 GB residency unchanged; the freed block on this
+    /// host's 16 GB card comes from the ceiling, not from a smaller 10 GB plan.
+    /// Their dense payload is the same 4,107,332,096 B; only the expert tensor
+    /// sizes differ.
     #[test]
     fn ten_gib_card_fits_both_ad_quants_after_experts_are_offloaded() {
         let total = 10_239u64 * 1024 * 1024;
