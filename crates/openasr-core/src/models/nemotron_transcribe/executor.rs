@@ -96,9 +96,13 @@ fn stable_kv_span(required_span: usize) -> usize {
 /// Recovery ladder for a temperature-0 decode cut short by the repeat guard
 /// or stripped to empty. One rung at 0.4 is the default: it is the only
 /// configuration that recovered real speech on both bonnie and mikan without
-/// the GPU faults seen with wider ladders. Override with a comma-separated
-/// list in `OPENASR_NEMOTRON_TEMPERATURE_LADDER`, or set it to `0`/`off` to
-/// disable. Nemotron decoder rounds cost far more than whisper's.
+/// the GPU faults seen with wider ladders (a `[0.4,0.4,0.4]` stress run
+/// recovered the dropped phrase zero times, so more rungs are not a
+/// reliability fix -- the music/noise fallback prompt, not a wider ladder,
+/// carries the recoveries a rung collapses into a loop). Override with a
+/// comma-separated list in `OPENASR_NEMOTRON_TEMPERATURE_LADDER`, or set it
+/// to `0`/`off` to disable. Nemotron decoder rounds cost far more than
+/// whisper's.
 const NEMOTRON_DEFAULT_TEMPERATURE_LADDER: [f32; 1] = [0.4];
 const NEMOTRON_LADDER_BASE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Any recovery round (ladder or fallback prompt) must clear this mean
@@ -108,12 +112,68 @@ const NEMOTRON_LADDER_BASE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 /// and tequila-uvr (0.74, "Heeft die ja!") sit below it, while mikan's genuine
 /// recoveries (3.34 and 4.66) clear it.
 const NEMOTRON_MIN_ADOPT_CTC_SCORE: f32 = 3.0;
+/// A recovery whose mean per-frame score dilutes below the floor above may
+/// still be adopted through the *density* tier: the mean score divided by all
+/// frames, versus the same total restricted to the frames the candidate's
+/// words actually anchor to. On a long window over a music bed most frames are
+/// blank, so a real hook ("Rock lobster." x3 on lobster's slice 2, mean 1.11;
+/// the mermaid verse on slice 10, mean 1.94) keeps a strong emission on its
+/// anchored frames while the blank frames dilute the mean. Three conditions
+/// must hold together (see [`nemotron_recovery_adoptable`]):
+///   - `density >= NEMOTRON_MIN_ADOPT_DENSITY`: the anchored frames carry
+///     real emission, not just the blank bed's.
+///   - `density > mean + NEMOTRON_DENSITY_GAIN`: the emission is concentrated
+///     on the anchored frames, the signature of voiced speech inside a blank
+///     bed.
+///   - `mean < NEMOTRON_MAX_DILUTED_ADOPT_MEAN`: the mean is clearly diluted.
+///     A genuine recovery on a music bed is diluted precisely because most
+///     frames are blank, so its mean is low (measured 1.03-1.94). A candidate
+///     whose mean is already near the adoption floor (ali's task-meta-text
+///     hallucination scored 2.455) is not a diluted recovery; it is fluent
+///     text the floor should judge on its own, and admitting it through the
+///     density tier re-introduced the hallucination regressions the floor
+///     exists to block.
+const NEMOTRON_MIN_ADOPT_DENSITY: f32 = 3.0;
+/// How much the anchored-frame density must exceed the all-frame mean for the
+/// density tier to admit a diluted candidate. Blank music frames drag the
+/// mean toward the blank emission while the anchored frames keep the voiced
+/// emission, so a genuine recovery separates the two by a wide margin; a
+/// hallucination's emission is flat over its few anchored frames and gains
+/// almost nothing.
+const NEMOTRON_DENSITY_GAIN: f32 = 1.0;
+/// Upper bound on the mean for a density-tier adoption: the mean must be
+/// clearly diluted (see [`NEMOTRON_MIN_ADOPT_DENSITY`]). Measured genuine
+/// diluted recoveries sit at 1.03-1.94; the hallucination this excludes sat at
+/// 2.455. Candidates between this bound and [`NEMOTRON_MIN_ADOPT_CTC_SCORE`]
+/// were always rejected by the mean floor, so this only stops the density tier
+/// from reaching into that band.
+const NEMOTRON_MAX_DILUTED_ADOPT_MEAN: f32 = 2.2;
 /// A sampled round must beat the incumbent's mean per-label CTC score by this
 /// much to be adopted (scores are log-probs; the elided full-vocab term is a
 /// per-frame constant, so comparisons across rounds on the same audio hold).
 const NEMOTRON_LADDER_SCORE_MARGIN: f32 = 0.05;
 /// Minimum aligned words before a recovery round's text is trusted.
 const NEMOTRON_MIN_ADOPT_WORDS: usize = 3;
+
+/// Acoustic evidence for one recovery candidate, measured by forced-aligning
+/// the candidate's text against the slice's encoder output with the CTC head.
+#[derive(Clone, Copy, Debug)]
+struct NemotronCtcEvidence {
+    /// Total Viterbi path score divided by ALL CTC frames. The denominator is
+    /// fixed across candidates so a short text cannot win by being short; on a
+    /// window with a music bed most frames are blank and dilute this mean.
+    mean: f32,
+    /// Total path score divided by the frames the candidate's words actually
+    /// anchor to (the union of the aligned word spans). Genuine speech keeps a
+    /// strong emission exactly where its words sit, so the density stays high
+    /// even when blank music frames dilute the mean; text hallucinated over a
+    /// music bed anchors to a few frames with weak emission, so its density
+    /// stays near its low mean.
+    density: f32,
+    words: usize,
+    /// `failed_streams + unmatched_words`.
+    failed: usize,
+}
 
 /// Decide whether a recovery round (a temperature-ladder rung or the music/noise
 /// fallback prompt) may replace the incumbent text for a slice.
@@ -133,18 +193,42 @@ const NEMOTRON_MIN_ADOPT_WORDS: usize = 3;
 /// ali). A guard cut is a hard stop, so rejecting its recovery leaves the rest
 /// of the slice with no decode at all. Keep only the requirement that at least
 /// one word anchored to the audio; the score floor is the calibrated gate.
+///
+/// WHY THE ADOPTION FLOOR IS TWO-TIER: the mean per-frame floor was calibrated
+/// on speech-dominated windows, where a genuine recovery's emission covers
+/// most frames. On a 20 s window over a sung bed the blank frames dilute a
+/// real recovery below it (lobster slice 2's "Rock lobster." x3 scores 1.11
+/// mean, slice 10's mermaid verse 1.94). The density tier admits such a
+/// diluted candidate only when three conditions hold together: the anchored
+/// frames carry real emission (`density >= NEMOTRON_MIN_ADOPT_DENSITY`), that
+/// emission is concentrated on the anchored frames rather than flat
+/// (`density > mean + NEMOTRON_DENSITY_GAIN`), and the mean is clearly diluted
+/// (`mean < NEMOTRON_MAX_DILUTED_ADOPT_MEAN`). The last condition is what
+/// keeps fluent hallucinations out: ali's task-meta-text fallback scored mean
+/// 2.455 / density 9.481 -- high enough emission to clear the density bar, but
+/// a mean far above every genuine diluted recovery (1.03-1.94), the signature
+/// of text that aligns well across the whole window instead of a real hook
+/// buried under a blank music bed.
 fn nemotron_recovery_adoptable(
-    score: f32,
-    words: usize,
-    failed: usize,
+    evidence: NemotronCtcEvidence,
     incumbent: Option<(f32, usize)>,
 ) -> bool {
-    score >= NEMOTRON_MIN_ADOPT_CTC_SCORE
+    let NemotronCtcEvidence {
+        mean,
+        density,
+        words,
+        failed,
+    } = evidence;
+    let score_floor_met = mean >= NEMOTRON_MIN_ADOPT_CTC_SCORE
+        || (density >= NEMOTRON_MIN_ADOPT_DENSITY
+            && density > mean + NEMOTRON_DENSITY_GAIN
+            && mean < NEMOTRON_MAX_DILUTED_ADOPT_MEAN);
+    score_floor_met
         && words >= NEMOTRON_MIN_ADOPT_WORDS
         && failed < words
         && match incumbent {
             Some((incumbent_score, incumbent_words)) => {
-                score > incumbent_score + NEMOTRON_LADDER_SCORE_MARGIN && words >= incumbent_words
+                mean > incumbent_score + NEMOTRON_LADDER_SCORE_MARGIN && words >= incumbent_words
             }
             None => true,
         }
@@ -644,19 +728,25 @@ fn is_timing_scaffold(token: &str) -> bool {
 /// `<ev:voice>` tag leaves the descriptor list, which is never part of the
 /// spoken transcript. The list leads with demographic descriptors ("female",
 /// "young") before the vocal qualities, so both groups are vocabulary.
+/// lobster's slice 1 measured the same shape with group-descriptor nouns:
+/// "Female, child, male, adult, elderly, group, crowd".
 ///
 /// The vocabulary is deliberately narrow: only words that plausibly head a
 /// SALM voice annotation. The run must open the transcript and hold at least
 /// two of them, so an attribute word inside genuine prose ("the childlike
 /// wonder of it all", "young children were playing") is not mistaken for one
 /// -- a single descriptor followed by a non-descriptor is not a run.
-const VOICE_ATTRIBUTE_TOKENS: [&str; 22] = [
+const VOICE_ATTRIBUTE_TOKENS: [&str; 26] = [
     // Demographic descriptors that lead a SALM <ev:voice> annotation.
     "female",
     "male",
     "young",
     "old",
     "adult",
+    "child",
+    "elderly",
+    "group",
+    "crowd",
     // Vocal qualities.
     "high-pitched",
     "low-pitched",
@@ -1046,8 +1136,9 @@ impl NemotronTranscribeGgmlExecutor {
                 // Forced-alignment evidence for ladder round selection. The
                 // CTC head projects only the round's target columns, so this
                 // must re-run per candidate; it is still much cheaper than an
-                // extra decoder pass. Returns (mean per-label path score,
-                // aligned word count, failed-stream/unmatched count).
+                // extra decoder pass. Returns the acoustic evidence struct
+                // (mean/density per-frame path score, aligned word count,
+                // failed-stream/unmatched count).
                 let ev_frames = encoder_output.frames;
                 let ev_speakers = super::encoder_graph::NEMOTRON_TRANSCRIBE_NUM_SPEAKERS;
                 let mut ev_speaker_probs = vec![0.0f32; ev_frames * ev_speakers];
@@ -1062,7 +1153,7 @@ impl NemotronTranscribeGgmlExecutor {
                     max_word_frames: 12 * CTC_UPSAMPLING,
                     ..Default::default()
                 };
-                let mut ctc_evidence = |text: &str| -> Option<(f32, usize, usize)> {
+                let mut ctc_evidence = |text: &str| -> Option<NemotronCtcEvidence> {
                     if !word_timestamps {
                         return None;
                     }
@@ -1101,10 +1192,38 @@ impl NemotronTranscribeGgmlExecutor {
                     // (mostly blank), so normalising by label count rewards
                     // short hallucinated texts. Per-frame normalisation keeps
                     // the denominator fixed across candidate texts.
-                    let score = aligned.scores.iter().sum::<f32>() / ev_ctc_frames as f32;
+                    let total: f32 = aligned.scores.iter().sum();
+                    let mean = total / ev_ctc_frames as f32;
+                    // Density: the same total restricted to the frames the
+                    // words anchor to. A genuine recovery keeps strong
+                    // emission where its words sit; hallucinated text over a
+                    // music bed anchors to few weak-emission frames, so its
+                    // density stays near its (low) mean.
+                    let mut anchor_mask = vec![false; ev_ctc_frames];
+                    let mut anchored_frames = 0usize;
+                    for word in &aligned.words {
+                        let start = word.start_frame.max(0).min(ev_ctc_frames as i32 - 1);
+                        let end = word.end_frame.max(start).min(ev_ctc_frames as i32 - 1);
+                        for t in start..=end {
+                            if !anchor_mask[t as usize] {
+                                anchor_mask[t as usize] = true;
+                                anchored_frames += 1;
+                            }
+                        }
+                    }
+                    let density = if anchored_frames > 0 {
+                        total / anchored_frames as f32
+                    } else {
+                        f32::NEG_INFINITY
+                    };
                     let failed = aligned.failed_streams.len()
                         + aligned.refinement.unmatched_words.max(0) as usize;
-                    Some((score, aligned.words.len(), failed))
+                    Some(NemotronCtcEvidence {
+                        mean,
+                        density,
+                        words: aligned.words.len(),
+                        failed,
+                    })
                 };
 
                 // One scratch allocation for every decode pass in this slice
@@ -1224,7 +1343,7 @@ impl NemotronTranscribeGgmlExecutor {
                     let mut best_round: Option<(
                         crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeResult,
                         String,
-                        (f32, usize, usize),
+                        NemotronCtcEvidence,
                     )> = None;
                     for (i, &temperature) in rungs.iter().enumerate() {
                         let seed = NEMOTRON_LADDER_BASE_SEED
@@ -1276,24 +1395,22 @@ impl NemotronTranscribeGgmlExecutor {
                         let Some(evidence) = ctc_evidence(&round_text) else {
                             continue;
                         };
-                        let (score, words, failed) = evidence;
                         let eligible = nemotron_recovery_adoptable(
-                            score,
-                            words,
-                            failed,
-                            incumbent.map(|(inc_score, inc_words, _)| (inc_score, inc_words)),
+                            evidence,
+                            incumbent.map(|inc| (inc.mean, inc.words)),
                         );
                         let better = eligible
                             && best_round
                                 .as_ref()
-                                .is_none_or(|(_, _, (best_score, _, _))| score > *best_score);
+                                .is_none_or(|(_, _, best)| evidence.mean > best.mean);
                         eprintln!(
-                            "openasr_nemotron_transcribe stage=temperature_ladder event=round_evidence round={} temperature={} score={:.3} words={} failed={} eligible={} text={:?}",
+                            "openasr_nemotron_transcribe stage=temperature_ladder event=round_evidence round={} temperature={} score={:.3} density={:.3} words={} failed={} eligible={} text={:?}",
                             i + 2,
                             temperature,
-                            score,
-                            words,
-                            failed,
+                            evidence.mean,
+                            evidence.density,
+                            evidence.words,
+                            evidence.failed,
                             eligible,
                             round_text
                         );
@@ -1303,9 +1420,10 @@ impl NemotronTranscribeGgmlExecutor {
                     }
                     if let Some((round, round_text, evidence)) = best_round {
                         eprintln!(
-                            "openasr_nemotron_transcribe stage=temperature_ladder event=round_adopted score={:.3} words={} text={:?}",
-                            evidence.0,
-                            evidence.1,
+                            "openasr_nemotron_transcribe stage=temperature_ladder event=round_adopted score={:.3} density={:.3} words={} text={:?}",
+                            evidence.mean,
+                            evidence.density,
+                            evidence.words,
                             round_text
                         );
                         result = round;
@@ -1344,16 +1462,35 @@ impl NemotronTranscribeGgmlExecutor {
                         // not sit on voiced frames. Without evidence (no word
                         // timestamps requested) keep the historical behavior.
                         let accept = match ctc_evidence(&fallback_text) {
-                            Some((score, words, failed)) => {
-                                let ok = nemotron_recovery_adoptable(score, words, failed, None);
-                                if !ok {
+                            Some(evidence) => {
+                                let ok = nemotron_recovery_adoptable(evidence, None);
+                                if ok {
                                     eprintln!(
-                                        "openasr_nemotron_transcribe stage=decode event=empty_transcript_fallback status=rejected_evidence score={score:.3} words={words} failed={failed} text={fallback_text:?}"
+                                        "openasr_nemotron_transcribe stage=decode event=empty_transcript_fallback status=accepted_evidence score={:.3} density={:.3} words={} failed={} text={fallback_text:?}",
+                                        evidence.mean,
+                                        evidence.density,
+                                        evidence.words,
+                                        evidence.failed
+                                    );
+                                } else {
+                                    eprintln!(
+                                        "openasr_nemotron_transcribe stage=decode event=empty_transcript_fallback status=rejected_evidence score={:.3} density={:.3} words={} failed={} text={fallback_text:?}",
+                                        evidence.mean,
+                                        evidence.density,
+                                        evidence.words,
+                                        evidence.failed
                                     );
                                 }
                                 ok
                             }
-                            None => !fallback_text.is_empty(),
+                            None => {
+                                if !fallback_text.is_empty() {
+                                    eprintln!(
+                                        "openasr_nemotron_transcribe stage=decode event=empty_transcript_fallback status=accepted_no_evidence text={fallback_text:?}"
+                                    );
+                                }
+                                !fallback_text.is_empty()
+                            }
                         };
                         if accept && !fallback_text.is_empty() {
                             result = fallback_result;
@@ -1747,6 +1884,21 @@ mod tests {
             strip_scaffolding_markup("whispering, excited, playful", false),
             ""
         );
+        // lobster's slice 1 fallback decode: the same annotation shape with
+        // group-descriptor nouns ("Female, child, male, adult, elderly,
+        // group, crowd"). The whole leading run is scaffolding, not speech.
+        let lobster = "Female, child, male, adult, elderly, group, crowd";
+        assert_eq!(strip_scaffolding_markup(lobster, false), "");
+        // A run of group descriptors followed by speech: only the run goes.
+        let lobster_mixed = "Female, child, male, adult, elderly, group, crowd \
+                             and there they saw a rock.";
+        assert_eq!(
+            strip_scaffolding_markup(lobster_mixed, false),
+            "and there they saw a rock."
+        );
+        // A single group descriptor in prose is not a run.
+        let prose_crowd = "The crowd, excited, gathered at the dock.";
+        assert_eq!(strip_scaffolding_markup(prose_crowd, false), prose_crowd);
     }
 
     #[test]
@@ -1788,15 +1940,34 @@ mod tests {
     #[test]
     fn recovery_adoption_ignores_activity_interval_sparsity() {
         // bibi's fallback: the whole 18 s "Your Mario's in prison" passage.
-        assert!(nemotron_recovery_adoptable(7.901, 69, 4, None));
+        assert!(nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 7.901,
+                density: 7.901,
+                words: 69,
+                failed: 4
+            },
+            None
+        ));
         // rye's fallback: the "kelp from Spongebob" passage past the "beeky" cut.
-        assert!(nemotron_recovery_adoptable(7.367, 39, 4, None));
+        assert!(nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 7.367,
+                density: 7.367,
+                words: 39,
+                failed: 4
+            },
+            None
+        ));
         // coming's ladder rung: "and they don't stop coming" x8; most of the
         // sung words fall outside a Sortformer activity interval.
         assert!(nemotron_recovery_adoptable(
-            9.654,
-            61,
-            40,
+            NemotronCtcEvidence {
+                mean: 9.654,
+                density: 9.654,
+                words: 61,
+                failed: 40
+            },
             Some((8.835, 30))
         ));
     }
@@ -1805,17 +1976,167 @@ mod tests {
     #[test]
     fn recovery_adoption_rejects_hallucinations_and_unanchored_rounds() {
         // ali's fallbacks over the tap bed: fluent text, negative CTC scores.
-        assert!(!nemotron_recovery_adoptable(-0.904, 106, 24, None));
-        assert!(!nemotron_recovery_adoptable(-2.849, 101, 40, None));
+        assert!(!nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: -0.904,
+                density: -0.904,
+                words: 106,
+                failed: 24
+            },
+            None
+        ));
+        assert!(!nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: -2.849,
+                density: -2.849,
+                words: 101,
+                failed: 40
+            },
+            None
+        ));
         // A music-bed hallucination measured below the adoption floor.
-        assert!(!nemotron_recovery_adoptable(1.86, 20, 1, None));
+        assert!(!nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 1.86,
+                density: 1.86,
+                words: 20,
+                failed: 1
+            },
+            None
+        ));
         // Nothing anchored to the audio: no word to adopt.
-        assert!(!nemotron_recovery_adoptable(5.0, 10, 10, None));
+        assert!(!nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 5.0,
+                density: f32::NEG_INFINITY,
+                words: 10,
+                failed: 10
+            },
+            None
+        ));
         // The short-text and incumbent guards still hold.
-        assert!(!nemotron_recovery_adoptable(5.0, 2, 0, None));
-        assert!(!nemotron_recovery_adoptable(5.0, 4, 0, Some((4.0, 10))));
-        assert!(!nemotron_recovery_adoptable(4.02, 10, 0, Some((4.0, 10))));
-        assert!(nemotron_recovery_adoptable(4.1, 10, 0, Some((4.0, 10))));
+        assert!(!nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 5.0,
+                density: 5.0,
+                words: 2,
+                failed: 0
+            },
+            None
+        ));
+        assert!(!nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 5.0,
+                density: 5.0,
+                words: 4,
+                failed: 0
+            },
+            Some((4.0, 10))
+        ));
+        assert!(!nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 4.02,
+                density: 4.02,
+                words: 10,
+                failed: 0
+            },
+            Some((4.0, 10))
+        ));
+        assert!(nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 4.1,
+                density: 4.1,
+                words: 10,
+                failed: 0
+            },
+            Some((4.0, 10))
+        ));
+    }
+
+    /// A genuine recovery on a music-bed window: the mean dilutes below the
+    /// floor, but the frames its words anchor to carry strong emission, so the
+    /// density tier admits it. Two hallucination shapes stay rejected: flat
+    /// emission over its few anchored frames, and a near-floor mean (fluent
+    /// task-meta-text that aligns well across the whole window).
+    #[test]
+    fn recovery_adoption_density_tier_admits_diluted_genuine_recoveries() {
+        // lobster slice 2's hook: "What the what? Rock lobster. x3", mean 1.106
+        // over a 20 s window whose music-bed blanks dilute it; the anchored
+        // frames (the sung hook) carry the real emission.
+        assert!(nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 1.106,
+                density: 7.212,
+                words: 9,
+                failed: 2
+            },
+            None
+        ));
+        // lobster slice 10's mermaid verse: mean 1.936, density 10.922.
+        assert!(nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 1.936,
+                density: 10.922,
+                words: 15,
+                failed: 1
+            },
+            None
+        ));
+        // The flat-emission hallucination the mean floor must keep rejecting:
+        // density stays near its low mean (the lobster-uvr 1.86 case).
+        assert!(!nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 1.86,
+                density: 1.86,
+                words: 20,
+                failed: 1
+            },
+            None
+        ));
+        // ali's task-meta-text fallback: mean 2.455 / density 9.481. High
+        // emission, but the mean is far above every genuine diluted recovery,
+        // the signature of fluent text aligned across the whole window. The
+        // mean bound keeps it out of the density tier.
+        assert!(!nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 2.455,
+                density: 9.481,
+                words: 10,
+                failed: 2
+            },
+            None
+        ));
+        // Density above the floor but not a clear gain over the mean: the
+        // blanks are not diluting a strong signal, so do not admit it.
+        assert!(!nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 1.5,
+                density: 2.2,
+                words: 12,
+                failed: 1
+            },
+            None
+        ));
+        // A density-tier adoption still cannot beat a stronger incumbent.
+        assert!(!nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 1.5,
+                density: 7.2,
+                words: 9,
+                failed: 2
+            },
+            Some((4.0, 10))
+        ));
+        // ... but it can when it is genuinely the better fit.
+        assert!(nemotron_recovery_adoptable(
+            NemotronCtcEvidence {
+                mean: 4.2,
+                density: 6.0,
+                words: 11,
+                failed: 1
+            },
+            Some((4.0, 10))
+        ));
     }
 
     #[test]
