@@ -1237,15 +1237,23 @@ fn extend_energy_slices_for_span(
             search_samples,
             silence_threshold_linear,
         );
+        // Overlap gives the next window context, but does not add new audio:
+        // at the audio end a sub-minimum tail folds into the current window
+        // instead of becoming its own slice.
+        let end = if hard_end == limit && limit - split < min_chunk_samples {
+            limit
+        } else {
+            split
+        };
         slices.push(AudioSlice {
             index: slices.len(),
             kind: AudioSliceKind::Energy,
             start_sample: start,
-            end_sample: split,
+            end_sample: end,
             content_start_sample: start,
-            content_end_sample: split,
+            content_end_sample: end,
         });
-        if split >= limit {
+        if end >= limit {
             break;
         }
         let overlap = if forced {
@@ -1253,7 +1261,7 @@ fn extend_energy_slices_for_span(
         } else {
             overlap_samples
         };
-        start = split.saturating_sub(overlap);
+        start = end.saturating_sub(overlap);
         if let Some(last) = slices.last()
             && start <= last.content_start_sample
         {
@@ -5811,6 +5819,51 @@ mod tests {
             "a span-free energy VAD must carry no spans: {:?}",
             plan.stats.provenance
         );
+    }
+
+    #[test]
+    fn energy_short_tail_folds_into_current_window_only_within_ceiling() {
+        let mut options = options_with_mode(LongFormMode::Energy);
+        options.chunk_seconds = 6.0;
+        options.overlap_seconds = 0.25;
+        options.min_chunk_seconds = 0.2;
+        options.energy_split_search_seconds = 1.0;
+        options.padding_seconds = 0.25;
+        let mut samples = vec![0.5; 176_160];
+        samples[80_000..81_600].fill(0.0);
+        // The quiet final frame is still audio. Its midpoint would create a
+        // tiny tail even though the overlap makes that window look long enough.
+        samples[176_000..].fill(0.1);
+
+        options.max_chunk_seconds = 6.25;
+        let merged = plan_longform_slices(&samples, 16_000, &options, None).unwrap();
+        assert_plan_respects_executor_ceiling(&merged, &options);
+        assert_eq!(merged.slices.len(), 2);
+        assert_eq!(merged.slices[0].content_end_sample, 80_800);
+        assert_eq!(merged.slices[0].end_sample, 84_800);
+        assert_eq!(merged.slices[1].content_start_sample, 76_800);
+        assert_eq!(merged.slices[1].start_sample, 76_480);
+        assert_eq!(merged.slices[1].end_sample, samples.len());
+        assert_eq!(merged.slices[1].content_end_sample, samples.len());
+
+        options.max_chunk_seconds = 6.203125;
+        let separate = plan_longform_slices(&samples, 16_000, &options, None).unwrap();
+        assert_plan_respects_executor_ceiling(&separate, &options);
+        assert_eq!(separate.slices.len(), 3);
+        assert_eq!(separate.slices[0], merged.slices[0]);
+        assert_eq!(separate.slices[1].content_start_sample, 76_800);
+        assert_eq!(separate.slices[1].content_end_sample, 176_025);
+        assert_eq!(separate.slices[1].start_sample, 76_788);
+        assert_eq!(separate.slices[1].end_sample, 176_037);
+        // The 176_000.. tail is above the silence floor, so the cut through it
+        // is forced: this fork widens the forced overlap to 1s, which pulls
+        // the next window head back to 160_025 (upstream's 0.25s overlap
+        // would leave it at 172_025). Both cover the same audio; only the
+        // re-read depth differs.
+        assert_eq!(separate.slices[2].content_start_sample, 160_025);
+        assert_eq!(separate.slices[2].start_sample, 156_025);
+        assert_eq!(separate.slices[2].end_sample, samples.len());
+        assert_eq!(separate.slices[2].content_end_sample, samples.len());
     }
 
     #[test]
