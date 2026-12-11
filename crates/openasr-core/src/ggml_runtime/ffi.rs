@@ -863,12 +863,6 @@ unsafe extern "C" {
     pub(crate) fn ggml_gelu(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_gelu_erf(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_tanh(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
-    pub(crate) fn ggml_clamp(
-        ctx: GgmlContextRaw,
-        a: GgmlTensorRaw,
-        min: f32,
-        max: f32,
-    ) -> GgmlTensorRaw;
     pub(crate) fn ggml_relu(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_sigmoid(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_softplus(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;

@@ -497,8 +497,10 @@ fn f32_values(tensor: &GgufWriteTensor) -> Result<Vec<f32>, LocalSourceImportErr
     }
     Ok(tensor
         .data
-        .chunks_exact(std::mem::size_of::<f32>())
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("f32 chunk size is exact")))
+        .as_chunks::<{ std::mem::size_of::<f32>() }>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
         .collect())
 }
 

@@ -1993,6 +1993,13 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             word_timestamp_source: WordTimestampSource::ForcedAligner,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
+            // The family has no quality-bound window narrower than the
+            // generic longform window, places word times with the shared
+            // (padding-invariant) strategy, and does not clamp assembled
+            // word widths.
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
+            max_word_span_original_seconds: None,
             emits_punctuation: Some(true),
         },
         topology_contract: OpenAsrTopologyContract {

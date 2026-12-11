@@ -2778,7 +2778,6 @@ fn run_native_transcription_impl(
         &request,
         speaker_plan,
         selected_family.model_architecture,
-        Some(verified_pack.preflight().tensor_index()),
     );
     let longform_resolution = if cohere_v2_default_file {
         NativeLongformPolicyResolution {
@@ -2792,6 +2791,7 @@ fn run_native_transcription_impl(
             request.longform.as_ref(),
             audio_duration_seconds,
             selected_family.model_architecture,
+            Some(verified_pack.preflight().tensor_index()),
         )
     };
     let longform_options = longform_resolution.options.clone();
@@ -10950,7 +10950,7 @@ mod tests {
             architecture
         ));
         let explicit =
-            resolve_native_longform_policy(request.longform.as_ref(), 69.0, architecture);
+            resolve_native_longform_policy(request.longform.as_ref(), 69.0, architecture, None);
         assert_eq!(explicit.options.mode, LongFormMode::Auto);
         assert_eq!(explicit.options.max_chunk_seconds, 30.0);
     }

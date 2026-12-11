@@ -81,6 +81,9 @@ pub(crate) fn plan_default_file_slices(
         slices,
         processed_audio: None,
         timeline: TimelineMap::identity(),
+        // The official energy planner runs no VAD of its own, so it carries
+        // no speech spans (the field the fork's VAD-aware slice loop reads).
+        vad_speech_spans: None,
     })
 }
 

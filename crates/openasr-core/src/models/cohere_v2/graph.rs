@@ -836,7 +836,7 @@ fn decode_block(
     }
     let (values, witnesses) = rows.into_parts();
     let mut witnesses = witnesses.unwrap_or_default().into_iter();
-    for (row, id) in values.chunks_exact(16384).zip(inputs) {
+    for (row, id) in values.as_chunks::<16384>().0.iter().zip(inputs) {
         cache
             .pending
             .push_back((id, (row.to_vec(), witnesses.next())));
