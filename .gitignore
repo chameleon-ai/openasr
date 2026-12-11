@@ -62,3 +62,4 @@ coverage/
 
 # nemotron-reference-dumper local artifacts (clone, build tree, GGUFs, dumps)
 tooling/nemotron-reference-dumper/work/
+seed.txt
