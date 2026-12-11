@@ -3551,19 +3551,23 @@ mod tests {
                 }
             }
         }
-        // Bookkeeping: exactly two families are skeleton-exempt
-        // (granite-speech: EOT-id contract requires a huge vocab;
-        // nemotron-transcribe: runtime landed 2026-11-18 (offline JFK golden
-        // on HIP) but no synthetic skeleton fixture exists yet, so the
-        // exemption still carries the load), and every descriptor was either
-        // covered or exempted.
+        // Bookkeeping: exactly three families carry an explicit geometry or
+        // staged-runtime reason for a skeleton exemption -- granite-speech's
+        // EOT-id contract needs a huge vocab, cohere-transcribe-v2's admission
+        // contract only fits the real public geometries, and nemotron-transcribe
+        // still has no synthetic skeleton fixture -- and every descriptor was
+        // either covered or exempted.
         let mut exempted_families: Vec<&'static str> =
             exempted.iter().map(|(family, _)| *family).collect();
         exempted_families.sort_unstable();
         assert_eq!(
             exempted_families,
-            ["granite-speech", "nemotron-transcribe"],
-            "only granite-speech and nemotron-transcribe are skeleton-exempt: {exempted:?}"
+            [
+                "cohere-transcribe-v2",
+                "granite-speech",
+                "nemotron-transcribe"
+            ],
+            "only cohere-transcribe-v2, granite-speech and nemotron-transcribe are skeleton-exempt: {exempted:?}"
         );
         assert_eq!(covered + exempted.len(), descriptors.len());
     }

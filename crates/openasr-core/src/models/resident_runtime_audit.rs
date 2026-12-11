@@ -459,6 +459,10 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         ("models/cohere/ggml_executor.rs", "CohereDecoderRuntimePool"),
         ("models/cohere/ggml_executor.rs", "CohereEncoderRuntimePool"),
         ("models/cohere/ggml_executor.rs", "CohereUnifiedRuntimePool"),
+        (
+            "models/cohere_v2/weight_owner.rs",
+            "CohereV2WeightOwnerActorPool",
+        ),
         ("models/dolphin/executor.rs", "DolphinPreparedRuntimePool"),
         (
             "models/firered_aed/executor.rs",

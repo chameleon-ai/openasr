@@ -34,7 +34,7 @@ mod decoder_weights;
 mod dtw_word_timestamps;
 pub(crate) mod encoder_graph;
 mod encoder_weights;
-mod frontend;
+pub(super) mod frontend;
 mod ggml_executor;
 mod graph_config;
 mod greedy_decode;
@@ -43,7 +43,7 @@ mod prepared_runtime;
 mod prompt;
 pub(crate) mod runtime_contract;
 mod tensor_names;
-mod tokenizer;
+pub(super) mod tokenizer;
 mod weights;
 
 pub const COHERE_TRANSCRIBE_MODEL_FAMILY: &str = "cohere-transcribe";
