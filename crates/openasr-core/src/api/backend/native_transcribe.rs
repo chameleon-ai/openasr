@@ -1913,9 +1913,10 @@ fn forced_aligner_session_plan(
         (ExecutionPlacement::FullDevice, ExecutionProvider::Metal) => {
             Ok(ForcedAlignerSessionPlan::Uniform)
         }
-        (ExecutionPlacement::Hybrid, ExecutionProvider::Cuda | ExecutionProvider::Vulkan) => {
-            Ok(ForcedAlignerSessionPlan::GpuAudioHybrid)
-        }
+        (
+            ExecutionPlacement::Hybrid,
+            ExecutionProvider::Cuda | ExecutionProvider::Hip | ExecutionProvider::Vulkan,
+        ) => Ok(ForcedAlignerSessionPlan::GpuAudioHybrid),
         _ => Err("forced-aligner execution topology is not validated for this provider"),
     }
 }
@@ -7828,15 +7829,18 @@ mod tests {
             Ok(ForcedAlignerSessionPlan::GpuAudioHybrid),
         );
         assert_eq!(
+            forced_aligner_session_plan(ExecutionPlacement::Hybrid, ExecutionProvider::Hip),
+            Ok(ForcedAlignerSessionPlan::GpuAudioHybrid),
+        );
+        assert_eq!(
             forced_aligner_session_plan(ExecutionPlacement::Hybrid, ExecutionProvider::Vulkan),
             Ok(ForcedAlignerSessionPlan::GpuAudioHybrid),
         );
         for (placement, provider) in [
             (ExecutionPlacement::Hybrid, ExecutionProvider::Metal),
             (ExecutionPlacement::FullDevice, ExecutionProvider::Cuda),
-            (ExecutionPlacement::FullDevice, ExecutionProvider::Vulkan),
-            (ExecutionPlacement::Hybrid, ExecutionProvider::Hip),
             (ExecutionPlacement::FullDevice, ExecutionProvider::Hip),
+            (ExecutionPlacement::FullDevice, ExecutionProvider::Vulkan),
         ] {
             assert!(
                 forced_aligner_session_plan(placement, provider).is_err(),

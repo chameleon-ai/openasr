@@ -97,6 +97,25 @@ const AUX_CPU_METAL_FULL_DEVICE_CUDA_VULKAN_HYBRID_EXECUTION: ExecutionCapabilit
             AcceleratedPlacementCapabilities::HYBRID,
         );
 
+const AUX_CPU_METAL_FULL_DEVICE_CUDA_HIP_VULKAN_HYBRID_EXECUTION: ExecutionCapabilities =
+    ExecutionCapabilities::new(true)
+        .with_provider(
+            ExecutionProvider::Metal,
+            AcceleratedPlacementCapabilities::FULL_DEVICE,
+        )
+        .with_provider(
+            ExecutionProvider::Cuda,
+            AcceleratedPlacementCapabilities::HYBRID,
+        )
+        .with_provider(
+            ExecutionProvider::Hip,
+            AcceleratedPlacementCapabilities::HYBRID,
+        )
+        .with_provider(
+            ExecutionProvider::Vulkan,
+            AcceleratedPlacementCapabilities::HYBRID,
+        );
+
 /// Which pull-time error prefix a matched aux family reports, preserving the
 /// exact wording `api::backend::native`'s tests assert on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,14 +353,13 @@ const AUX_PACK_DESCRIPTORS: &[AuxPackDescriptor] = &[
         // Every published pack satisfies the runtime's semantic mixed-precision
         // floor: precision-sensitive matrices stay Q8_0 or higher while the
         // policy-guarded q4_k tier may quantize eligible decoder matrices.
-        // Metal retains its validated precise FullDevice graph. CUDA and Vulkan
-        // share a Hybrid topology that runs the audio encoder without flash
-        // attention on the selected GPU while retaining numerically sensitive
-        // decoder/logits state on CPU. HIP remains fail-closed until the same
-        // timestamp and performance gates have passed there. Auto stays off
-        // Metal because its near-tie timestamp drift still exceeds the envelope.
+        // Metal retains its validated precise FullDevice graph. CUDA, HIP and
+        // Vulkan share the Hybrid topology that runs the audio encoder without
+        // flash attention on the selected GPU while retaining numerically
+        // sensitive decoder/logits state on CPU. Auto stays off Metal because
+        // its near-tie timestamp drift still exceeds the envelope.
         execution_policy: AuxiliaryExecutionPolicy::RequestScoped {
-            capabilities: AUX_CPU_METAL_FULL_DEVICE_CUDA_VULKAN_HYBRID_EXECUTION,
+            capabilities: AUX_CPU_METAL_FULL_DEVICE_CUDA_HIP_VULKAN_HYBRID_EXECUTION,
             auto_gpu_policy: AutoGpuPolicy::ExceptMetal,
         },
         ownership: AuxiliaryRuntimeOwnership::InvocationTransient,
@@ -506,7 +524,11 @@ mod tests {
             ExecutionProvider::Metal,
             crate::device::execution_policy::ExecutionPlacement::Hybrid,
         ));
-        for provider in [ExecutionProvider::Cuda, ExecutionProvider::Vulkan] {
+        for provider in [
+            ExecutionProvider::Cuda,
+            ExecutionProvider::Hip,
+            ExecutionProvider::Vulkan,
+        ] {
             assert!(capabilities.supports(
                 provider,
                 crate::device::execution_policy::ExecutionPlacement::Hybrid,
@@ -516,10 +538,6 @@ mod tests {
                 crate::device::execution_policy::ExecutionPlacement::FullDevice,
             ));
         }
-        assert!(!capabilities.supports(
-            ExecutionProvider::Hip,
-            crate::device::execution_policy::ExecutionPlacement::FullDevice,
-        ));
     }
 
     #[test]
@@ -596,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn only_validated_auxiliary_topologies_accept_cuda_vulkan_hybrid_compute() {
+    fn only_validated_auxiliary_topologies_accept_cuda_hip_vulkan_hybrid_compute() {
         for descriptor in AUX_PACK_DESCRIPTORS {
             let AuxiliaryExecutionPolicy::RequestScoped { capabilities, .. } =
                 descriptor.execution_policy;
@@ -606,14 +624,17 @@ mod tests {
                 ExecutionProvider::Hip,
                 ExecutionProvider::Vulkan,
             ] {
+                let hybrid_lane = matches!(
+                    provider,
+                    ExecutionProvider::Cuda | ExecutionProvider::Vulkan
+                ) || (descriptor.architecture_id
+                    == crate::models::qwen::QWEN3_FORCED_ALIGNER_GGML_ARCHITECTURE_ID
+                    && provider == ExecutionProvider::Hip);
                 let expected = matches!(
                     descriptor.architecture_id,
                     crate::models::pyannote::PYANNOTE_GGML_ARCHITECTURE_ID
                         | crate::models::qwen::QWEN3_FORCED_ALIGNER_GGML_ARCHITECTURE_ID
-                ) && matches!(
-                    provider,
-                    ExecutionProvider::Cuda | ExecutionProvider::Vulkan
-                );
+                ) && hybrid_lane;
                 assert_eq!(
                     capabilities.supports(
                         provider,
