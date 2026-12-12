@@ -65,6 +65,10 @@ class SelectReleaseMatrixTests(unittest.TestCase):
         for row in parsed:
             self.assertNotIn("pc-windows-msvc", row.get("target", ""))
 
+    def test_windows_arm64_uses_v143_runner(self) -> None:
+        row, = select_matrix(load_matrix(), "aarch64-pc-windows-msvc")
+        self.assertEqual(row["os"], "windows-2022")
+
     def test_unknown_target_fails_closed(self) -> None:
         with self.assertRaises(SystemExit) as raised:
             select_matrix(load_matrix(), "not-a-real-target")
@@ -107,18 +111,18 @@ class SelectReleaseMatrixTests(unittest.TestCase):
 
     def test_linux_release_legs_pin_digest_containers(self) -> None:
         rows = {row["target"]: row for row in load_matrix()}
-        self.assertEqual(
-            rows["x86_64-unknown-linux-gnu"]["container"],
-            "ghcr.io/chameleon-ai/openasr-ci-linux@sha256:0ad0dcc8814c5eb10a951f1a718f1339f8e96e1936430df35d8db15a450b49db",
-        )
-        self.assertEqual(
-            rows["x86_64-unknown-linux-gnu-cuda"]["container"],
-            "ghcr.io/chameleon-ai/openasr-ci-linux-cuda@sha256:4fe6e1ed567f74cea78233cde0b58608f683e8f4960ce58d7fc248150e26b955",
-        )
-        self.assertEqual(
-            rows["x86_64-unknown-linux-gnu-rocm"]["container"],
-            "ghcr.io/chameleon-ai/openasr-ci-linux-rocm@sha256:ddc8528d496368420f80104eac2fd0f315b563a08483330902fe86d54eeb1998",
-        )
+        for suffix, lock in [
+            ("", "linux-build-env.lock"),
+            ("-cuda", "linux-cuda.lock"),
+            ("-rocm", "linux-rocm.lock"),
+        ]:
+            with self.subTest(image=lock):
+                pinned = (ROOT / ".github/ci" / lock).read_text(encoding="utf-8").strip()
+                self.assertRegex(
+                    pinned,
+                    rf"^ghcr\.io/chameleon-ai/openasr-ci-linux{suffix}@sha256:[0-9a-f]{{64}}$",
+                )
+                self.assertEqual(rows[f"x86_64-unknown-linux-gnu{suffix}"]["container"], pinned)
         self.assertNotIn("container", rows["x86_64-unknown-linux-gnu-vulkan"])
         self.assertNotIn("container", rows["aarch64-unknown-linux-gnu"])
         self.assertNotIn("container", rows["x86_64-pc-windows-msvc-neutral"])

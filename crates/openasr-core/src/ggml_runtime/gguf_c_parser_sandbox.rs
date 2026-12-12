@@ -504,8 +504,9 @@ fn sandbox_mode() -> SandboxMode {
 }
 
 fn is_openasr_helper_exe(path: &Path) -> bool {
-    // Cargo test harnesses live under `target/{profile}/deps` and use names
-    // such as `openasr-<crate-hash>`. They do not implement the hidden helper
+    // Cargo test harnesses use names such as `openasr-<crate-hash>`.
+    // Cargo 1.95 stores them in `deps`; Cargo 1.100 uses
+    // `build/openasr-cli/<crate-hash>/out`. They do not implement the hidden helper
     // argument even though their stem otherwise resembles a triple-suffixed
     // sidecar. Auto mode must use the bounded in-process parser there.
     if path
@@ -594,6 +595,9 @@ mod tests {
         )));
         assert!(!is_openasr_helper_exe(Path::new(
             "/tmp/target/debug/build/openasr-cli/7f9bb3194aa09a91/out/openasr-7f9bb3194aa09a91"
+        )));
+        assert!(is_openasr_helper_exe(Path::new(
+            "/tmp/target/debug/build/openasr-cli/bcae56fe17e8e067/out/openasr-aarch64-apple-darwin"
         )));
         assert!(is_openasr_helper_exe(Path::new(
             "/usr/local/bin/openasr-deadbeef"
