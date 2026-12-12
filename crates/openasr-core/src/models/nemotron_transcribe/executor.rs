@@ -368,7 +368,7 @@ fn nemotron_transcript_words(
                     },
                     start: row.start as f32,
                     end: row.end as f32,
-                    confidence: None,
+                    confidence: row.confidence,
                 }
             })
             .collect(),
@@ -1964,7 +1964,7 @@ impl NemotronTranscribeGgmlExecutor {
                                 },
                                 start: row.start as f32,
                                 end: row.end as f32,
-                                confidence: None,
+                                confidence: row.confidence,
                             }
                         })
                         .collect())

@@ -1327,6 +1327,17 @@ pub(crate) struct WordRow {
     pub(crate) end_frame: i32,
     pub(crate) column: i32,
     pub(crate) speaker_confidence: f32,
+    /// Decode confidence in `0..=1`, the acoustic margin the Viterbi path
+    /// collected on the word: over the frames the path placed the word's token
+    /// states on, the mean log-prob of the path's own column minus the mean
+    /// log-prob of the best *other* column on the same frames (the runner-up
+    /// reading), squashed into `0..=1`. A word the aligned audio supports over
+    /// any alternative reading sits near 1; a word the path placed over a close
+    /// competing column (a seam fragment, a mis-decode) sits near 0. `None`
+    /// when the path visited no token state for the word (it placed the word
+    /// entirely on blanks), so no token margin exists and the confidence must
+    /// stay unknown rather than invented.
+    pub(crate) confidence: Option<f32>,
 }
 
 #[derive(Debug, Default)]
@@ -1479,6 +1490,45 @@ pub(crate) struct StreamFailure {
     pub(crate) words: Vec<usize>,
 }
 
+/// Decode confidence in `0..=1` for one word: over the `(frame, column)` pairs
+/// the Viterbi path placed the word's token states on, the mean log-prob of the
+/// path's own column minus the mean of the best *other* column on the same
+/// frames (the runner-up reading the path beat), squashed into `0..=1`. A
+/// positive margin (the word's token won its frames over every alternative
+/// column) maps near 1; a margin at or below zero (a close competing column)
+/// maps near 0. `None` when `tokens` is empty (the word was placed entirely on
+/// blank states, so no token margin exists) or when no placed frame carries an
+/// alternative column.
+fn word_confidence(log_probs: &[f32], columns: usize, tokens: &[(usize, usize)]) -> Option<f32> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut own_sum = 0.0f64;
+    let mut runner_up_sum = 0.0f64;
+    let mut counted = 0usize;
+    for &(frame, column) in tokens {
+        let row = &log_probs[frame * columns..(frame + 1) * columns];
+        let own = f64::from(row[column]);
+        let mut runner_up = f64::NEG_INFINITY;
+        for (col, &prob) in row.iter().enumerate() {
+            if col == column {
+                continue;
+            }
+            runner_up = runner_up.max(f64::from(prob));
+        }
+        if runner_up.is_finite() {
+            own_sum += own;
+            runner_up_sum += runner_up;
+            counted += 1;
+        }
+    }
+    if counted == 0 {
+        return None;
+    }
+    let margin = own_sum / counted as f64 - runner_up_sum / counted as f64;
+    Some((1.0 / (1.0 + (-margin).exp())) as f32)
+}
+
 #[derive(Debug)]
 pub(crate) struct AlignmentResult {
     pub(crate) ctc_step: f64,
@@ -1591,11 +1641,22 @@ pub(crate) fn align_record(
             path[pos] = searched.path[k];
         }
         let mut word_frames: Vec<Vec<usize>> = vec![Vec::new(); stream.words.len()];
+        let mut word_token_columns: Vec<Vec<(usize, usize)>> = vec![Vec::new(); stream.words.len()];
         for (t, &st) in path.iter().enumerate() {
             if st >= 0 {
                 let word = stream.state_to_word[st as usize];
                 if word >= 0 {
                     word_frames[word as usize].push(t);
+                    // A token state is one whose label is not the blank (0):
+                    // only those carry a token's log-prob to compare against a
+                    // runner-up column. Blank states place the word's span but
+                    // contribute no confidence signal. The label value IS the
+                    // emission column index (see banded_ctc_search's
+                    // `emissions[label]`), so it indexes the log-prob row.
+                    let label = stream.labels[st as usize];
+                    if label != 0 {
+                        word_token_columns[word as usize].push((t, label as usize));
+                    }
                 }
             }
         }
@@ -1628,6 +1689,7 @@ pub(crate) fn align_record(
                 } else {
                     -1.0
                 },
+                confidence: word_confidence(inputs.log_probs, c, &word_token_columns[w]),
             });
         }
     }
@@ -1813,6 +1875,16 @@ mod tests {
         assert_eq!(w.start, 0.08);
         assert_eq!(w.column, -1);
         assert_eq!(w.speaker_confidence, -1.0);
+        // The fixture peaks column 1 (the word's token) at -5.0 over a -5.0
+        // blank on the placed frames, so the path margin is wide and the word
+        // is confident.
+        let confidence = w
+            .confidence
+            .expect("a strongly-peaked token must carry confidence");
+        assert!(
+            confidence > 0.5,
+            "expected high confidence, got {confidence}"
+        );
 
         // Too few frames for the target -> stream is reported as failed.
         // Too few frames for a two-token target -> stream is reported as failed.
@@ -1846,5 +1918,37 @@ mod tests {
         assert_eq!(res.failed_streams[0].tag, 0);
         assert_eq!(res.failed_streams[0].reason, "no_legal_path_in_anchor_band");
         assert_eq!(res.failed_streams[0].words, vec![0]);
+    }
+
+    #[test]
+    fn word_confidence_ranks_the_path_margin() {
+        // Two columns: 0 = blank, 1 = the word's token. One placed frame where
+        // the token's log-prob is -1.0 and the blank's is -5.0: the path beat
+        // the runner-up by 4.0 nats, so the sigmoid maps it high.
+        let log_probs = [-5.0f32, -1.0];
+        let tokens = [(0usize, 1usize)];
+        let confident = word_confidence(&log_probs, 2, &tokens).unwrap();
+        assert!(
+            confident > 0.9,
+            "confident word must sit near 1, got {confident}"
+        );
+
+        // Same frame, but the runner-up column now ties the token (-1.0 vs
+        // -1.0): margin 0 maps to exactly 0.5.
+        let tie = [-1.0f32, -1.0];
+        let even = word_confidence(&tie, 2, &tokens).unwrap();
+        assert!(
+            (even - 0.5).abs() < 1e-6,
+            "a tied margin must map to 0.5, got {even}"
+        );
+
+        // No placed token state -> no honest confidence.
+        assert_eq!(word_confidence(&log_probs, 2, &[]), None);
+
+        // The only column is the word's own token: no runner-up exists, so no
+        // margin and no confidence.
+        let single = [1.0f32];
+        let only_own = [(0usize, 0usize)];
+        assert_eq!(word_confidence(&single, 1, &only_own), None);
     }
 }
