@@ -510,6 +510,20 @@ impl TranscriptAssembler {
                     continue;
                 }
             }
+            // Identical-token seam duplicates: the exact stitch needs a shared
+            // phrase and the cross-token rule above refuses identical units,
+            // so a cut-clamped word re-decoded by the next slice survives both
+            // (the midpoint trim keeps a head whose majority is past the cut).
+            // Keep the higher-confidence copy; abstain on ties.
+            if cross_slice_seam
+                && overlaps_prior_audio
+                && self.try_merge_same_token_seam_duplicate(&mut mapped)
+            {
+                self.stats.duplicate_merge_count += 1;
+                if mapped.text.trim().is_empty() {
+                    continue;
+                }
+            }
             // Time-domain overlap trim: drop any leading words / whole segments
             // whose audio lies in the region a prior slice already committed.
             // Skip when stitch already consumed the re-read; interpolated
@@ -1331,6 +1345,121 @@ impl TranscriptAssembler {
             return true;
         }
         if committed_confidence >= head_confidence + SEAM_TRUST_FLIP_HEAD_MARGIN {
+            let chars: Vec<char> = current.text.chars().collect();
+            let start_off = match leading_word_char_offset(&chars, &current.words, head_idx) {
+                Some(offset) => offset,
+                None => return false,
+            };
+            let end_off = if head_idx + 1 < current.words.len() {
+                match leading_word_char_offset(&chars, &current.words, head_idx + 1) {
+                    Some(offset) => offset,
+                    None => return false,
+                }
+            } else {
+                chars.len()
+            };
+            let new_text: String = chars[..start_off]
+                .iter()
+                .chain(chars[end_off..].iter())
+                .collect::<String>()
+                .trim()
+                .to_string();
+            current.words.drain(head_idx..head_idx + 1);
+            if let Some(first) = current.words.first() {
+                current.start = first.start;
+            }
+            current.text = new_text;
+            return true;
+        }
+        false
+    }
+
+    /// Merge two identical readings of one seam word by confidence. The
+    /// previous slice's copy is cut-clamped at its window end; the next slice
+    /// re-decodes the same word as its head, usually reaching back over the
+    /// cut. No other rule owns that shape: the exact stitch needs a shared
+    /// phrase, the cross-token rule refuses identical units, the midpoint
+    /// trim keeps a head whose majority sits past the boundary, and the
+    /// same-token re-read rule refuses a head starting before the boundary.
+    /// One of the two copies has to go, so a strict confidence ordering picks
+    /// the winner (ties and missing scores abstain, as elsewhere). Geometry
+    /// gates keep genuine repeats: the committed word must end at the cut,
+    /// the head must begin at the cut (within onset jitter), and there must
+    /// be no same-token successor run.
+    fn try_merge_same_token_seam_duplicate(&mut self, current: &mut Segment) -> bool {
+        if self.approximate_word_timestamps {
+            return false;
+        }
+        let Some(previous) = self.segments.last() else {
+            return false;
+        };
+        let Some(committed) = previous.words.last().cloned() else {
+            return false;
+        };
+        let previous_end = previous.end;
+        let committed_units = normalize_words(&committed.word);
+        if committed_units.len() != 1
+            || (previous_end - committed.end).abs() > SEGMENT_STITCH_SEAM_CLAMP_TOLERANCE_SECONDS
+        {
+            return false;
+        }
+        if let Some(limit) = self.max_word_span_original_seconds
+            && committed.end - committed.start >= limit - 0.05
+        {
+            return false;
+        }
+        let Some(head_idx) = current.words.iter().position(|word| {
+            // A head starting a few tens of ms past the cut is still the same
+            // word (the A copy was clamped short of the window end); a repeat
+            // that begins later is new speech and must survive.
+            word.start <= previous_end + SEGMENT_STITCH_REREAD_MAX_PAST_PREV_END_SECONDS
+                && word.start < committed.end + SEGMENT_STITCH_REREAD_MAX_PAST_PREV_END_SECONDS
+                && normalize_words(&word.word) == committed_units
+        }) else {
+            return false;
+        };
+        if current.words.get(head_idx + 1).is_some_and(|next| {
+            normalize_words(&next.word)
+                .iter()
+                .any(|unit| committed_units.contains(unit))
+        }) {
+            return false;
+        }
+        let (Some(committed_confidence), Some(head_confidence)) =
+            (committed.confidence, current.words[head_idx].confidence)
+        else {
+            return false;
+        };
+        if head_confidence > committed_confidence {
+            // The head heard the whole word: drop the cut-clamped A copy,
+            // keeping the previous segment's text/word lists in sync.
+            let Some(previous) = self.segments.last_mut() else {
+                return false;
+            };
+            if previous.words.len() <= 1 {
+                return false;
+            }
+            let keep = previous.words.len() - 1;
+            let chars: Vec<char> = previous.text.chars().collect();
+            let new_text = match leading_word_char_offset(&chars, &previous.words, keep) {
+                Some(offset) => chars[..offset]
+                    .iter()
+                    .collect::<String>()
+                    .trim()
+                    .to_string(),
+                None => crate::transcript_text::join_segment_texts(
+                    previous.words[..keep].iter().map(|word| word.word.as_str()),
+                ),
+            };
+            if new_text.trim().is_empty() {
+                return false;
+            }
+            previous.words.pop();
+            previous.text = new_text;
+            return true;
+        }
+        if committed_confidence > head_confidence {
+            // The A copy wins: drop the B head and its slice-head start.
             let chars: Vec<char> = current.text.chars().collect();
             let start_off = match leading_word_char_offset(&chars, &current.words, head_idx) {
                 Some(offset) => offset,
@@ -3635,6 +3764,215 @@ mod tests {
             text.contains("hope?") && text.contains("hose"),
             "near-tie similar pair must keep both copies, got {text:?}"
         );
+    }
+
+    #[test]
+    fn assembler_merges_same_token_seam_duplicate_toward_head() {
+        // thriller-uvr shape: A's "run." is clamped at the cut (39.000) while
+        // its segment ends at 39.036; B re-decodes the same word whole at
+        // 0.528 vs A's 0.426. The higher-confidence head wins.
+        let mut assembler =
+            TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(0, 16_000 * 39 + 576),
+            text: "Yep left to run.".to_string(),
+            segments: vec![absolute_segment(
+                "Yep left to run.",
+                38.442,
+                39.000,
+                vec![
+                    word_conf("left", 38.442, 38.681, 0.982),
+                    word_conf("to", 38.681, 38.841, 0.7),
+                    word_conf("run.", 38.841, 39.000, 0.426),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(16_000 * 38, 16_000 * 58),
+            text: "run. You".to_string(),
+            segments: vec![absolute_segment(
+                "run. You",
+                39.036,
+                42.542,
+                vec![
+                    word_conf("run.", 39.036, 39.710, 0.528),
+                    word_conf("You", 42.240, 42.542, 0.228),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        let (transcription, stats) = assembler.into_parts();
+        assert_eq!(stats.duplicate_merge_count, 1);
+        assert_eq!(transcription.segments.len(), 2);
+        assert_eq!(transcription.segments[0].text, "left to");
+        assert_eq!(transcription.segments[0].words.len(), 2);
+        assert_eq!(transcription.segments[1].text, "run. You");
+        assert_eq!(transcription.segments[1].words[0].confidence, Some(0.528));
+    }
+
+    #[test]
+    fn assembler_merges_same_token_seam_duplicate_toward_committed() {
+        // thriller shape: both copies straddle the 39.000 cut (B starts
+        // 38.956), but A is the stronger reading (0.379 vs 0.211), so the B
+        // head goes and the surviving text is the A word.
+        let mut assembler =
+            TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(0, 16_000 * 39),
+            text: "Yep left to run.".to_string(),
+            segments: vec![absolute_segment(
+                "Yep left to run.",
+                38.442,
+                39.000,
+                vec![
+                    word_conf("left", 38.442, 38.681, 0.984),
+                    word_conf("to", 38.681, 38.761, 0.622),
+                    word_conf("run.", 38.761, 39.000, 0.379),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(16_000 * 38, 16_000 * 58),
+            text: "run. You".to_string(),
+            segments: vec![absolute_segment(
+                "run. You",
+                39.000,
+                42.542,
+                vec![
+                    word_conf("run.", 38.956, 39.700, 0.211),
+                    word_conf("You", 42.240, 42.542, 0.228),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        let (transcription, stats) = assembler.into_parts();
+        assert_eq!(stats.duplicate_merge_count, 1);
+        assert_eq!(transcription.segments.len(), 2);
+        assert_eq!(transcription.segments[0].text, "Yep left to run.");
+        assert_eq!(transcription.segments[1].text, "You");
+        assert_eq!(transcription.segments[1].words.len(), 1);
+        assert_eq!(transcription.segments[1].start, 42.240);
+    }
+
+    #[test]
+    fn assembler_keeps_same_token_seam_duplicate_on_confidence_tie() {
+        // Exact tie has no winner: leave the seam shape alone rather than
+        // dropping a copy on an arbitrary ordering.
+        let mut assembler =
+            TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(0, 16_000 * 39),
+            text: "Yep left to run.".to_string(),
+            segments: vec![absolute_segment(
+                "Yep left to run.",
+                38.442,
+                39.000,
+                vec![
+                    word_conf("left", 38.442, 38.681, 0.984),
+                    word_conf("to", 38.681, 38.761, 0.622),
+                    word_conf("run.", 38.761, 39.000, 0.5),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(16_000 * 38, 16_000 * 58),
+            text: "run. You".to_string(),
+            segments: vec![absolute_segment(
+                "run. You",
+                38.956,
+                42.542,
+                vec![
+                    word_conf("run.", 38.956, 39.700, 0.5),
+                    word_conf("You", 42.240, 42.542, 0.228),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        let (transcription, stats) = assembler.into_parts();
+        assert_eq!(stats.duplicate_merge_count, 0);
+        assert_eq!(transcription.segments.len(), 2);
+        assert_eq!(transcription.segments[1].text, "run. You");
+    }
+
+    #[test]
+    fn assembler_keeps_same_token_seam_duplicate_without_confidence() {
+        // Confidence-less families keep the existing positional behavior.
+        let mut assembler =
+            TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(0, 16_000 * 39),
+            text: "Yep left to run.".to_string(),
+            segments: vec![absolute_segment(
+                "Yep left to run.",
+                38.442,
+                39.000,
+                vec![
+                    word("left", 38.442, 38.681),
+                    word("to", 38.681, 38.761),
+                    word("run.", 38.761, 39.000),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(16_000 * 38, 16_000 * 58),
+            text: "run. You".to_string(),
+            segments: vec![absolute_segment(
+                "run. You",
+                38.956,
+                42.542,
+                vec![word("run.", 38.956, 39.700), word("You", 42.240, 42.542)],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        let (transcription, stats) = assembler.into_parts();
+        assert_eq!(stats.duplicate_merge_count, 0);
+        assert_eq!(transcription.segments.len(), 2);
+        assert_eq!(transcription.segments[1].text, "run. You");
+    }
+
+    #[test]
+    fn assembler_keeps_genuine_repeat_after_the_seam() {
+        // A same-token head that starts well after the cut is new speech, not
+        // a re-read: confidence alone must not eat it.
+        let mut assembler =
+            TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(0, 16_000 * 39),
+            text: "Yep left to run.".to_string(),
+            segments: vec![absolute_segment(
+                "Yep left to run.",
+                38.442,
+                39.000,
+                vec![
+                    word_conf("left", 38.442, 38.681, 0.984),
+                    word_conf("to", 38.681, 38.761, 0.622),
+                    word_conf("run.", 38.761, 39.000, 0.379),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(16_000 * 38, 16_000 * 58),
+            text: "run. You".to_string(),
+            segments: vec![absolute_segment(
+                "run. You",
+                39.400,
+                42.542,
+                vec![
+                    word_conf("run.", 39.400, 40.000, 0.9),
+                    word_conf("You", 42.240, 42.542, 0.228),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        let (transcription, stats) = assembler.into_parts();
+        assert_eq!(stats.duplicate_merge_count, 0);
+        assert_eq!(transcription.segments.len(), 2);
+        assert_eq!(transcription.segments[1].text, "run. You");
     }
 
     #[test]
