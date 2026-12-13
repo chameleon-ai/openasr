@@ -148,6 +148,20 @@ const NEMOTRON_DENSITY_GAIN: f32 = 1.0;
 /// were always rejected by the mean floor, so this only stops the density tier
 /// from reaching into that band.
 const NEMOTRON_MAX_DILUTED_ADOPT_MEAN: f32 = 2.2;
+/// Anchorless whole-window rescue tier. A cut slice that placed no words has
+/// no coverage anchor, so its fallback re-decode covers the entire window;
+/// on a bed-dominant slice a genuine recovery dilutes past the ordinary
+/// 2.2 ceiling (measured: ploomet's verbatim "I'm glad you like it. Look at
+/// me. Get some sleep." -- mean 2.490, density 20.2, coverage 0.124). The
+/// task-meta hallucinations the ceiling excludes spread flat across the
+/// window (ali's "The input transcript is empty..." -- mean 2.455, density
+/// 9.5; ploomet's "Female, soft, slow..." -- coverage 0.221-0.261). The two
+/// shapes separate cleanly on COVERAGE, so an opt-in extension of the mean
+/// ceiling into the 2.2-3.0 band is safe only when the candidate also shows
+/// the partial-coverage signature: anchored to a small voiced slice with
+/// strong emission there. This tier is enabled only for the anchorless
+/// rescue path (no incumbent, whole window), never for ordinary recoveries.
+const NEMOTRON_ANCHORLESS_MAX_DILUTED_ADOPT_MEAN: f32 = 3.0;
 /// A sampled round must beat the incumbent's mean per-label CTC score by this
 /// much to be adopted (scores are log-probs; the elided full-vocab term is a
 /// per-frame constant, so comparisons across rounds on the same audio hold).
@@ -291,6 +305,18 @@ fn nemotron_recovery_adoptable(
     evidence: NemotronCtcEvidence,
     incumbent: Option<(f32, usize)>,
 ) -> bool {
+    nemotron_recovery_adoptable_with(evidence, incumbent, false)
+}
+
+/// `anchorless` opts into the wider diluted-mean ceiling for a whole-window
+/// rescue of a cut slice that placed no words (see
+/// [`NEMOTRON_ANCHORLESS_MAX_DILUTED_ADOPT_MEAN`]). It is gated on the
+/// partial-coverage signature so flat task-meta text over a bed stays out.
+fn nemotron_recovery_adoptable_with(
+    evidence: NemotronCtcEvidence,
+    incumbent: Option<(f32, usize)>,
+    anchorless: bool,
+) -> bool {
     let NemotronCtcEvidence {
         mean,
         density,
@@ -298,10 +324,22 @@ fn nemotron_recovery_adoptable(
         failed,
         coverage,
     } = evidence;
+    let diluted_ceiling = if anchorless {
+        NEMOTRON_ANCHORLESS_MAX_DILUTED_ADOPT_MEAN
+    } else {
+        NEMOTRON_MAX_DILUTED_ADOPT_MEAN
+    };
+    // The wider ceiling applies only when the text anchors to a small, voiced
+    // slice of the frames -- the partial-coverage signature that separates a
+    // real recovery from flat task-meta text spread over the whole window.
+    let concentrated = coverage.is_finite()
+        && coverage <= NEMOTRON_MAX_PARTIAL_COVERAGE_FRACTION
+        && density >= NEMOTRON_PARTIAL_COVERAGE_MIN_DENSITY;
     let score_floor_met = mean >= NEMOTRON_MIN_ADOPT_CTC_SCORE
         || (density >= NEMOTRON_MIN_ADOPT_DENSITY
             && density > mean + NEMOTRON_DENSITY_GAIN
-            && mean < NEMOTRON_MAX_DILUTED_ADOPT_MEAN);
+            && mean < diluted_ceiling
+            && (!anchorless || mean < NEMOTRON_MAX_DILUTED_ADOPT_MEAN || concentrated));
     // WHY THE FAILED CHECK IS TWO-TIER: `failed < words` was calibrated on
     // speech-dominated windows, where an unmatched word means a hallucinated
     // token. On sung/repetitive audio the Sortformer activity that
@@ -1902,7 +1940,17 @@ impl NemotronTranscribeGgmlExecutor {
                             );
                             let adoptable = match tail_evidence {
                                 Some(evidence) => {
-                                    let ok = nemotron_recovery_adoptable(evidence, None);
+                                    // The whole-window shape is anchorless when
+                                    // the primary decode placed no word at all
+                                    // (`head_coverage` None): its tail re-decode
+                                    // covers the entire slice. Only that shape
+                                    // opts into the wider diluted-mean ceiling;
+                                    // an anchored cut keeps the strict bar.
+                                    let ok = nemotron_recovery_adoptable_with(
+                                        evidence,
+                                        None,
+                                        head_coverage.is_none(),
+                                    );
                                     if ok {
                                         eprintln!(
                                             "openasr_nemotron_transcribe stage=guard_tail event=accepted_evidence score={:.3} density={:.3} coverage={:.3} words={} failed={} text={tail_text:?}",
@@ -2741,6 +2789,81 @@ mod tests {
                 coverage: 0.1,
             },
             Some((5.0, 30))
+        ));
+    }
+
+    /// The anchorless whole-window rescue may reach into the 2.2-3.0 mean
+    /// band, but only when the text anchors to a small voiced slice of the
+    /// frames. That is the measured ploomet recovery; the hallucinations the
+    /// band ceiling excludes spread flat over the window.
+    #[test]
+    fn anchorless_gate_admits_concentrated_recovery_but_not_flat_meta_text() {
+        // ploomet slice 10: verbatim truth "I'm glad you like it. Look at me.
+        // Get some sleep." -- diluted mean 2.49, strong density 20.2, anchored
+        // to 12.4% of frames.
+        assert!(nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 2.490,
+                density: 20.159,
+                words: 11,
+                failed: 1,
+                coverage: 0.124,
+            },
+            None,
+            true,
+        ));
+        // The same evidence without the anchorless opt-in stays rejected: the
+        // ordinary recovery paths keep the strict 2.2 ceiling.
+        assert!(!nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 2.490,
+                density: 20.159,
+                words: 11,
+                failed: 1,
+                coverage: 0.124,
+            },
+            None,
+            false,
+        ));
+        // ploomet's "Female, soft, slow..." meta text: similar mean, weaker
+        // density, and anchored across 22% of frames -> rejected even with the
+        // opt-in (coverage above the partial-coverage ceiling).
+        assert!(!nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 2.278,
+                density: 10.302,
+                words: 10,
+                failed: 3,
+                coverage: 0.221,
+            },
+            None,
+            true,
+        ));
+        // ali's task-meta text: mean just below the genuine recovery, flat
+        // emission (density near the mean), spread over the window -> rejected.
+        assert!(!nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 2.455,
+                density: 9.481,
+                words: 10,
+                failed: 2,
+                coverage: 0.6,
+            },
+            None,
+            true,
+        ));
+        // A concentrated candidate whose mean is at or above the hard floor is
+        // admitted through the ordinary tier regardless of the opt-in.
+        assert!(nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 3.1,
+                density: 20.0,
+                words: 11,
+                failed: 1,
+                coverage: 0.124,
+            },
+            None,
+            false,
         ));
     }
 

@@ -3368,7 +3368,24 @@ fn run_native_transcription_impl(
                     // A cut mid-window orphans the window's tail (see
                     // `guard_cut_tail_slice`): queue the tail re-decode right
                     // behind this slice, ahead of the next planned window, so
-                    // it inherits this slice's carry prompt.
+                    // it inherits this slice's carry prompt. The anchorless
+                    // shape (a cut slice that placed no words) additionally
+                    // requires word timestamps: its rescue is a whole-window
+                    // re-decode whose adopted words come from the family's
+                    // timestamp-gated recovery path, so spending the extra
+                    // decoder pass without `--word-timestamps` buys a slice
+                    // whose words are stripped before assembly anyway. The
+                    // anchored shapes keep their existing ungated behavior.
+                    let anchorless_rescue_allowed =
+                        decode_truncation.as_ref().is_some_and(|truncation| {
+                            matches!(
+                                truncation.reason,
+                                DecodeTruncationReason::DegenerateRepeatGuard
+                                    | DecodeTruncationReason::BudgetExhausted
+                            ) && last_word_end_sample(&slice, &transcription, plan.sample_rate_hz)
+                                .is_none()
+                        }) && request.word_timestamps;
+                    let mut anchorless_rescue_spawned = false;
                     if let Some(tail) = guard_cut_tail_slice(
                         &slice,
                         decode_truncation.as_ref(),
@@ -3376,7 +3393,9 @@ fn run_native_transcription_impl(
                         plan.sample_rate_hz,
                         plan.slices.len(),
                         plan.slices.len() + recovery_tails_spawned,
+                        anchorless_rescue_allowed,
                     ) {
+                        anchorless_rescue_spawned = anchorless_rescue_allowed;
                         recovery_tails_spawned += 1;
                         let rate = plan.sample_rate_hz as f64;
                         eprintln!(
@@ -3393,13 +3412,21 @@ fn run_native_transcription_impl(
                     // up to the words, not the window end. Otherwise the
                     // assembler's overlap trim treats the orphaned tail as a
                     // region this slice already owns and deletes the recovery
-                    // decode's words wholesale.
-                    let cut_commit_end = guard_cut_content_end_sample(
+                    // decode's words wholesale. An anchorless cut is the limit
+                    // of that rule: it placed no word, so it describes nothing
+                    // and must not commit the window the rescue re-decodes --
+                    // clamped to the content start, which leaves the whole
+                    // window to the rescue's words.
+                    let cut_commit_end = match guard_cut_content_end_sample(
                         &slice,
                         decode_truncation.as_ref(),
                         &transcription,
                         plan.sample_rate_hz,
-                    );
+                    ) {
+                        Some(end) => Some(end),
+                        None if anchorless_rescue_spawned => Some(slice.content_start_sample),
+                        None => None,
+                    };
                     let decode_truncated = decode_truncation.is_some();
                     if let Some(truncation) = decode_truncation {
                         // A slice whose decode gave up partway is a degraded
@@ -3998,6 +4025,21 @@ fn format_truncation_anchor(truncation: &DecodeTruncation) -> String {
 /// a sliver the usual window overlap would swallow anyway.
 const GUARD_TAIL_MIN_UNCOVERED_SECONDS: f32 = 1.0;
 
+/// A cut slice that placed no words at all (provenance reads `cut@?`) gets a
+/// whole-window rescue re-decode when this much audio stands behind the cut.
+/// With no anchor every remaining rule has to assume the window start: the
+/// minimum-uncovered rule passes trivially (the whole window is uncovered),
+/// and there is no overlap margin to subtract -- the anchor is the window
+/// start itself. The floor only filters slices too small to hold lost speech.
+///
+/// Cost gate: an anchorless re-decode is one extra full decoder pass per
+/// empty cut slice (measured: 17 suite-wide on the nemotron family, whose
+/// rounds are expensive), and the rescue slice only carries words when the
+/// decode asked for them. The caller therefore gates the whole rescue on the
+/// request's word-timestamp flag -- the same condition the executor's own
+/// guard-tail continuation runs under.
+const GUARD_TAIL_ANCHORLESS_MIN_WINDOW_SECONDS: f32 = 5.0;
+
 /// How far back of the cut a tail re-decode's window starts. The re-read
 /// re-seats the decode on the loop's tail (whose audio is still there) and
 /// gives the assembler overlap to stitch the re-decoded words against; the
@@ -4073,6 +4115,17 @@ fn guard_cut_content_end_sample(
 /// -- inherits the cut slice's carry prompt, whose tail ends at the loop the
 /// guard dropped (or at the word where the budget ran out).
 ///
+/// A cut slice that placed NO words at all (the decode collapsed before its
+/// first placement, provenance `cut@?`) has no coverage anchor: the whole
+/// window is the orphaned span. The rescue falls back to the window start as
+/// its anchor -- a whole-window re-decode under the same fallback prompt the
+/// family's own empty-output path runs, adopted or dropped by the family's
+/// CTC-evidence gates (see [`super::nemotron_transcribe`]'s recovery
+/// machinery). Without this fallback an empty cut slice abandons the window
+/// silently: measured on the test suite, 13 such slices carried 123 truth
+/// words. Only the anchorless shape gets this treatment; a truncation that
+/// placed words keeps the anchored cut above.
+///
 /// A budget-cut slice that ends ON real speech at its own edge still leaves
 /// less than [`GUARD_TAIL_MIN_UNCOVERED_SECONDS`] uncovered, so the sliver
 /// case above filters it without a reason check: the next window's overlap is
@@ -4081,7 +4134,9 @@ fn guard_cut_content_end_sample(
 /// `planned_slice_count` is the planner's slice count; `index` is the index to
 /// assign the tail (planner indices are `0..planned_slice_count`, so a
 /// tail-of-tail -- which would chain re-decodes -- is refused by the
-/// origin check below).
+/// origin check below). `anchorless_rescue_allowed` gates the whole-window
+/// anchorless re-decode (the caller decides the cost/request-shape policy);
+/// the anchored cut above is unaffected by it.
 fn guard_cut_tail_slice(
     parent: &AudioSlice,
     truncation: Option<&DecodeTruncation>,
@@ -4089,13 +4144,40 @@ fn guard_cut_tail_slice(
     sample_rate_hz: u32,
     planned_slice_count: usize,
     index: usize,
+    anchorless_rescue_allowed: bool,
 ) -> Option<AudioSlice> {
     if parent.index >= planned_slice_count {
         return None;
     }
-    let cut_sample =
-        guard_cut_content_end_sample(parent, truncation, transcription, sample_rate_hz)?;
+    let truncation = truncation?;
+    if !matches!(
+        truncation.reason,
+        DecodeTruncationReason::DegenerateRepeatGuard | DecodeTruncationReason::BudgetExhausted
+    ) {
+        return None;
+    }
     let rate = f64::from(sample_rate_hz);
+    // Anchorless cut: no placed word means no measurable coverage end, so the
+    // whole window stands uncovered. Re-decode it whole (the family's own
+    // fallback-prompt retry shape) instead of abandoning the slice.
+    if last_word_end_sample(parent, transcription, sample_rate_hz).is_none() {
+        let too_small = (parent.duration_samples() as f64)
+            < f64::from(GUARD_TAIL_ANCHORLESS_MIN_WINDOW_SECONDS) * rate;
+        if !anchorless_rescue_allowed || too_small {
+            return None;
+        }
+        return Some(AudioSlice {
+            index,
+            kind: AudioSliceKind::Fixed,
+            start_sample: parent.start_sample,
+            end_sample: parent.end_sample,
+            content_start_sample: parent.start_sample,
+            content_end_sample: parent.end_sample,
+        });
+    }
+    let cut_sample =
+        guard_cut_content_end_sample(parent, Some(truncation), transcription, sample_rate_hz)
+            .expect("anchored cut with a hard-stop reason");
     let cut_rel = (cut_sample.saturating_sub(parent.start_sample)) as f64;
     let window_samples = parent.duration_samples() as f64;
     if window_samples - cut_rel < f64::from(GUARD_TAIL_MIN_UNCOVERED_SECONDS) * rate {
@@ -6679,6 +6761,7 @@ mod guard_tail_tests {
             RATE,
             4,
             4,
+            false,
         )
         .expect("a mid-window guard cut with uncovered speech must spawn a tail");
         assert_eq!(parent.start_sample, (662.5 * RATE as f32) as usize);
@@ -6707,6 +6790,7 @@ mod guard_tail_tests {
                 RATE,
                 4,
                 4,
+                false,
             )
             .is_none(),
             "a cut within the minimum uncovered span leaves nothing worth re-decoding"
@@ -6724,6 +6808,7 @@ mod guard_tail_tests {
                 RATE,
                 4,
                 4,
+                true,
             )
             .is_none(),
             "a step-zero stop leaves no words and no evidence the abandoned span is speech"
@@ -6744,6 +6829,7 @@ mod guard_tail_tests {
             RATE,
             4,
             4,
+            false,
         )
         .expect("a budget cut early in the window must spawn a tail");
         // The tail starts at the cut (0.46 s) minus the 0.5 s overlap
@@ -6766,6 +6852,7 @@ mod guard_tail_tests {
                 RATE,
                 4,
                 4,
+                false,
             )
             .is_none(),
             "less than the minimum uncovered span is not worth a re-decode"
@@ -6773,32 +6860,81 @@ mod guard_tail_tests {
     }
 
     #[test]
-    fn budget_cut_without_words_spawns_nothing() {
+    fn untruncated_slice_spawns_nothing() {
         let parent = slice(662.5, 689.5);
+        assert!(
+            guard_cut_tail_slice(&parent, None, &words_ending_at(&[10.0]), RATE, 4, 4, true,)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn anchorless_guard_cut_rescues_the_whole_window() {
+        // The ali/ploomet/lobster shape: a guard cut that placed no words at
+        // all (provenance `cut@?`). With the rescue allowed the whole window
+        // is re-decoded -- the coverage anchor falls back to the window start
+        // and no overlap margin is subtracted.
+        let parent = slice(285.0, 305.0);
+        let tail = guard_cut_tail_slice(
+            &parent,
+            Some(&truncation(DecodeTruncationReason::DegenerateRepeatGuard)),
+            &Transcription::default(),
+            RATE,
+            4,
+            4,
+            true,
+        )
+        .expect("an anchorless cut must re-decode the whole window");
+        assert_eq!(tail.start_sample, parent.start_sample);
+        assert_eq!(tail.end_sample, parent.end_sample);
+        assert_eq!(tail.content_start_sample, parent.start_sample);
+        assert_eq!(tail.content_end_sample, parent.end_sample);
+        assert_eq!(tail.index, 4);
+    }
+
+    #[test]
+    fn anchorless_cut_below_the_window_floor_spawns_nothing() {
+        // A sub-5 s window is too small to hold lost speech worth the extra
+        // decoder pass even with the gate open.
+        let parent = slice(285.0, 289.0);
         assert!(
             guard_cut_tail_slice(
                 &parent,
-                Some(&truncation(DecodeTruncationReason::BudgetExhausted)),
+                Some(&truncation(DecodeTruncationReason::DegenerateRepeatGuard)),
                 &Transcription::default(),
                 RATE,
                 4,
                 4,
+                true,
             )
             .is_none(),
-            "no word timestamps means no measurable cut point"
+            "a window below the anchorless floor is not worth a re-decode"
         );
     }
 
     #[test]
-    fn untruncated_slice_spawns_nothing() {
-        let parent = slice(662.5, 689.5);
-        assert!(
-            guard_cut_tail_slice(&parent, None, &words_ending_at(&[10.0]), RATE, 4, 4,).is_none()
-        );
+    fn anchorless_budget_cut_rescues_the_whole_window() {
+        // The lobster budget shape: a budget cut that placed no words.
+        let parent = slice(304.0, 324.0);
+        let tail = guard_cut_tail_slice(
+            &parent,
+            Some(&truncation(DecodeTruncationReason::BudgetExhausted)),
+            &Transcription::default(),
+            RATE,
+            4,
+            4,
+            true,
+        )
+        .expect("an anchorless budget cut must re-decode the whole window");
+        assert_eq!(tail.start_sample, parent.start_sample);
+        assert_eq!(tail.end_sample, parent.end_sample);
     }
 
     #[test]
-    fn guard_cut_without_words_spawns_nothing() {
+    fn guard_cut_without_words_and_gate_closed_spawns_nothing() {
+        // The rescue costs one extra full decoder pass and its adopted words
+        // only survive a word-timestamps run; without the gate an anchorless
+        // cut is abandoned as before.
         let parent = slice(662.5, 689.5);
         assert!(
             guard_cut_tail_slice(
@@ -6808,9 +6944,10 @@ mod guard_tail_tests {
                 RATE,
                 4,
                 4,
+                false,
             )
             .is_none(),
-            "no word timestamps means no measurable cut point"
+            "without the word-timestamps gate an anchorless cut is abandoned as before"
         );
     }
 
@@ -6828,6 +6965,7 @@ mod guard_tail_tests {
                 RATE,
                 4,
                 5,
+                true,
             )
             .is_none(),
             "a derived tail slice (index >= planned count) must not chain further re-decodes"
@@ -6841,6 +6979,7 @@ mod guard_tail_tests {
                 RATE,
                 4,
                 5,
+                true,
             )
             .is_some()
         );
@@ -6856,6 +6995,7 @@ mod guard_tail_tests {
             RATE,
             4,
             4,
+            false,
         )
         .expect("a cut at the slice head still leaves the whole tail uncovered");
         assert_eq!(tail.start_sample, parent.start_sample);
