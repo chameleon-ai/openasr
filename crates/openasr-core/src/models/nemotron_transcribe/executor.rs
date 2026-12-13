@@ -167,6 +167,52 @@ const NEMOTRON_CONTINUATION_MIN_WORDS: usize = 2;
 /// mostly risks hallucinated text where the model simply stopped.
 const NEMOTRON_CONTINUATION_MIN_TAIL_SECONDS: f32 = 2.0;
 
+/// Clean-stop-empty recovery: A clean `StopToken` whose transcript
+/// strips to empty is normally the model saying "nothing here" (music, room
+/// tone), and the fallback prompt would invent a transcript. But the no-voice
+/// gate above only requires ONE frame over the activity threshold, so a slice
+/// can carry real speech and still clean-stop empty when the decode collapses.
+/// When the slice's speaker activity is broadly voiced (not a single spike),
+/// the empty output is a decode failure, not silence, and recovery is allowed.
+/// This is the fraction of the slice's 80 ms frames whose max speaker
+/// probability exceeds [`NEMOTRON_TRANSCRIBE_SPEAKER_ACTIVITY_THRESHOLD`]; a
+/// music bed with one vocal burst sits far below it, a speech slice far above.
+const NEMOTRON_CLEAN_STOP_SPEECH_FRACTION: f32 = 0.25;
+
+/// Whether the clean-stop-empty recovery is enabled. Default off:
+/// the historical behavior treats a clean empty stop as "nothing here". Set
+/// `OPENASR_NEMOTRON_CLEAN_STOP_RECOVERY=1` to let a broadly-voiced slice
+/// re-enter the recovery ladder instead of staying empty.
+fn nemotron_clean_stop_recovery_enabled() -> bool {
+    crate::ggml_runtime::env_var_truthy("OPENASR_NEMOTRON_CLEAN_STOP_RECOVERY")
+}
+
+/// Fraction of the slice's 80 ms frames whose max speaker probability exceeds
+/// the activity threshold: how broadly voiced the slice is. A music bed with a
+/// single vocal burst sits near 0; a speech slice sits near 1. `speaker_probs`
+/// is speaker-major (`[speaker * frames + t]`), so the max is over the speaker
+/// axis at each frame.
+fn speaker_activity_fraction(speaker_probs: &[f32], frames: usize) -> f32 {
+    if frames == 0 || speaker_probs.is_empty() {
+        return 0.0;
+    }
+    let speakers = speaker_probs.len() / frames;
+    if speakers == 0 {
+        return 0.0;
+    }
+    let mut voiced = 0usize;
+    for t in 0..frames {
+        let mut max_p = 0.0f32;
+        for spk in 0..speakers {
+            max_p = max_p.max(speaker_probs[spk * frames + t]);
+        }
+        if max_p > NEMOTRON_TRANSCRIBE_SPEAKER_ACTIVITY_THRESHOLD {
+            voiced += 1;
+        }
+    }
+    voiced as f32 / frames as f32
+}
+
 /// Acoustic evidence for one recovery candidate, measured by forced-aligning
 /// the candidate's text against the slice's encoder output with the CTC head.
 #[derive(Clone, Copy, Debug)]
@@ -729,6 +775,13 @@ fn is_speaker_markup(span: &str) -> bool {
 /// before its `:` or `>`. Measured shapes: `</ev:` (ali, thriller),
 /// `<ev:` (tequila, lobster-uvr, claire-uvr), `<ev` (tequila, claire-uvr) and
 /// `<ev:aside` (bibi, no closing `>`).
+///
+/// Two further measured shapes are scaffolding, not speech: a lone `<` left
+/// when the decode emitted the tag opener but nothing of its key (malfina,
+/// lobster-uvr), and a bare `<noise` SALM event marker the decode truncated
+/// before its `>` (ploomet). A genuine transcript never opens a word with `<`
+/// (the closed-tag pass already removed every well-formed `<...>` span), so a
+/// token that *starts* with `<` and survives to here is markup by construction.
 fn is_markup_fragment(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
     const MARKERS: [&str; 8] = [
@@ -737,7 +790,15 @@ fn is_markup_fragment(token: &str) -> bool {
     // A truncated tag can be glued to a metadata value ("1</ev:",
     // "audio</ev:source-modality"), so check anywhere in the token, not just
     // at its start. Genuine speech with a literal '<' is rare.
-    MARKERS.iter().any(|marker| lower.contains(marker))
+    if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    // A token that starts with '<' but matched no marker above is a truncated
+    // tag opener or a bare SALM event marker (`<`, `<noise`): markup, never
+    // speech. Only the *start* counts -- a '<' mid-token is already covered by
+    // the marker scan, and requiring the prefix keeps an ordinary word that
+    // happens to contain '<' (rare, but possible) from being dropped.
+    lower.starts_with('<')
 }
 
 /// If `span` is a bare opening event/style tag (`<ev:key>`, `<sty:key>`),
@@ -1476,8 +1537,30 @@ impl NemotronTranscribeGgmlExecutor {
                 // here" (music, room tone): the fallback prompt would invent
                 // a transcript. Recover only when the decode was cut short or
                 // its entire output was scaffolding that stripped to empty.
+                //
+                // A clean empty stop on a *broadly voiced* slice is a
+                // decode failure, not silence -- the no-voice gate only needs
+                // one active frame, so real speech can clean-stop empty when
+                // the decode collapses. Behind the env toggle, such a slice
+                // re-enters the ladder; the CTC evidence gate still decides
+                // adoption, so a music bed (low speech fraction) stays empty.
+                let clean_stop_empty = result.stop_reason == crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::StopToken
+                    && text.is_empty();
+                let speech_fraction = speaker_activity_fraction(
+                    &encoder_output.speaker_probs,
+                    encoder_output.frames,
+                );
+                let clean_stop_has_speech = clean_stop_empty
+                    && nemotron_clean_stop_recovery_enabled()
+                    && speech_fraction >= NEMOTRON_CLEAN_STOP_SPEECH_FRACTION;
+                if clean_stop_has_speech {
+                    eprintln!(
+                        "openasr_nemotron_transcribe stage=decode event=clean_stop_recovery status=fired speech_fraction={speech_fraction:.3}"
+                    );
+                }
                 let needs_recovery = result.stop_reason.is_truncated()
-                    || (!raw_text.is_empty() && text.is_empty());
+                    || (!raw_text.is_empty() && text.is_empty())
+                    || clean_stop_has_speech;
 
                 // Short CTC-scored recovery ladder. A sampled round replaces
                 // the incumbent only if forced alignment says it fits the
@@ -2213,6 +2296,19 @@ mod tests {
             strip_scaffolding_markup("<spk:0> hello </ev:", true),
             "<spk:0> hello"
         );
+        // A lone '<' (the decode emitted the tag opener but nothing of its
+        // key) and a bare '<noise' SALM event marker are scaffolding too.
+        assert_eq!(
+            strip_scaffolding_markup("and then < did not.", false),
+            "and then did not."
+        );
+        assert_eq!(
+            strip_scaffolding_markup("<noise I'm here to relax you.", false),
+            "I'm here to relax you."
+        );
+        // A lone '<' as the whole transcript strips to empty (fallback
+        // territory), not to a stray punctuation word.
+        assert_eq!(strip_scaffolding_markup("<", false), "");
     }
 
     #[test]
@@ -2646,6 +2742,34 @@ mod tests {
             },
             Some((5.0, 30))
         ));
+    }
+
+    /// The speech-activity fraction measures how broadly voiced a slice is:
+    /// the fraction of 80 ms frames whose max speaker probability
+    /// crosses the activity threshold. A music bed with one vocal burst sits
+    /// near 0; a speech slice sits near 1.
+    #[test]
+    fn speaker_activity_fraction_measures_voiced_coverage() {
+        // 4 frames, 2 speakers, speaker-major layout ([spk * frames + t]).
+        // spk0 active at frames 0 and 2, spk1 at frame 1: 3 of 4 frames voiced.
+        let probs = [
+            0.9, 0.1, 0.9, 0.1, // spk0: active at frames 0, 2
+            0.1, 0.9, 0.1, 0.1, // spk1: active at frame 1
+        ];
+        let fraction = speaker_activity_fraction(&probs, 4);
+        assert!(
+            (fraction - 0.75).abs() < 1e-6,
+            "3 of 4 frames voiced, got {fraction}"
+        );
+        // All frames voiced.
+        let all = [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9];
+        assert!((speaker_activity_fraction(&all, 4) - 1.0).abs() < 1e-6);
+        // No frames voiced.
+        let none = [0.1; 8];
+        assert_eq!(speaker_activity_fraction(&none, 4), 0.0);
+        // Degenerate inputs.
+        assert_eq!(speaker_activity_fraction(&[], 4), 0.0);
+        assert_eq!(speaker_activity_fraction(&probs, 0), 0.0);
     }
 
     #[test]
