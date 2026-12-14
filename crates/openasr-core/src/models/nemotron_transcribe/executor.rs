@@ -181,6 +181,22 @@ const NEMOTRON_CONTINUATION_MIN_WORDS: usize = 2;
 /// mostly risks hallucinated text where the model simply stopped.
 const NEMOTRON_CONTINUATION_MIN_TAIL_SECONDS: f32 = 2.0;
 
+/// Short-phrase recovery floor: the anchorless guard-tail rescue with a
+/// strong partial-coverage signature admits 2-word candidates. A cut slice
+/// that placed no word is re-decoded whole, and on the sung/repetitive-hook
+/// shape the genuine text can be a short repeated phrase the guard's loop
+/// swallowed ("Tap, tap" -- mean 1.884 / density 31.5 / coverage 0.06; "Down
+/// down." -- mean 4.58 / density 82.1), below the ladder's 3-word floor while
+/// the actual truth runs are 7+ repeats. The relaxation applies ONLY on the
+/// concentrated signature (`coverage <= NEMOTRON_MAX_PARTIAL_COVERAGE_FRACTION`
+/// and `density >= NEMOTRON_PARTIAL_COVERAGE_MIN_DENSITY`), so flat task-meta
+/// text over a bed -- which spreads over the whole window -- never reaches
+/// the lower floor. The shared driver's bounds are NOT touched: the guard
+/// still trips at the same place, only adoption of its swallowed tail is
+/// relaxed, and every candidate still passes the mean/density/coverage
+/// CTC-evidence gates.
+const NEMOTRON_SHORT_RECOVERY_MIN_WORDS: usize = 2;
+
 /// Clean-stop-empty recovery: A clean `StopToken` whose transcript
 /// strips to empty is normally the model saying "nothing here" (music, room
 /// tone), and the fallback prompt would invent a transcript. But the no-voice
@@ -340,6 +356,17 @@ fn nemotron_recovery_adoptable_with(
             && density > mean + NEMOTRON_DENSITY_GAIN
             && mean < diluted_ceiling
             && (!anchorless || mean < NEMOTRON_MAX_DILUTED_ADOPT_MEAN || concentrated));
+    // The anchorless rescue's short-phrase floor: on the concentrated
+    // partial-coverage signature the genuine text can be a short repeated
+    // hook (2 words, "Tap, tap" / "Down down."), below the ladder's 3-word
+    // floor. Without the anchorless shape -- or without the concentrated
+    // signature -- the ordinary floor holds.
+    let short_recovery_shape = anchorless && concentrated;
+    let word_floor = if short_recovery_shape {
+        NEMOTRON_SHORT_RECOVERY_MIN_WORDS
+    } else {
+        NEMOTRON_MIN_ADOPT_WORDS
+    };
     // WHY THE FAILED CHECK IS TWO-TIER: `failed < words` was calibrated on
     // speech-dominated windows, where an unmatched word means a hallucinated
     // token. On sung/repetitive audio the Sortformer activity that
@@ -366,7 +393,7 @@ fn nemotron_recovery_adoptable_with(
             && coverage <= NEMOTRON_MAX_PARTIAL_COVERAGE_FRACTION
             && density >= NEMOTRON_PARTIAL_COVERAGE_MIN_DENSITY);
     score_floor_met
-        && words >= NEMOTRON_MIN_ADOPT_WORDS
+        && words >= word_floor
         && failed_check_met
         && match incumbent {
             Some((incumbent_score, incumbent_words)) => {
@@ -2864,6 +2891,80 @@ mod tests {
             },
             None,
             false,
+        ));
+    }
+
+    /// The anchorless rescue's short-phrase floor: on the concentrated
+    /// partial-coverage signature a 2-word candidate may be adopted (ali's
+    /// "Tap, tap", lobster-uvr's "Down down."), while the ordinary paths and
+    /// the flat-over-the-window shapes keep the 3-word floor.
+    #[test]
+    fn anchorless_gate_admits_two_word_short_repeated_hooks() {
+        // ali "Tap, tap": diluted mean 1.884, strong density 31.5, anchored to
+        // 6% of the frames. Measured rejected by the 3-word floor before this
+        // relaxation; it is the genuine 2-word truth.
+        assert!(nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 1.884,
+                density: 31.5,
+                words: 2,
+                failed: 1,
+                coverage: 0.06,
+            },
+            None,
+            true,
+        ));
+        // lobster-uvr "Down down.": mean 4.58 clears the hard floor outright,
+        // density 82.1; only the word floor stood in the way.
+        assert!(nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 4.58,
+                density: 82.1,
+                words: 2,
+                failed: 0,
+                coverage: 0.03,
+            },
+            None,
+            true,
+        ));
+        // The same ali evidence WITHOUT the anchorless opt-in keeps the
+        // ordinary 3-word floor.
+        assert!(!nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 1.884,
+                density: 31.5,
+                words: 2,
+                failed: 1,
+                coverage: 0.06,
+            },
+            None,
+            false,
+        ));
+        // Anchorless but NOT concentrated (coverage above the partial-coverage
+        // ceiling): the lower floor does not reach, the ordinary floor holds.
+        assert!(!nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 1.884,
+                density: 31.5,
+                words: 2,
+                failed: 1,
+                coverage: 0.6,
+            },
+            None,
+            true,
+        ));
+        // A single word never clears either floor: tequila's "Tequila."
+        // (1 word) stays out.
+        assert!(!nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 4.5,
+                density: 40.0,
+                words: 1,
+                failed: 0,
+                coverage: 0.02,
+            },
+            None,
+            true,
         ));
     }
 
