@@ -1584,8 +1584,10 @@ impl NemotronTranscribeGgmlExecutor {
                 // that emitted only event markup carries no transcript, so it
                 // must take the same recovery as a step-0 stop token; checking
                 // before the strip left those slices empty with no fallback.
-                let raw_text = result.text.trim();
-                let mut text = strip_scaffolding_markup(raw_text, in_decoder_speakers);
+                // Owned so the borrow of `result.text` does not outlive the
+                // later `result = ...` recovery assignments.
+                let raw_text = result.text.trim().to_owned();
+                let mut text = strip_scaffolding_markup(&raw_text, in_decoder_speakers);
                 // A clean stop with no output is the model saying "nothing
                 // here" (music, room tone): the fallback prompt would invent
                 // a transcript. Recover only when the decode was cut short or
@@ -1866,6 +1868,20 @@ impl NemotronTranscribeGgmlExecutor {
                     )
                     .unwrap_or_default();
                     let head_coverage = truncated_coverage_seconds(&head_words_for_coverage);
+                    // The scaffolding-loop shape: the guard cut the decode and
+                    // the kept text was ONLY event markup (raw non-empty,
+                    // stripped empty), with no placed word to anchor on. On this
+                    // shape every prompt tried so far -- the served prompt, the
+                    // ladder, the music/noise fallback -- collapses into the same
+                    // `<ev:aside>` cycle (measured on tenma's [494,514] window),
+                    // so the whole-window rescue re-decodes under the explicit
+                    // anti-scaffolding prompt instead. Any other shape keeps the
+                    // fallback prompt. Restricted to the anchorless whole-window
+                    // rescue: an anchored cut's tail re-decode keeps the fallback
+                    // prompt (ali slice 16's genuine "Tap, tap" tail rides that
+                    // path, and the no-markup prompt collapsed it).
+                    let scaffolding_loop_collapse =
+                        !raw_text.is_empty() && text.is_empty() && head_coverage.is_none();
                     let tail_seconds = match head_coverage {
                         Some(covered) => audio_duration_seconds - covered,
                         // No honest anchor (guard cut before any word placed):
@@ -1891,12 +1907,20 @@ impl NemotronTranscribeGgmlExecutor {
                         let tail_duration =
                             audio_duration_seconds - tail_from as f32 * frame_seconds;
                         eprintln!(
-                            "openasr_nemotron_transcribe stage=guard_tail event=fired head_coverage={:?} tail_from_frame={tail_from} tail_seconds={tail_duration:.2}",
-                            head_coverage
-                        );
-                        let tail_plan = prompt::build_served_prompt(
+                            "openasr_nemotron_transcribe stage=guard_tail event=fired head_coverage={:?} tail_from_frame={tail_from} tail_seconds={tail_duration:.2} prompt={}",
+                            head_coverage,
+                            if scaffolding_loop_collapse {
+                                "no_markup"
+                            } else {
+                                "fallback"
+                            },
+                        );                        let tail_plan = prompt::build_served_prompt(
                             &prepared.tokenizer,
-                            prompt::NEMOTRON_TRANSCRIBE_FALLBACK_PROMPT,
+                            if scaffolding_loop_collapse {
+                                prompt::NEMOTRON_TRANSCRIBE_NO_MARKUP_PROMPT
+                            } else {
+                                prompt::NEMOTRON_TRANSCRIBE_FALLBACK_PROMPT
+                            },
                             language.as_deref(),
                         )?;
                         // Splice only the tail's encoder rows into the prompt:

@@ -12,7 +12,8 @@ use crate::models::phrase_bias_decode::{
 };
 use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeConfig, Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult,
-    Seq2SeqGreedyDecodeStepExecutor, run_seq2seq_greedy_decode_loop_with_adapter_v0,
+    Seq2SeqGreedyDecodeStepExecutor, Seq2SeqRepeatGuardRelaxation,
+    run_seq2seq_greedy_decode_loop_with_adapter_v0,
 };
 
 const SEQ2SEQ_DEBUG_TRACE_SCHEMA: &str = "openasr.seq2seq-debug-trace.v1";
@@ -84,6 +85,13 @@ pub(crate) struct BuiltinDecodePolicyComponentDescriptor {
     /// CTC blank token id, `Some` only for `CtcGreedyV0` policies (read from pack
     /// metadata; `None` for seq2seq policies, which never consult it).
     pub ctc_blank_token_id: Option<u32>,
+    /// Optional family-declared relaxation of the shared driver's 3+ token
+    /// degenerate-repeat tier (see
+    /// [`crate::models::seq2seq_greedy_decode::Seq2SeqRepeatGuardRelaxation`]).
+    /// `None` (every family except nemotron-transcribe) keeps the default
+    /// bounds; the shared driver stays the single implementation and the
+    /// relaxation is consumed through it, never a hand-rolled loop.
+    pub seq2seq_repeat_guard_relaxation: Option<Seq2SeqRepeatGuardRelaxation>,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -147,6 +155,7 @@ pub(crate) const COHERE_TRANSCRIBE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyC
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::TokenHistory,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 /// Cohere Transcribe 2 uses the shared greedy loop. Its KV and prompt state
@@ -162,6 +171,7 @@ pub(crate) const COHERE_V2_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponent
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const WHISPER_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -175,6 +185,7 @@ pub(crate) const WHISPER_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDe
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::TokenHistory,
         longform_profile: BuiltinDecodePolicyLongformProfile::Default,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const QWEN3_ASR_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -189,6 +200,7 @@ pub(crate) const QWEN3_ASR_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponent
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Text,
         longform_profile: BuiltinDecodePolicyLongformProfile::Default,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const MOONSHINE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -204,6 +216,7 @@ pub(crate) const MOONSHINE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponent
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const FIRERED_AED_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -221,6 +234,7 @@ pub(crate) const FIRERED_AED_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyCompone
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const FIRERED_LLM_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -241,6 +255,7 @@ pub(crate) const FIRERED_LLM_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyCompone
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const FUNASR_NANO_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -265,6 +280,7 @@ pub(crate) const FUNASR_NANO_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyCompone
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const MIMO_ASR_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -287,6 +303,7 @@ pub(crate) const MIMO_ASR_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentD
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const MOSS_TD_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -318,6 +335,7 @@ pub(crate) const MOSS_TD_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDe
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::Default,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const NEMOTRON_TRANSCRIBE_DECODE_POLICY_COMPONENT:
@@ -347,6 +365,20 @@ pub(crate) const NEMOTRON_TRANSCRIBE_DECODE_POLICY_COMPONENT:
     longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
     longform_profile: BuiltinDecodePolicyLongformProfile::Default,
     ctc_blank_token_id: None,
+    // Nemotron's chat-template decode collapses into a short greedy cycle on
+    // song-hook / spoken-repetition audio (the suite's measured dominant recall
+    // loss: whole 20 s slices emitted empty after the guard cut, e.g. tenma's
+    // "bunny stream" region and ali's / lobster's sung hooks). The guard's
+    // truncation invariant makes a bounded relaxation safe: an unbounded loop
+    // still trips with a byte-identical transcript, only later, and the
+    // extra-step budget caps the wasted compute. 24 cycles (double the default
+    // 12) with a 256-step budget covers a sung hook the speaker stops at 13-24
+    // repeats while a runaway clause loop can never spin more than 256 steps
+    // past the default trip point. The 1- and 2-cycle tiers are untouched.
+    seq2seq_repeat_guard_relaxation: Some(Seq2SeqRepeatGuardRelaxation {
+        max_consecutive_repeats: 24,
+        max_extra_steps: 256,
+    }),
 };
 
 pub(crate) const GRANITE_SPEECH_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -379,6 +411,7 @@ pub(crate) const GRANITE_SPEECH_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComp
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::Default,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const PARAKEET_CTC_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -395,6 +428,7 @@ pub(crate) const PARAKEET_CTC_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyCompon
         // parakeet-ctc-0.6b: vocab_size 1025, pad_token_id 1024 = the CTC blank
         // (cross-checked against the pack metadata at decode time).
         ctc_blank_token_id: Some(1024),
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const WAV2VEC2_CTC_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -409,6 +443,7 @@ pub(crate) const WAV2VEC2_CTC_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyCompon
         longform_profile: BuiltinDecodePolicyLongformProfile::Default,
         // wav2vec2-base-960h: vocab_size 32, pad_token_id 0 = the CTC blank.
         ctc_blank_token_id: Some(0),
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const SENSEVOICE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -424,6 +459,7 @@ pub(crate) const SENSEVOICE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponen
         // SenseVoiceSmall: vocab_size 25055, piece 0 (`<unk>`) = the CTC blank
         // (FunASR default blank_id 0).
         ctc_blank_token_id: Some(0),
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) trait BuiltinSeq2SeqDecodePolicyTokenSource: PhraseBiasTokenEncoder {
@@ -712,6 +748,7 @@ pub(crate) fn build_builtin_seq2seq_decode_policy_config(
         suppress_first_step_token_ids,
         suppress_token_ids,
         phrase_biases: registry_phrase_biases(descriptor, phrase_bias, token_source)?,
+        repeat_guard_relaxation: descriptor.seq2seq_repeat_guard_relaxation,
     })
 }
 

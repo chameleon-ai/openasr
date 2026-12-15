@@ -637,6 +637,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let stop_token_ids = [config.eot_token_id];
         let mut generated_tokens = Vec::new();

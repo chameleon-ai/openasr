@@ -3149,6 +3149,7 @@ mod tests {
                 suppress_first_step_token_ids: Vec::new(),
                 suppress_token_ids: Vec::new(),
                 phrase_biases: Vec::new(),
+                repeat_guard_relaxation: None,
             },
             text_postprocess_kind: BuiltinDecodePolicySeq2SeqTextPostprocessKind::Identity,
             word_timestamps: false,

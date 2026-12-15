@@ -41,6 +41,19 @@ pub(crate) const NEMOTRON_TRANSCRIBE_DIARIZE_PROMPT: &str = "Transcribe this aud
 /// token at step 0), the same encoder output is re-decoded once with this
 /// prompt, which is tuned to pull speech out of music and background noise.
 pub(crate) const NEMOTRON_TRANSCRIBE_FALLBACK_PROMPT: &str = "Transcribe the following. Write all numbers in words. Ignore any music or background sounds: <|audio|>";
+/// Anti-scaffolding retry for guard-cut slices whose kept text is ONLY event
+/// markup. The 30B chat model sometimes answers a slice by emitting SALM event
+/// scaffolding (`<ev:asr>`, `<ev:aside>`, ...) and then looping on it instead
+/// of transcribing (measured on tenma's [494,514] "bunny stream" window: every
+/// recovery pass -- ladder, fallback prompt, whole-window rescue -- collapsed
+/// into the same `<ev:aside>` cycle, so the strip-to-empty result looked like
+/// "nothing here" while the truth was 25 words of real speech). This prompt
+/// states the output contract as plain words and names the markup as banned,
+/// which is the decode-side lever the quality report's section 8.2 calls for.
+/// It is only ever used for the scaffolding-loop shape (guard cut + raw text
+/// non-empty + stripped text empty), never as a general prompt change, and its
+/// candidate still has to clear the same CTC-evidence adoption gates.
+pub(crate) const NEMOTRON_TRANSCRIBE_NO_MARKUP_PROMPT: &str = "Transcribe every spoken word in the audio as plain words. Do not output event tags, style tags, speaker tags, or any angle-bracket markup. Output: transcript only. <|audio|>";
 
 pub(crate) const NEMOTRON_TRANSCRIBE_MAX_OUTPUT_TOKENS: usize = 21664;
 pub(crate) const NEMOTRON_TRANSCRIBE_MIN_OUTPUT_TOKENS: usize = 24;

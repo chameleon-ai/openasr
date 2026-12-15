@@ -77,6 +77,39 @@ pub(crate) fn default_max_consecutive_ngram_repeats(ngram_len: usize) -> usize {
     }
 }
 
+/// A family-declared relaxation of the 3+ token repeat tier, carried on the
+/// decode-policy descriptor and consumed by the shared driver (never a
+/// hand-rolled loop; the driver stays the one implementation).
+///
+/// WHY A TIER EXISTS AND WHY IT IS BOUNDED: the default 3+ bound (12 cycles)
+/// is deliberately tight for a *blanket* rule because every decode pays for a
+/// trip, but a family whose audio is song-hook / spoken-repetition heavy can
+/// lose whole slices to a guard cut on a BOUNDED run: a sung hook the speaker
+/// stops at 13-24 cycles is not a degenerate loop, and the cut abandons every
+/// second of audio past the trip (the suite's measured recall loss on ali /
+/// lobster / tenma-shaped clips). The guard's own truncation invariant makes
+/// the risk asymmetric: on an UNBOUNDED loop the emitted transcript is
+/// byte-identical at any bound (the trip only arrives `ngram_len * delta`
+/// steps later), so the only real cost of a higher bound is wasted compute on
+/// true loops. `max_extra_steps` caps exactly that: once a single decode has
+/// spent that many steps inside the relaxed bound, the default bound resumes
+/// for the rest of the decode, so a runaway clause loop can never spin more
+/// than `max_extra_steps` steps past the default trip point.
+///
+/// The relaxation applies ONLY to the 3+ tier. Single-token stutters and
+/// two-token cycles keep their room untouched: those bounds exist for
+/// Mandarin backchannel ("对对对" at three cycles must survive), and widening
+/// them is a different decision this tier does not make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Seq2SeqRepeatGuardRelaxation {
+    /// Consecutive cycles the 3+ tier tolerates while the extra-step budget
+    /// lasts (must exceed [`MAX_CONSECUTIVE_NGRAM_REPEATS`] to relax anything).
+    pub max_consecutive_repeats: usize,
+    /// Decoder steps one decode may spend inside the relaxed bound before the
+    /// default bound resumes (see the struct doc for why this caps the cost).
+    pub max_extra_steps: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Seq2SeqGreedyDecodeConfig {
     pub initial_prompt_tokens: Vec<u32>,
@@ -87,6 +120,10 @@ pub(crate) struct Seq2SeqGreedyDecodeConfig {
     pub suppress_first_step_token_ids: Vec<u32>,
     pub suppress_token_ids: Vec<u32>,
     pub phrase_biases: Vec<TokenPhraseBias>,
+    /// Optional family-declared relaxation of the 3+ repeat tier (see
+    /// [`Seq2SeqRepeatGuardRelaxation`]); `None` keeps the default bounds for
+    /// every family, so this is inert everywhere except the declaring family.
+    pub repeat_guard_relaxation: Option<Seq2SeqRepeatGuardRelaxation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,6 +447,13 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
     let score_tokens = step_executor.needs_token_probabilities();
     let mut stop_reason: Option<Seq2SeqGreedyDecodeStopReason> = None;
     let mut guard_trip_ngram_len: Option<usize> = None;
+    // Budget-tracked state for a family-declared 3+ repeat-tier relaxation
+    // (see [`Seq2SeqRepeatGuardRelaxation`]): the first step whose trailing
+    // 3+ cycle sits past the default bound opens the relaxed window, and the
+    // window's length is the number of extra steps spent inside it. Once the
+    // budget is spent the default bound resumes for the rest of the decode.
+    let relaxation = config.repeat_guard_relaxation;
+    let mut relaxed_window_start: Option<usize> = None;
 
     for step_index in 0..config.max_generated_tokens {
         // L1 cooperative cancel: poll the request's control before each
@@ -477,10 +521,38 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
         // occurrence of the cycle and finish here instead of letting argmax
         // spin to the token cap. Unreachable on healthy decodes (golden_diff),
         // so the log below fires only on a real field loop.
+        //
+        // A family-declared relaxation (see [`Seq2SeqRepeatGuardRelaxation`])
+        // widens ONLY the 3+ tier while its extra-step budget lasts: on an
+        // unbounded loop the trip only arrives later with a byte-identical
+        // transcript, and once the budget is spent the default bound resumes,
+        // so the relaxation can never let a runaway loop run away. The window
+        // opens at the first step whose trailing 3+ cycle sits past the
+        // default bound (where the relaxed bound is the only thing that can
+        // still trip); the window's length is the number of extra steps spent
+        // inside it.
+        let default_three_plus = default_max_consecutive_ngram_repeats(3);
+        let relaxed_three_plus = relaxation
+            .filter(|r| r.max_consecutive_repeats > default_three_plus)
+            .map(|r| r.max_consecutive_repeats);
+        let mut three_plus_bound = default_three_plus;
+        if let (Some(relaxed), Some(max_extra)) =
+            (relaxed_three_plus, relaxation.map(|r| r.max_extra_steps))
+            && generated.len() >= 3 * default_three_plus
+        {
+            let start = *relaxed_window_start.get_or_insert(generated.len());
+            let extra_steps_spent = generated.len().saturating_sub(start);
+            if extra_steps_spent < max_extra {
+                three_plus_bound = relaxed;
+            }
+        }
         if let Some(loop_hit) = detect_degenerate_ngram_repeat(
             &generated,
             MAX_REPEAT_NGRAM,
-            default_max_consecutive_ngram_repeats,
+            |ngram_len| match ngram_len {
+                3.. => three_plus_bound,
+                _ => default_max_consecutive_ngram_repeats(ngram_len),
+            },
         ) {
             eprintln!(
                 "openasr_seq2seq_greedy_decode stage=greedy_decode event=degenerate_ngram_repeat status=tripped step_index={step_index} ngram_len={} repeats={} kept_tokens={} dropped_tokens={}",
@@ -489,6 +561,20 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
                 loop_hit.keep_len,
                 generated.len().saturating_sub(loop_hit.keep_len),
             );
+            if std::env::var_os("OPENASR_SEQ2SEQ_GUARD_TRIP_DUMP").is_some() {
+                let head_to = generated.len().min(60);
+                if let Ok(head_text) = decode_text_token_ids(&generated[..head_to]) {
+                    eprintln!(
+                        "openasr_seq2seq_greedy_decode stage=greedy_decode event=guard_trip_head text={head_text:?}"
+                    );
+                }
+                let dump_from = generated.len().saturating_sub(120);
+                if let Ok(full_text) = decode_text_token_ids(&generated[dump_from..]) {
+                    eprintln!(
+                        "openasr_seq2seq_greedy_decode stage=greedy_decode event=guard_trip_full_tail text={full_text:?}"
+                    );
+                }
+            }
             generated.truncate(loop_hit.keep_len);
             generated_probabilities.truncate(loop_hit.keep_len);
             if let Some(hook) = on_generated_tokens.as_mut() {
@@ -847,6 +933,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -904,6 +991,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut executor = RecordingStepExecutor {
             observations: Vec::new(),
@@ -963,6 +1051,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -1013,6 +1102,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -1068,6 +1158,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -1105,6 +1196,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -1152,6 +1244,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let stop = build_seq2seq_greedy_stop_token_ids(&config);
         let mut topk_calls = 0usize;
@@ -1195,6 +1288,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let stop = build_seq2seq_greedy_stop_token_ids(&config);
         let mut on_topk = |_: usize, _: &[f32]| panic!("hint-only step must not emit topk");
@@ -1247,6 +1341,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: vec![TokenPhraseBias::new(vec![vec![1, 2]], 0.2).unwrap()],
+            repeat_guard_relaxation: None,
         };
         let suppressed_config = Seq2SeqGreedyDecodeConfig {
             suppress_token_ids: vec![3],
@@ -1344,6 +1439,7 @@ mod tests {
             suppress_first_step_token_ids: vec![3],
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let stop = build_seq2seq_greedy_stop_token_ids(&config);
         let mut topk_calls = 0usize;
@@ -1400,6 +1496,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -1441,6 +1538,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
 
         assert_eq!(build_seq2seq_greedy_stop_token_ids(&config), vec![7, 9]);
@@ -1463,6 +1561,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -1519,6 +1618,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: vec![TokenPhraseBias::new(vec![vec![1, 2]], 0.2).unwrap()],
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -1569,6 +1669,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: vec![TokenPhraseBias::new(vec![vec![1]], 0.2).unwrap()],
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -1967,6 +2068,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -2040,6 +2142,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -2067,6 +2170,139 @@ mod tests {
         assert_eq!(
             step_executor.logits_calls,
             default_max_consecutive_ngram_repeats(9) * 9
+        );
+    }
+
+    /// A family-declared relaxation lets a BOUNDED 3+ cycle run past the
+    /// default 12-cycle trip and still complete: the tenma/ali/lobster sung-hook
+    /// shape stops at 13-24 repeats, which is not a degenerate loop, and the
+    /// default bound abandons every second of audio past the trip. With the
+    /// relaxation declared, a 16-cycle 5-token hook decodes to its full text
+    /// instead of being cut.
+    #[test]
+    fn relaxation_admits_a_bounded_hook_run_past_the_default_trip() {
+        let cycle: Vec<u32> = vec![5, 5, 5, 5, 6];
+        // 16 cycles: past the default 3+ bound of 12, inside the relaxed 24.
+        let mut sequence = Vec::new();
+        for _ in 0..16 {
+            sequence.extend_from_slice(&cycle);
+        }
+        // The EOT token ends the decode cleanly after the hook.
+        sequence.push(7);
+        let mut step_executor = SyntheticStepExecutor {
+            vocab_size: 16,
+            sequence,
+            logits_calls: 0,
+        };
+        let token_decoder =
+            synthetic_token_decoder(BTreeMap::from([(5, "tap"), (6, ","), (7, "")]));
+        let config = Seq2SeqGreedyDecodeConfig {
+            initial_prompt_tokens: vec![42],
+            eot_token_id: 7,
+            stop_token_ids: Vec::new(),
+            vocab_size: 16,
+            max_generated_tokens: 200,
+            suppress_first_step_token_ids: Vec::new(),
+            suppress_token_ids: Vec::new(),
+            phrase_biases: Vec::new(),
+            repeat_guard_relaxation: Some(Seq2SeqRepeatGuardRelaxation {
+                max_consecutive_repeats: 24,
+                max_extra_steps: 256,
+            }),
+        };
+        let mut no_token_trace = |_: usize, _: u32, _: bool| {};
+        let mut no_topk_trace = |_: usize, _: &[f32]| {};
+        let output = run_seq2seq_greedy_decode_loop_v0(
+            &config,
+            &mut step_executor,
+            &token_decoder,
+            &mut no_token_trace,
+            &mut no_topk_trace,
+            &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
+            None,
+            None,
+        )
+        .expect("relaxed bounded hook should decode, not cut");
+        // The full hook survived: 16 cycles then the EOT, no truncation.
+        assert_eq!(output.stop_reason, Seq2SeqGreedyDecodeStopReason::StopToken);
+        assert_eq!(output.guard_trip_ngram_len, None);
+        let mut expected = Vec::new();
+        for _ in 0..16 {
+            expected.extend_from_slice(&cycle);
+        }
+        assert_eq!(output.generated_tokens, expected);
+    }
+
+    /// The relaxation is budgeted: an UNBOUNDED 3+ loop still trips, and the
+    /// extra steps it wastes are capped at `max_extra_steps` past the default
+    /// trip point. With the default bound 12 and a 5-token cycle, the default
+    /// trip lands at 12 cycles; a small budget forces the trip back near the
+    /// default point rather than letting the relaxed 24-cycle bound run to 120
+    /// tokens.
+    #[test]
+    fn relaxation_still_trips_an_unbounded_loop_within_its_budget() {
+        let cycle: Vec<u32> = vec![5, 5, 5, 5, 6];
+        // Far more cycles than any bound: a true runaway loop.
+        let mut sequence = Vec::new();
+        for _ in 0..200 {
+            sequence.extend_from_slice(&cycle);
+        }
+        let mut step_executor = SyntheticStepExecutor {
+            vocab_size: 16,
+            sequence,
+            logits_calls: 0,
+        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(5, "tap"), (6, ",")]));
+        // A budget smaller than the default-to-relaxed detour (12 cycles * 5
+        // tokens = 60): the budget expires before the relaxed bound of 24 is
+        // reached, so the decode trips at the default-bound trip point plus the
+        // budget, never at the full relaxed bound.
+        let max_extra = 20usize;
+        let config = Seq2SeqGreedyDecodeConfig {
+            initial_prompt_tokens: vec![42],
+            eot_token_id: 7,
+            stop_token_ids: Vec::new(),
+            vocab_size: 16,
+            // Generous cap so the guard, not the budget, ends the decode.
+            max_generated_tokens: 1000,
+            suppress_first_step_token_ids: Vec::new(),
+            suppress_token_ids: Vec::new(),
+            phrase_biases: Vec::new(),
+            repeat_guard_relaxation: Some(Seq2SeqRepeatGuardRelaxation {
+                max_consecutive_repeats: 24,
+                max_extra_steps: max_extra,
+            }),
+        };
+        let mut no_token_trace = |_: usize, _: u32, _: bool| {};
+        let mut no_topk_trace = |_: usize, _: &[f32]| {};
+        let output = run_seq2seq_greedy_decode_loop_v0(
+            &config,
+            &mut step_executor,
+            &token_decoder,
+            &mut no_token_trace,
+            &mut no_topk_trace,
+            &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
+            None,
+            None,
+        )
+        .expect("guard should finish the runaway decode, not error out");
+        assert_eq!(
+            output.stop_reason,
+            Seq2SeqGreedyDecodeStopReason::DegenerateRepeatGuard
+        );
+        // Truncated to a single occurrence of the cycle (plus at most the
+        // partial next cycle the budget allowed before the default bound
+        // re-tripped). The key property: the runaway loop is bounded well short
+        // of the full relaxed bound of 24 cycles (120 tokens).
+        assert!(
+            output.generated_tokens.len() <= cycle.len() * 2,
+            "runaway loop must trip near the default point, got {} tokens",
+            output.generated_tokens.len()
+        );
+        assert!(
+            step_executor.logits_calls <= 12 * 5 + max_extra + 5,
+            "runaway loop must trip within its budget, got {} steps",
+            step_executor.logits_calls
         );
     }
 
@@ -2156,6 +2392,7 @@ mod tests {
                 suppress_first_step_token_ids: Vec::new(),
                 suppress_token_ids: Vec::new(),
                 phrase_biases: Vec::new(),
+                repeat_guard_relaxation: None,
             };
             let mut no_token_trace = |_: usize, _: u32, _: bool| {};
             let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -2226,6 +2463,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -2268,6 +2506,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
@@ -2322,6 +2561,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
