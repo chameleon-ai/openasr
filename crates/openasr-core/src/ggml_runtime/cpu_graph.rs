@@ -159,7 +159,7 @@ impl GgmlFlashAttentionPrecision {
     }
 }
 
-fn mul_mat_requires_f32_precision_to_preserve_rhs_range(
+fn mul_mat_requires_f32_precision_to_preserve_range(
     capabilities: GgmlBackendCapabilities,
     lhs_type: i32,
     rhs_type: i32,
@@ -201,6 +201,7 @@ pub(crate) struct GgmlBackendCapabilities {
     vulkan: bool,
     f16_lhs_f32_rhs_mul_mat_requires_f32_precision: bool,
     multi_query_prefill_width_multiple: usize,
+    prefer_strided_gqa: bool,
     /// Native `GGML_OP_ARGMAX_FIRST` declaration from
     /// `ggml_backend_dev_supports_op`. This is not compact-output
     /// authorization: production `NativeFirstMaxToken` still requires the
@@ -216,6 +217,7 @@ impl GgmlBackendCapabilities {
                 vulkan: false,
                 f16_lhs_f32_rhs_mul_mat_requires_f32_precision: false,
                 multi_query_prefill_width_multiple: 1,
+                prefer_strided_gqa: false,
                 native_argmax_first_op: false,
             };
         }
@@ -239,6 +241,8 @@ impl GgmlBackendCapabilities {
             // unknown provider remains conservative through
             // `known_discrete_gpu == false` at the family policy layer.
             multi_query_prefill_width_multiple: if is_hip { 2 } else { 1 },
+            // Small pointer-batched GEMMs can take seconds on Windows ROCm.
+            prefer_strided_gqa: cfg!(target_os = "windows") && is_hip,
             // Provider spelling never declares ARGMAX_FIRST. Live
             // `supports_op` is applied through
             // [`Self::with_native_argmax_first_op`] at the shared runtime
@@ -2270,6 +2274,59 @@ impl GgmlGraphLifecycleState {
             && (self.skip_further_native_capture || self.capture_is_settled_unsupported())
     }
 
+    fn observe_one_shot_capture(
+        &mut self,
+        observation: super::backend_graph_lifecycle::NativeGraphLifecycleObservation,
+        phase: GgmlNativeGraphObservationPhase,
+        capture_allowed: bool,
+    ) -> Result<(), super::backend_graph_lifecycle::BackendGraphLifecycleError> {
+        use super::backend_graph_lifecycle::BackendGraphLifecycleError;
+
+        // A paired untracked observation is positive evidence only when the
+        // native graph itself opted out. Persistent graphs must still become
+        // tracked after compute, even if they are invoked only once.
+        if capture_allowed
+            || observation.graph_tracked
+            || observation.capture_enabled
+            || observation.executable_generation.is_some()
+            || self.compute_sequence
+                != u64::from(phase == GgmlNativeGraphObservationPhase::AfterCompute)
+        {
+            return Err(BackendGraphLifecycleError::CapturePolicyDrift);
+        }
+        self.record_capture_state(
+            phase,
+            GgmlNativeCaptureState {
+                capture_supported: observation.capture_supported,
+                graph_tracked: observation.graph_tracked,
+                capture_enabled: None,
+                executable_present: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn record_capture_state(
+        &self,
+        phase: GgmlNativeGraphObservationPhase,
+        state: GgmlNativeCaptureState,
+    ) {
+        self.record(super::GgmlGraphLifecycleEventKind::CaptureStateObserved {
+            phase: match phase {
+                GgmlNativeGraphObservationPhase::BeforeCompute => {
+                    super::GgmlCaptureObservationPhase::BeforeCompute
+                }
+                GgmlNativeGraphObservationPhase::AfterCompute => {
+                    super::GgmlCaptureObservationPhase::AfterCompute
+                }
+            },
+            capture_supported: state.capture_supported,
+            graph_tracked: state.graph_tracked,
+            capture_enabled: state.capture_enabled,
+            executable_present: state.executable_present,
+        });
+    }
+
     fn observe_native_capture(
         &mut self,
         observation: super::backend_graph_lifecycle::NativeGraphLifecycleObservation,
@@ -2358,20 +2415,7 @@ impl GgmlGraphLifecycleState {
             (None, None) => None,
         };
 
-        self.record(super::GgmlGraphLifecycleEventKind::CaptureStateObserved {
-            phase: match phase {
-                GgmlNativeGraphObservationPhase::BeforeCompute => {
-                    super::GgmlCaptureObservationPhase::BeforeCompute
-                }
-                GgmlNativeGraphObservationPhase::AfterCompute => {
-                    super::GgmlCaptureObservationPhase::AfterCompute
-                }
-            },
-            capture_supported: next_state.capture_supported,
-            graph_tracked: next_state.graph_tracked,
-            capture_enabled: next_state.capture_enabled,
-            executable_present: next_state.executable_present,
-        });
+        self.record_capture_state(phase, next_state);
         self.capture_state = Some(next_state);
         if let Some((capture_executable_generation, change, existed_before_compute)) =
             executable_event
@@ -3113,6 +3157,11 @@ pub(crate) struct GgmlCpuGraphBuilder<'a> {
 }
 
 type MixedOutputs = (Vec<Vec<f32>>, Vec<Vec<i32>>);
+
+enum IndexReadback {
+    Independent,
+    GreedyInputs,
+}
 
 /// A graph output paired with proof minted only after the corresponding
 /// native compute completed and its output readback succeeded. Evidence is
@@ -4495,6 +4544,14 @@ impl GgmlLoadedWeightContext {
             tensor_raw = unsafe { ffi::ggml_get_next_tensor(context.raw.as_ptr(), raw.as_ptr()) };
         }
         drop(gguf_ctx);
+        crate::stage_timing::log_detail_event(
+            "ggml_runtime",
+            format_args!(
+                "stage=weight_binding kind={:?} pack_bytes={}",
+                materialization.kind(),
+                source.byte_len()
+            ),
+        );
         Ok(Self {
             inner: Rc::new(GgmlLoadedWeightContextInner {
                 materialization,
@@ -5060,6 +5117,26 @@ impl GgmlStaticTensorArena {
 
     pub(crate) fn allocate_backend_buffer(&mut self) -> Result<(), GgmlCpuGraphError> {
         self.ensure_backend_buffer()
+    }
+
+    /// Initialize a contiguous tensor through the existing checked transfer
+    /// path. One read-only block serves all layers and sequence widths.
+    pub(crate) fn zero_tensor_bytes(
+        &mut self,
+        tensor: GgmlStaticTensor,
+        tensor_name: &'static str,
+    ) -> Result<(), GgmlCpuGraphError> {
+        static ZERO: [u8; 64 * 1024] = [0; 64 * 1024];
+        // SAFETY: the tensor metadata lives in this arena for the whole call.
+        let bytes = unsafe { ffi::ggml_nbytes(tensor.raw.as_ptr()) };
+        for offset in (0..bytes).step_by(ZERO.len()) {
+            if crate::ggml_runtime::thread_job_cancel_requested() {
+                return Err(GgmlCpuGraphError::Aborted);
+            }
+            let count = ZERO.len().min(bytes - offset);
+            self.set_bytes_slice_with_offset(tensor, offset, &ZERO[..count], tensor_name)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn set_f16_bits_slice(
@@ -5641,7 +5718,10 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                     break;
                 }
                 let view_src = (*layout).view_src;
-                ffi::ggml_set_output(raw);
+                // ggml_set_output now walks the entire view chain, including
+                // shared weights. Mark only this graph-owned tensor and let
+                // the ownership check above stop at the external boundary.
+                (*layout).flags |= ffi::GGML_TENSOR_FLAG_OUTPUT;
                 raw = view_src;
             }
         }
@@ -5796,6 +5876,33 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.mul_mat_impl(lhs, rhs, false)
     }
 
+    /// Multiply contiguous F32 values by the masked probabilities of one token.
+    /// The query heads for each KV head occupy adjacent blocks. View them as
+    /// columns so each KV head gets a strided product without duplicating KV.
+    pub(crate) fn mul_mat_grouped_values(
+        &self,
+        values: GgmlCpuTensor<'a>,
+        probabilities: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        if !self.backend_capabilities.prefer_strided_gqa
+            || self.tensor_type(values) != ffi::GGML_TYPE_F32
+            || self.tensor_type(probabilities) != ffi::GGML_TYPE_F32
+        {
+            return self.mul_mat(values, probabilities);
+        }
+        let [span, rows, kv_heads, a] = self.tensor_shape_4d(values)?;
+        let [_, queries, heads, b] = self.tensor_shape_4d(probabilities)?;
+        // Even spans already admit the vector kernel. Keep prefill unchanged:
+        // a different GEMM layout there can perturb quantized decoder logits.
+        if queries != 1 || span.is_multiple_of(2) || heads == kv_heads || a != 1 || b != 1 {
+            return self.mul_mat(values, probabilities);
+        }
+        self.ensure_can_mul_mat(values, probabilities)?;
+        let grouped = self.reshape_3d(probabilities, span, heads / kv_heads, kv_heads)?;
+        let product = self.mul_mat(values, grouped)?;
+        self.reshape_3d(product, rows, 1, heads)
+    }
+
     pub(crate) fn mul_mat_with_precision(
         &self,
         lhs: GgmlCpuTensor<'a>,
@@ -5805,17 +5912,15 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.mul_mat_impl(lhs, rhs, precision == GgmlMatmulPrecision::F32)
     }
 
-    /// Preserve the dynamic range of an F32 RHS when a generic GPU consumes
-    /// an F16 matrix. CUDA's default F16 cuBLAS path converts the RHS to F16
-    /// and may overflow otherwise-finite activations before the dot product;
-    /// Vulkan likewise has an explicit F32-precision matmul pipeline. Other
-    /// weight types and CPU/Metal retain their established default path.
-    pub(crate) fn mul_mat_preserving_f32_rhs_range(
+    /// Preserve the F32 activation range on both sides of an F16 matmul.
+    /// CUDA-like kernels may narrow the RHS or store a temporary F16 output.
+    /// The backend policy keeps the default on CPU, Metal and Vulkan.
+    pub(crate) fn mul_mat_preserving_f32_range(
         &self,
         lhs: GgmlCpuTensor<'a>,
         rhs: GgmlCpuTensor<'a>,
     ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
-        let force_f32 = mul_mat_requires_f32_precision_to_preserve_rhs_range(
+        let force_f32 = mul_mat_requires_f32_precision_to_preserve_range(
             self.backend_capabilities,
             self.tensor_type(lhs),
             self.tensor_type(rhs),
@@ -7483,6 +7588,24 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_rope_ext")
     }
 
+    fn conv_stride(value: usize) -> Result<i32, GgmlCpuGraphError> {
+        i32::try_from(value).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
+            reason: "conv stride exceeds ggml int boundary",
+        })
+    }
+
+    fn conv_padding(value: usize) -> Result<i32, GgmlCpuGraphError> {
+        i32::try_from(value).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
+            reason: "conv padding exceeds ggml int boundary",
+        })
+    }
+
+    fn conv_dilation(value: usize) -> Result<i32, GgmlCpuGraphError> {
+        i32::try_from(value).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
+            reason: "conv dilation exceeds ggml int boundary",
+        })
+    }
+
     pub(crate) fn conv_1d(
         &self,
         kernel: GgmlCpuTensor<'a>,
@@ -7492,24 +7615,14 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         dilation: usize,
     ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
         self.ensure_can_extend_graph("ggml_conv_1d")?;
-        let stride = i32::try_from(stride).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "conv stride exceeds ggml int boundary",
-        })?;
-        let padding = i32::try_from(padding).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "conv padding exceeds ggml int boundary",
-        })?;
-        let dilation =
-            i32::try_from(dilation).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv dilation exceeds ggml int boundary",
-            })?;
         let raw = unsafe {
             ffi::ggml_conv_1d(
                 self.context.as_ptr(),
                 kernel.raw.as_ptr(),
                 data.raw.as_ptr(),
-                stride,
-                padding,
-                dilation,
+                Self::conv_stride(stride)?,
+                Self::conv_padding(padding)?,
+                Self::conv_dilation(dilation)?,
             )
         };
         self.new_tensor_checked(raw, "ggml_conv_1d")
@@ -7794,39 +7907,17 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             "ggml_conv_2d kernel",
         )?;
         self.ensure_tensor_type(data, ffi::GGML_TYPE_F32, "ggml_conv_2d data")?;
-        let stride0 = i32::try_from(stride0).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "conv stride exceeds ggml int boundary",
-        })?;
-        let stride1 = i32::try_from(stride1).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "conv stride exceeds ggml int boundary",
-        })?;
-        let padding0 =
-            i32::try_from(padding0).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv padding exceeds ggml int boundary",
-            })?;
-        let padding1 =
-            i32::try_from(padding1).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv padding exceeds ggml int boundary",
-            })?;
-        let dilation0 =
-            i32::try_from(dilation0).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv dilation exceeds ggml int boundary",
-            })?;
-        let dilation1 =
-            i32::try_from(dilation1).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv dilation exceeds ggml int boundary",
-            })?;
         let raw = unsafe {
             ffi::ggml_conv_2d(
                 self.context.as_ptr(),
                 kernel.raw.as_ptr(),
                 data.raw.as_ptr(),
-                stride0,
-                stride1,
-                padding0,
-                padding1,
-                dilation0,
-                dilation1,
+                Self::conv_stride(stride0)?,
+                Self::conv_stride(stride1)?,
+                Self::conv_padding(padding0)?,
+                Self::conv_padding(padding1)?,
+                Self::conv_dilation(dilation0)?,
+                Self::conv_dilation(dilation1)?,
             )
         };
         self.new_tensor_checked(raw, "ggml_conv_2d")
@@ -7851,20 +7942,17 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             "ggml_conv_2d_direct kernel",
         )?;
         self.ensure_tensor_type(data, ffi::GGML_TYPE_F32, "ggml_conv_2d_direct data")?;
-        let int = |value: usize, reason| {
-            i32::try_from(value).map_err(|_| GgmlCpuGraphError::UnsupportedInputs { reason })
-        };
         let raw = unsafe {
             ffi::ggml_conv_2d_direct(
                 self.context.as_ptr(),
                 kernel.raw.as_ptr(),
                 data.raw.as_ptr(),
-                int(stride0, "conv stride exceeds ggml int boundary")?,
-                int(stride1, "conv stride exceeds ggml int boundary")?,
-                int(padding0, "conv padding exceeds ggml int boundary")?,
-                int(padding1, "conv padding exceeds ggml int boundary")?,
-                int(dilation0, "conv dilation exceeds ggml int boundary")?,
-                int(dilation1, "conv dilation exceeds ggml int boundary")?,
+                Self::conv_stride(stride0)?,
+                Self::conv_stride(stride1)?,
+                Self::conv_padding(padding0)?,
+                Self::conv_padding(padding1)?,
+                Self::conv_dilation(dilation0)?,
+                Self::conv_dilation(dilation1)?,
             )
         };
         self.new_tensor_checked(raw, "ggml_conv_2d_direct")
@@ -7888,39 +7976,17 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             "ggml_conv_2d_dw_direct kernel",
         )?;
         self.ensure_tensor_type(data, ffi::GGML_TYPE_F32, "ggml_conv_2d_dw_direct data")?;
-        let stride0 = i32::try_from(stride0).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "conv stride exceeds ggml int boundary",
-        })?;
-        let stride1 = i32::try_from(stride1).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "conv stride exceeds ggml int boundary",
-        })?;
-        let padding0 =
-            i32::try_from(padding0).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv padding exceeds ggml int boundary",
-            })?;
-        let padding1 =
-            i32::try_from(padding1).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv padding exceeds ggml int boundary",
-            })?;
-        let dilation0 =
-            i32::try_from(dilation0).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv dilation exceeds ggml int boundary",
-            })?;
-        let dilation1 =
-            i32::try_from(dilation1).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv dilation exceeds ggml int boundary",
-            })?;
         let raw = unsafe {
             ffi::ggml_conv_2d_dw_direct(
                 self.context.as_ptr(),
                 kernel.raw.as_ptr(),
                 data.raw.as_ptr(),
-                stride0,
-                stride1,
-                padding0,
-                padding1,
-                dilation0,
-                dilation1,
+                Self::conv_stride(stride0)?,
+                Self::conv_stride(stride1)?,
+                Self::conv_padding(padding0)?,
+                Self::conv_padding(padding1)?,
+                Self::conv_dilation(dilation0)?,
+                Self::conv_dilation(dilation1)?,
             )
         };
         self.new_tensor_checked(raw, "ggml_conv_2d_dw_direct")
@@ -8943,10 +9009,17 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                 addrs.borrow_mut().insert(backend_addr);
             });
         }
-        self.lifecycle
+        let lifecycle = self
+            .lifecycle
             .as_mut()
-            .expect("lifecycle presence checked before native observation")
-            .observe_native_capture(observation, phase)
+            .expect("lifecycle presence checked before native observation");
+        if !self.native_capture_allowed {
+            // SAFETY: this is the same live graph passed to the backend
+            // observer above, before or immediately after synchronous compute.
+            let allowed = unsafe { ggml_graph_capture_allowed(graph.as_ptr()) };
+            return lifecycle.observe_one_shot_capture(observation, phase, allowed);
+        }
+        lifecycle.observe_native_capture(observation, phase)
     }
 
     fn fail_native_graph_lifecycle(
@@ -9616,7 +9689,9 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         f32_outputs: &[(GgmlCpuTensor<'a>, usize)],
         i32_outputs: &[(GgmlCpuTensor<'a>, usize)],
     ) -> Result<(Vec<Vec<f32>>, Vec<Vec<i32>>), GgmlCpuGraphError> {
-        Ok(self.compute_mixed_outputs(f32_outputs, i32_outputs)?.value)
+        Ok(self
+            .compute_mixed_outputs(f32_outputs, i32_outputs, IndexReadback::Independent)?
+            .value)
     }
 
     /// Bind each vocabulary row to the compute that produced it. The
@@ -9635,7 +9710,11 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             .ok_or(GgmlCpuGraphError::UnsupportedInputs {
                 reason: "greedy block logit count overflow",
             })?;
-        let output = self.compute_mixed_outputs(&[(logits, length)], &[(inputs, count)])?;
+        let output = self.compute_mixed_outputs(
+            &[(logits, length)],
+            &[(inputs, count)],
+            IndexReadback::GreedyInputs,
+        )?;
         let ((mut rows, mut ids), evidence) = output.into_raw_parts();
         if self.lifecycle.is_some() && evidence.is_none() {
             return Err(
@@ -9656,6 +9735,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         &mut self,
         f32_outputs: &[(GgmlCpuTensor<'a>, usize)],
         i32_outputs: &[(GgmlCpuTensor<'a>, usize)],
+        index_readback: IndexReadback,
     ) -> Result<GgmlComputeOutput<MixedOutputs>, GgmlCpuGraphError> {
         self.ensure_not_poisoned()?;
         if f32_outputs.is_empty() && i32_outputs.is_empty() {
@@ -9754,7 +9834,13 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                     output_nbytes,
                 )
             };
-            self.finish_output_read(status, output_nbytes)?;
+            // Greedy IDs are decoder inputs. Only the logits are a selection buffer.
+            match index_readback {
+                IndexReadback::Independent => {
+                    self.finish_output_read(status, output_nbytes)?;
+                }
+                IndexReadback::GreedyInputs => self.finish_readback_status(status)?,
+            }
             i32_results.push(values);
         }
 
@@ -13902,7 +13988,15 @@ fn maybe_allocate_weight_buffer_from_host_ptr(
                     crate::models::native_execution_services::current_memory_reservation_cohort_id(
                     ),
                 ) {
-                    Ok((handle, _incremental)) => Some(handle),
+                    Ok((handle, incremental)) => {
+                        crate::stage_timing::log_detail_event(
+                            "ggml_runtime",
+                            format_args!(
+                                "stage=weight_residency pack_bytes={requested_bytes} incremental_bytes={incremental}"
+                            ),
+                        );
+                        Some(handle)
+                    }
                     Err(source) => {
                         // Residency is the only SystemMemory-safe path for a large
                         // pack host-import. Falling back to allocate_weights would
@@ -19676,6 +19770,138 @@ mod tests {
     }
 
     #[test]
+    fn grouped_attention_keeps_every_token_in_its_query_head() {
+        for name in ["HIP0", "ROCm0", "CUDA0", "Vulkan0", "unknown"] {
+            let capabilities =
+                GgmlBackendCapabilities::from_backend_for_test(GgmlCpuGraphBackend::Gpu, name);
+            assert_eq!(
+                capabilities.prefer_strided_gqa,
+                cfg!(target_os = "windows") && matches!(name, "HIP0" | "ROCm0")
+            );
+        }
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).expect("CPU graph");
+        // Execute both layouts on CPU with exactly representable, distinct
+        // values for every head. Include both sides of the single-token cliff.
+        for (width, queries, kv, heads) in [
+            (345, 1, 4, 16),
+            (346, 1, 4, 16),
+            (347, 1, 4, 16),
+            (7, 1, 2, 6),
+            (3, 1, 2, 2),
+            (7, 5, 2, 6),
+            (8, 6, 2, 8),
+            (3, 2, 2, 2),
+        ] {
+            let mut compute = |grouped| {
+                let mut graph = runner.start_graph();
+                graph.backend_capabilities.prefer_strided_gqa = grouped;
+                let left = graph.new_tensor_3d_f32(width, 3, kv, "kv").expect("kv");
+                let right = graph
+                    .new_tensor_3d_f32(width, queries, heads, "q")
+                    .expect("q");
+                graph.set_input(left).expect("kv input");
+                graph.set_input(right).expect("q input");
+                let out = graph
+                    .mul_mat_grouped_values(left, right)
+                    .expect("attention");
+                assert_eq!(
+                    graph.tensor_shape_4d(out).expect("shape"),
+                    [3, queries, heads, 1]
+                );
+                graph.set_output(out).expect("output");
+                let values = |size: usize, period: usize| {
+                    (0..size)
+                        .map(|i| (i % period) as f32 - 5.0)
+                        .collect::<Vec<_>>()
+                };
+                graph
+                    .set_f32_slice(left, &values(width * 3 * kv, 13), "kv")
+                    .expect("upload kv");
+                graph
+                    .set_f32_slice(right, &values(width * queries * heads, 17), "q")
+                    .expect("upload q");
+                graph
+                    .compute_output_f32(out, 3 * queries * heads)
+                    .expect("product")
+            };
+            assert_eq!(
+                compute(false),
+                compute(true),
+                "width={width}, queries={queries}"
+            );
+        }
+        let mut graph = runner.start_graph();
+        graph.backend_capabilities.prefer_strided_gqa = true;
+        let kv = graph.new_tensor_3d_f32(7, 3, 2, "kv").unwrap();
+        let q = graph.new_tensor_3d_f32(7, 1, 3, "q").unwrap();
+        assert!(graph.mul_mat_grouped_values(kv, q).is_err());
+    }
+
+    #[test]
+    fn grouped_attention_keeps_causal_and_unwritten_rows_masked() {
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).expect("CPU graph");
+        // Query counts and fixed KV spans on either side of the HIP regression.
+        for (span, queries) in [(90, 90), (147, 147), (345, 1), (346, 1), (402, 1)] {
+            let mut compute = |fold: bool| {
+                let mut graph = runner.start_graph();
+                graph.backend_capabilities.prefer_strided_gqa = fold;
+                let k = graph.new_tensor_3d_f32(4, span, 2, "k").expect("keys");
+                let q = graph
+                    .new_tensor_3d_f32(4, queries, 8, "q")
+                    .expect("queries");
+                let v = graph.new_tensor_3d_f32(span, 4, 2, "v").expect("values");
+                let mask = graph
+                    .new_tensor_2d_f32(span, queries, "mask")
+                    .expect("mask");
+                for tensor in [k, q, v, mask] {
+                    graph.set_input(tensor).expect("input");
+                }
+                let scores = graph.mul_mat(k, q).expect("scores");
+                let probs = graph
+                    .soft_max_ext(scores, Some(mask), 0.5, 0.0)
+                    .expect("mask scores");
+                let out = graph
+                    .mul_mat_grouped_values(v, probs)
+                    .expect("weighted values");
+                graph.set_output(out).expect("output");
+                let data = |count: usize| {
+                    (0..count)
+                        .map(|i| (i % 23) as f32 / 23.0)
+                        .collect::<Vec<_>>()
+                };
+                graph.set_f32_slice(k, &data(8 * span), "k").expect("keys");
+                graph
+                    .set_f32_slice(q, &data(32 * queries), "q")
+                    .expect("queries");
+                let visible = if queries == 1 { 91 } else { span };
+                let mut values = data(8 * span);
+                for row in values.chunks_mut(span) {
+                    row[visible..].fill(1000.0);
+                }
+                graph.set_f32_slice(v, &values, "v").expect("values");
+                let mut bias = vec![f32::NEG_INFINITY; span * queries];
+                for (i, row) in bias.chunks_mut(span).enumerate() {
+                    row[..visible - queries + i + 1].fill(0.0);
+                }
+                graph.set_f32_slice(mask, &bias, "mask").expect("bias");
+                graph
+                    .compute_output_f32(out, 32 * queries)
+                    .expect("context")
+            };
+            let reference = compute(false);
+            let folded = compute(true);
+            for (&a, &b) in reference.iter().zip(&folded) {
+                assert!(
+                    (0.0..=1.0).contains(&b) && (a - b).abs() < 1e-5,
+                    "span={span} queries={queries} {a} vs {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn tiny_graph_mul_mat_success() {
         let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
             .expect("cpu graph runner should initialize");
@@ -19830,7 +20056,7 @@ mod tests {
     fn f32_rhs_range_precision_policy_is_cuda_like_f16_gpu_only() {
         let cuda =
             GgmlBackendCapabilities::from_backend_for_test(GgmlCpuGraphBackend::Gpu, "CUDA0");
-        assert!(mul_mat_requires_f32_precision_to_preserve_rhs_range(
+        assert!(mul_mat_requires_f32_precision_to_preserve_range(
             cuda,
             ffi::GGML_TYPE_F16,
             ffi::GGML_TYPE_F32,
@@ -19847,12 +20073,35 @@ mod tests {
             (cuda, ffi::GGML_TYPE_F32, ffi::GGML_TYPE_F32),
             (cuda, ffi::GGML_TYPE_F16, ffi::GGML_TYPE_F16),
         ] {
-            assert!(!mul_mat_requires_f32_precision_to_preserve_rhs_range(
+            assert!(!mul_mat_requires_f32_precision_to_preserve_range(
                 capabilities,
                 lhs,
                 rhs,
             ));
         }
+    }
+
+    #[test]
+    fn range_preserving_projection_keeps_a_wide_finite_result() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
+            .expect("CPU runner");
+        let mut graph = runner.start_graph();
+        // Exercise the CUDA precision decision on every CI host. Execution
+        // here is still CPU. A real device check covers the native kernel.
+        graph.backend_capabilities =
+            GgmlBackendCapabilities::from_backend_for_test(GgmlCpuGraphBackend::Gpu, "CUDA0");
+        let weight = graph.new_tensor_2d_f16(2, 1, "weight").unwrap();
+        let input = graph.new_tensor_2d_f32(2, 1, "input").unwrap();
+        let out = graph.mul_mat_preserving_f32_range(weight, input).unwrap();
+        // SAFETY: the graph owns this live native tensor for the entire test.
+        let layout = unsafe { &*out.raw.as_ptr().cast::<ffi::GgmlTensorAllocPrefix>() };
+        assert_eq!(layout.op_params[0], ffi::GGML_PREC_F32);
+        graph.set_output(out).unwrap();
+        graph
+            .set_f16_bits_slice(weight, &[0x3c00, 0x3c00], "weight")
+            .unwrap();
+        graph.set_f32_slice(input, &[40_000.0; 2], "input").unwrap();
+        assert_eq!(graph.compute_output_f32(out, 1).unwrap(), [80_000.0]);
     }
 
     #[test]
@@ -20427,6 +20676,45 @@ mod tests {
             .collect();
         for (actual, expected) in output.into_iter().zip(expected) {
             assert!((actual - expected).abs() <= 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn convolution_axes_reject_overflow_before_native_calls() {
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.backend = GgmlCpuGraphBackend::Cpu;
+        let mut runner = GgmlCpuGraphRunner::new(config).unwrap();
+        let graph = runner.start_graph();
+        let kernel = graph
+            .new_tensor_4d_typed(1, 1, 1, 1, ffi::GGML_TYPE_F16, "kernel")
+            .unwrap();
+        let input = graph.new_tensor_4d_f32(2, 2, 1, 1, "input").unwrap();
+        let reasons = [
+            "conv stride exceeds ggml int boundary",
+            "conv padding exceeds ggml int boundary",
+            "conv dilation exceeds ggml int boundary",
+        ];
+        for overflow in [i32::MAX as usize + 1, usize::MAX] {
+            for i in 0..6 {
+                let mut axes = [1, 1, 0, 0, 1, 1];
+                axes[i] = overflow;
+                let [s0, s1, p0, p1, d0, d1] = axes;
+                for result in [
+                    graph.conv_2d(kernel, input, s0, s1, p0, p1, d0, d1),
+                    graph.conv_2d_direct(kernel, input, s0, s1, p0, p1, d0, d1),
+                    graph.conv_2d_dw_direct(kernel, input, s0, s1, p0, p1, d0, d1),
+                ] {
+                    assert!(
+                        matches!(result,Err(GgmlCpuGraphError::UnsupportedInputs { reason }) if reason == reasons[i/2])
+                    );
+                }
+                if i % 2 == 0 {
+                    let result = graph.conv_1d(kernel, input, s0, p0, d0);
+                    assert!(
+                        matches!(result,Err(GgmlCpuGraphError::UnsupportedInputs { reason }) if reason == reasons[i/2])
+                    );
+                }
+            }
         }
     }
 
@@ -21134,6 +21422,121 @@ mod tests {
             g.compute_output_f32(out, 12).unwrap(),
             [0., 0., 0., 0., 7., 9., 7., 9., 0., 0., 0., 0.]
         );
+    }
+
+    #[test]
+    fn greedy_block_binds_only_the_score_buffer_and_checks_the_ids() {
+        for width in [2, 1] {
+            reset_test_tensor_readback_count();
+            reset_test_compute_gate_attempt_count();
+            let collector = GgmlGraphLifecycleCollector::new();
+            let _guard = collector.install();
+            let mut runner =
+                GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+            let mut g = runner.start_graph();
+            let scores = g.new_tensor_2d_f32(width, 2, "scores").unwrap();
+            g.set_input(scores).unwrap();
+            let ids = g.greedy_proposal_index(scores).unwrap();
+            g.set_output(scores).unwrap();
+            g.set_output(ids).unwrap();
+            g.prepare_outputs_for_upload(&[scores, ids]).unwrap();
+            let values = &[1.0, 3.0, 4.0, 0.0][..width * 2];
+            g.set_f32_slice(scores, values, "scores").unwrap();
+            let (rows, inputs) = g.compute_greedy_block(scores, ids, width, 2).unwrap();
+            let (actual, evidence) = rows.into_parts();
+            assert_eq!(actual, values);
+            assert_eq!(inputs, if width == 2 { [1, 0] } else { [0, 0] });
+            assert_eq!(test_tensor_readback_count(), 2);
+            assert_eq!(test_compute_gate_attempt_count(), 1);
+            let reads: Vec<_> = collector
+                .snapshot()
+                .events
+                .iter()
+                .filter_map(|e| match e.kind {
+                    GgmlGraphLifecycleEventKind::OutputRead {
+                        bytes,
+                        compute_sequence,
+                        output_generation_consumed,
+                    } => Some((
+                        bytes,
+                        (
+                            e.graph_instance,
+                            e.graph_generation,
+                            compute_sequence,
+                            output_generation_consumed,
+                        ),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let witnesses = evidence.unwrap();
+            assert_eq!(witnesses.len(), 2);
+            assert_eq!(
+                reads,
+                [(
+                    std::mem::size_of_val(values) as u64,
+                    witnesses[0].compute_identity()
+                )]
+            );
+            for (index, row) in witnesses.iter().enumerate() {
+                assert_eq!(row.compute_identity(), reads[0].1);
+                assert_eq!((row.identity_tuple().4, row.identity_tuple().5), (index, 2));
+            }
+
+            install_test_tensor_readback_status_override(ffi::GGML_STATUS_EXECUTION_FAILED);
+            super::TEST_TENSOR_READBACK_STATUS_DELAY.with(|delay| delay.set(1));
+            assert!(matches!(
+                g.compute_greedy_block(scores, ids, width, 2),
+                Err(GgmlCpuGraphError::ExecutionFailed)
+            ));
+            assert!(collector.snapshot().events.iter().any(|e| matches!(
+                e.kind,
+                GgmlGraphLifecycleEventKind::Poisoned {
+                    reason: super::super::GgmlGraphPoisonReason::ReadbackFailed
+                }
+            )));
+            assert!(matches!(
+                g.compute_greedy_block(scores, ids, width, 2),
+                Err(GgmlCpuGraphError::GraphSessionPoisoned)
+            ));
+            assert_eq!(test_tensor_readback_count(), 4);
+            assert_eq!(test_compute_gate_attempt_count(), 2);
+        }
+    }
+
+    #[test]
+    fn independent_mixed_outputs_keep_their_readbacks() {
+        let collector = GgmlGraphLifecycleCollector::new();
+        let _guard = collector.install();
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+        let mut g = runner.start_graph();
+        let scores = g.new_tensor_2d_f32(2, 1, "scores").unwrap();
+        g.set_input(scores).unwrap();
+        let ids = g.top1_argmax_first_max(scores).unwrap();
+        g.set_output(scores).unwrap();
+        g.set_output(ids).unwrap();
+        g.prepare_outputs_for_upload(&[scores, ids]).unwrap();
+        g.set_f32_slice(scores, &[1.0, 2.0], "scores").unwrap();
+        let (values, indices) = g
+            .compute_outputs_f32_i32(&[(scores, 2)], &[(ids, 1)])
+            .unwrap();
+        assert_eq!(values, [vec![1.0, 2.0]]);
+        assert_eq!(indices, [vec![1]]);
+        assert_eq!(
+            g.compute_outputs_f32_i32(&[], &[(ids, 1)]).unwrap().1,
+            [vec![1]]
+        );
+        let bytes: Vec<_> = collector
+            .snapshot()
+            .events
+            .iter()
+            .filter_map(|e| match e.kind {
+                GgmlGraphLifecycleEventKind::OutputRead { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bytes, [8, 4, 4]);
     }
 
     #[test]
@@ -22133,6 +22536,49 @@ mod tests {
                 .tensor_nelements(tensor)
                 .expect("f16 tensor should expose nelements"),
             4
+        );
+    }
+
+    #[test]
+    fn zero_tensor_bytes_includes_the_tail_without_touching_other_state() {
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut arena = runner
+            .start_static_tensor_arena(GgmlCpuGraphConfig::default().context_bytes)
+            .unwrap();
+        let tensor = arena.new_tensor_4d_f16(16, 1025, 2, 2, "padded").unwrap();
+        let other = arena.new_tensor_3d_f16(2, 2, 2, "adjacent").unwrap();
+        let elements = 16 * 1025 * 2 * 2;
+        arena
+            .set_f16_bits_slice(tensor, &vec![0x7e00; elements], "padded")
+            .unwrap();
+        arena
+            .set_f16_bits_slice(other, &[0x3c00; 8], "adjacent")
+            .unwrap();
+        let canceled = Arc::new(AtomicBool::new(true));
+        let previous = crate::ggml_runtime::arm_thread_job_cancel_flag(Some(Arc::clone(&canceled)));
+        let result = arena.zero_tensor_bytes(tensor, "padded");
+        assert!(crate::ggml_runtime::disarm_thread_job_cancel_flag_if_current(&canceled, previous));
+        assert!(matches!(result, Err(GgmlCpuGraphError::Aborted)));
+        assert!(
+            arena
+                .read_f16_bits_slice(tensor, elements)
+                .unwrap()
+                .iter()
+                .all(|&v| v == 0x7e00)
+        );
+        arena.zero_tensor_bytes(tensor, "padded").unwrap();
+        assert!(
+            arena
+                .read_f16_bits_slice(tensor, elements)
+                .unwrap()
+                .iter()
+                .all(|&v| v == 0)
+        );
+        assert_eq!(
+            arena.read_f16_bits_slice(other, 8).unwrap(),
+            vec![0x3c00; 8]
         );
     }
 

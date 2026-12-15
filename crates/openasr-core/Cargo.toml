@@ -98,10 +98,6 @@ sha2.workspace = true
 [target.'cfg(all(target_arch = "aarch64", target_vendor = "apple"))'.dependencies]
 sha2 = { workspace = true, features = ["asm"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-metal.workspace = true
-objc.workspace = true
-
 [target.'cfg(windows)'.dependencies]
 # Probe whether a pull-lock's owning pid is still alive (Win32 OpenProcess), so a
 # crashed/killed download's stale lock is reclaimed immediately instead of waiting

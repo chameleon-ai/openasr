@@ -108,6 +108,81 @@ class BackendCatalogTest(unittest.TestCase):
             ):
                 backend_catalog.materialized_tree_sha256_rows(rows)
 
+    def _compile_fixture(self, root):
+        plugin = root / "openasr-1.2.3-windows-x86_64-cuda-sm_86-plugin.dll"
+        plugin.write_bytes(b"MZ-plugin")
+        vendor = root / "vendor"
+        vendor.mkdir()
+        (vendor / "cudart64_13.dll").write_bytes(b"runtime")
+        archive = root / "vendor.zip"
+        with zipfile.ZipFile(archive, "w") as output:
+            output.write(vendor / "cudart64_13.dll", "cudart64_13.dll")
+        build = root / "build.json"
+        cmake_contract = {
+            "schema_version": 1,
+            "cmake_version": "cmake version 4.0.0",
+            "entries": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "BUILD_SHARED_LIBS": "ON",
+                "GGML_BACKEND_DL": "ON",
+                "OPENASR_VERIFIED_BACKEND_LOADING_ONLY": "ON",
+                "GGML_NATIVE": "OFF",
+            },
+            "compilers": {
+                role: {
+                    "filename": filename,
+                    "sha256": character * 64,
+                    "size_bytes": 1,
+                }
+                for role, filename, character in (
+                    ("c", "cl.exe", "1"),
+                    ("cxx", "cl.exe", "1"),
+                    ("cuda", "nvcc.exe", "2"),
+                )
+            },
+        }
+        cmake_contract_sha256 = hashlib.sha256(
+            json.dumps(
+                cmake_contract, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+        ).hexdigest()
+        build.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "topology": "neutral-backend-dl",
+                    "host_abi": {"schema_version": 1, "fingerprint": "a" * 64},
+                    "providers": {"cuda": True},
+                    "backend_targets": {"cuda": ["sm_86"]},
+                    "build_flags": {
+                        "backend_dl": True,
+                        "shared": True,
+                        "verified_backend_loading_only": True,
+                    },
+                    "cmake_contract": cmake_contract,
+                    "cmake_contract_sha256": cmake_contract_sha256,
+                }
+            ),
+            encoding="utf-8",
+        )
+        args = argparse.Namespace(
+            build_manifest=build,
+            provider="cuda",
+            plugin=plugin,
+            vendor_archive=archive,
+            vendor_tree=vendor,
+            vendor_extract_subdir="vendor",
+            version="1.2.3",
+            minimum_cli_version="1.2.3",
+            minimum_driver_api="13.0.0",
+            base_url="https://dl.example/v1.2.3",
+            mirror_base_url=None,
+            backend_id=None,
+            display_name=None,
+            require_single_target=True,
+        )
+        return args
+
     def test_compile_binds_actual_plugin_vendor_tree_and_host_abi(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

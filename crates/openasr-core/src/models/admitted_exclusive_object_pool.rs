@@ -7,7 +7,7 @@
 //!
 //! The pool enforces all cache invariants together:
 //! - one builder per key at a time;
-//! - an explicit active-plus-idle instance permit per key;
+//! - a per-key instance permit held through physical owner destruction;
 //! - entry-count and committed-requested-byte LRU limits for idle owners;
 //! - an owner-bound SystemMemory lease throughout checkout;
 //! - failed/panicking builds remain retryable;
@@ -24,9 +24,13 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 
-use super::native_execution_services::stage_execution_cache_commit;
+use super::native_execution_services::{
+    ExecutionCacheAttemptId, current_execution_cache_attempt_id, in_offline_batch,
+    stage_execution_cache_commit,
+};
 use super::system_memory_owner::SystemMemoryOwner;
 
 /// Resident value understood by the exclusive pool's byte-accounting layer.
@@ -94,15 +98,25 @@ struct PoolEntry<T> {
     building: bool,
     instances: usize,
     idle: VecDeque<IdleOwner<T>>,
+    // A checked-out or staged owner cannot be reused until its journal
+    // commits. Never park an attempt behind its own uncommitted return.
+    offline_claims: Vec<ExecutionCacheAttemptId>,
 }
 
 impl<T> PoolEntry<T> {
+    fn release_claim(&mut self, claim: Option<ExecutionCacheAttemptId>) {
+        if let Some(id) = claim {
+            self.offline_claims.retain(|attempt| *attempt != id);
+        }
+    }
+
     fn new(epoch: u64) -> Self {
         Self {
             epoch,
             building: false,
             instances: 0,
             idle: VecDeque::new(),
+            offline_claims: Vec::new(),
         }
     }
 }
@@ -115,7 +129,6 @@ struct PoolState<K, T> {
     idle_entries: usize,
     idle_committed_requested_bytes: u64,
     next_owner_id: u64,
-    global_epoch: u64,
 }
 
 impl<K, T> Default for PoolState<K, T> {
@@ -126,7 +139,6 @@ impl<K, T> Default for PoolState<K, T> {
             idle_entries: 0,
             idle_committed_requested_bytes: 0,
             next_owner_id: 1,
-            global_epoch: 1,
         }
     }
 }
@@ -136,6 +148,59 @@ struct PoolInner<K, T> {
     state: Mutex<PoolState<K, T>>,
     build_finished: Condvar,
     limits: AdmittedExclusiveObjectPoolLimits,
+}
+
+impl<K: Eq + Hash, T: AdmittedExclusivePoolOwner> PoolState<K, T> {
+    // Remove idle owners from the LRU now. They still consume instance
+    // permits until the caller can destroy them outside the pool mutex.
+    fn detach_lru(
+        &mut self,
+        limits: AdmittedExclusiveObjectPoolLimits,
+        requested_bytes: u64,
+        victims: &mut Vec<(K, T)>,
+    ) {
+        while self.idle_entries >= limits.max_idle_entries
+            || self
+                .idle_committed_requested_bytes
+                .checked_add(requested_bytes)
+                .is_none_or(|total| total > limits.max_idle_committed_requested_bytes)
+        {
+            let Some((victim_key, victim_id)) = self.idle_lru.pop_front() else {
+                break;
+            };
+            let victim = self.entries.get_mut(&victim_key).and_then(|entry| {
+                let index = entry.idle.iter().position(|idle| idle.id == victim_id)?;
+                entry.idle.remove(index)
+            });
+            let Some(victim) = victim else {
+                continue;
+            };
+            self.idle_entries = self.idle_entries.saturating_sub(1);
+            self.idle_committed_requested_bytes = self
+                .idle_committed_requested_bytes
+                .saturating_sub(victim.owner.committed_requested_bytes());
+            victims.push((victim_key, victim.owner));
+        }
+    }
+}
+
+impl<K: Eq + Hash, T> PoolInner<K, T> {
+    fn retire(&self, victims: impl IntoIterator<Item = (K, T)>) {
+        for (key, owner) in victims {
+            // A pinned actor joins its worker here. A concurrent checkout,
+            // including a timed waiter, must not load a second copy meanwhile.
+            drop(owner);
+            if let Ok(mut state) = self.state.lock()
+                && let Some(entry) = state.entries.get_mut(&key)
+            {
+                entry.instances -= 1;
+                if entry.instances == 0 && !entry.building {
+                    state.entries.remove(&key);
+                }
+            }
+            self.build_finished.notify_all();
+        }
+    }
 }
 
 /// Process-shared pool for mutable resident owners.
@@ -171,12 +236,24 @@ where
         }
     }
 
+    /// Snapshot for offline sizing only. A concurrent checkout or clear may
+    /// intervene, so materialization must still pass normal admission.
+    pub(crate) fn has_idle(&self, key: &K) -> bool {
+        self.inner.state.lock().is_ok_and(|state| {
+            state
+                .entries
+                .get(key)
+                .is_some_and(|entry| !entry.idle.is_empty())
+        })
+    }
+
     /// Checks out one owner exclusively, building only when no idle instance is
     /// available. `quote` and `build` run at most once and only after this key's
     /// build slot has been acquired.
     pub(crate) fn checkout_or_try_build<E, A, Q, F, M>(
         &self,
         key: K,
+        cancel: Option<&AtomicBool>,
         quote: Q,
         build: F,
         map_internal_failure: M,
@@ -188,24 +265,40 @@ where
     {
         let mut quote = Some(quote);
         let mut build = Some(build);
+        // Limit growth, never evict another client's owner. A pre-warmed
+        // pool can lend any idle instance. The permit covers staged returns
+        // and physical destruction as on the normal path.
+        let offline = in_offline_batch();
+        let claim = offline.then(current_execution_cache_attempt_id).flatten();
+        let build_limit = if offline {
+            1
+        } else {
+            self.inner.limits.max_instances_per_key
+        };
 
         loop {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(map_internal_failure(
+                    "transcription canceled while waiting for a runtime owner".into(),
+                ));
+            }
             let mut state =
                 self.inner.state.lock().map_err(|_| {
                     map_internal_failure("exclusive owner pool lock poisoned".into())
                 })?;
-            let global_epoch = state.global_epoch;
-            let epoch = state
+            let entry = state
                 .entries
                 .entry(key.clone())
-                .or_insert_with(|| PoolEntry::new(global_epoch))
-                .epoch;
-
-            if let Some(idle) = state
-                .entries
-                .get_mut(&key)
-                .and_then(|entry| entry.idle.pop_back())
-            {
+                .or_insert_with(|| PoolEntry::new(1));
+            let epoch = entry.epoch;
+            if claim.is_some_and(|id| entry.offline_claims.contains(&id)) {
+                drop(state);
+                return Err(map_internal_failure(
+                    "offline candidate already holds this runtime owner until commit".into(),
+                ));
+            }
+            if let Some(idle) = entry.idle.pop_back() {
+                entry.offline_claims.extend(claim);
                 state
                     .idle_lru
                     .retain(|candidate| candidate != &(key.clone(), idle.id));
@@ -221,29 +314,27 @@ where
                     key,
                     epoch,
                     cacheable: true,
+                    claim,
                     owner: Some(owner),
                 });
             }
 
-            if state.entries.get(&key).is_some_and(|entry| entry.building) {
-                state = self.inner.build_finished.wait(state).map_err(|_| {
-                    map_internal_failure("exclusive owner pool build wait poisoned".into())
-                })?;
-                drop(state);
+            if entry.building || entry.instances >= build_limit {
+                // A cancellation does not wake the pool's condition variable.
+                // Bound the wait only for jobs with a live cancellation source.
+                let wake = &self.inner.build_finished;
+                let poisoned = || map_internal_failure("exclusive owner pool wait poisoned".into());
+                if cancel.is_some() {
+                    drop(
+                        wake.wait_timeout(state, std::time::Duration::from_millis(25))
+                            .map_err(|_| poisoned())?,
+                    );
+                } else {
+                    drop(wake.wait(state).map_err(|_| poisoned())?);
+                }
                 continue;
             }
-
-            let entry = state
-                .entries
-                .get_mut(&key)
-                .expect("entry was inserted above");
-            if entry.instances >= self.inner.limits.max_instances_per_key {
-                state = self.inner.build_finished.wait(state).map_err(|_| {
-                    map_internal_failure("exclusive owner pool permit wait poisoned".into())
-                })?;
-                drop(state);
-                continue;
-            }
+            entry.offline_claims.extend(claim);
             entry.instances += 1;
             entry.building = true;
             let build_epoch = entry.epoch;
@@ -289,17 +380,18 @@ where
                         inner: Arc::clone(&self.inner),
                         key,
                         epoch: build_epoch,
+                        claim,
                         cacheable,
                         owner: Some(owner),
                     });
                 }
                 Ok(Err(error)) => {
-                    release_failed_build(&mut state, &key);
+                    release_failed_build(&mut state, &key, claim);
                     drop(state);
                     return Err(error);
                 }
                 Err(payload) => {
-                    release_failed_build(&mut state, &key);
+                    release_failed_build(&mut state, &key, claim);
                     drop(state);
                     return Err(map_internal_failure(format!(
                         "exclusive owner build panicked: {}",
@@ -313,28 +405,7 @@ where
     /// Drops every idle owner and invalidates every active checkout. Active
     /// owners keep their leases until their users drop them, then cannot return.
     pub(crate) fn clear(&self) {
-        let victims = {
-            let Ok(mut state) = self.inner.state.lock() else {
-                return;
-            };
-            state.global_epoch = state.global_epoch.wrapping_add(1).max(1);
-            let epoch = state.global_epoch;
-            let mut victims = Vec::new();
-            for entry in state.entries.values_mut() {
-                entry.epoch = epoch;
-                entry.instances = entry.instances.saturating_sub(entry.idle.len());
-                victims.extend(entry.idle.drain(..).map(|idle| idle.owner));
-            }
-            state
-                .entries
-                .retain(|_, entry| entry.instances > 0 || entry.building);
-            state.idle_lru.clear();
-            state.idle_entries = 0;
-            state.idle_committed_requested_bytes = 0;
-            victims
-        };
-        drop(victims);
-        self.inner.build_finished.notify_all();
+        self.evict_where(|_| true);
     }
 
     /// Drops idle owners whose keys match `predicate` and invalidates matching
@@ -358,15 +429,8 @@ where
                     continue;
                 };
                 entry.epoch = entry.epoch.wrapping_add(1).max(1);
-                entry.instances = entry
-                    .instances
-                    .checked_sub(entry.idle.len())
-                    .expect("idle owners are included in the per-key instance ledger");
-                victims.extend(entry.idle.drain(..).map(|idle| idle.owner));
+                victims.extend(entry.idle.drain(..).map(|idle| (key.clone(), idle.owner)));
             }
-            state
-                .entries
-                .retain(|_, entry| entry.instances > 0 || entry.building);
             state.idle_lru.retain(|(key, _)| !keys.contains(key));
             state.idle_entries = state.entries.values().map(|entry| entry.idle.len()).sum();
             state.idle_committed_requested_bytes = state
@@ -379,8 +443,7 @@ where
                 .expect("idle owner byte ledger cannot overflow its configured limit");
             victims
         };
-        drop(victims);
-        self.inner.build_finished.notify_all();
+        self.inner.retire(victims);
     }
 
     fn make_room_for<E, M>(&self, requested_bytes: u64, map_internal_failure: &M) -> Result<(), E>
@@ -398,39 +461,10 @@ where
                     map_internal_failure("exclusive owner pool lock poisoned".into())
                 })?;
             let mut victims = Vec::new();
-            while state.idle_entries >= self.inner.limits.max_idle_entries
-                || state
-                    .idle_committed_requested_bytes
-                    .checked_add(requested_bytes)
-                    .is_none_or(|total| {
-                        total > self.inner.limits.max_idle_committed_requested_bytes
-                    })
-            {
-                let Some((victim_key, victim_id)) = state.idle_lru.pop_front() else {
-                    break;
-                };
-                let victim = state.entries.get_mut(&victim_key).and_then(|entry| {
-                    let index = entry.idle.iter().position(|idle| idle.id == victim_id)?;
-                    entry.idle.remove(index)
-                });
-                let Some(victim) = victim else {
-                    continue;
-                };
-                state.idle_entries = state.idle_entries.saturating_sub(1);
-                state.idle_committed_requested_bytes = state
-                    .idle_committed_requested_bytes
-                    .saturating_sub(victim.owner.committed_requested_bytes());
-                if let Some(entry) = state.entries.get_mut(&victim_key) {
-                    entry.instances = entry.instances.saturating_sub(1);
-                }
-                victims.push(victim.owner);
-            }
-            state
-                .entries
-                .retain(|_, entry| entry.instances > 0 || entry.building);
+            state.detach_lru(self.inner.limits, requested_bytes, &mut victims);
             victims
         };
-        drop(victims);
+        self.inner.retire(victims);
         Ok(())
     }
 
@@ -455,6 +489,7 @@ where
     key: K,
     epoch: u64,
     cacheable: bool,
+    claim: Option<ExecutionCacheAttemptId>,
     owner: Option<T>,
 }
 
@@ -498,8 +533,8 @@ where
             key: self.key.clone(),
             epoch: self.epoch,
             cacheable: self.cacheable,
+            claim: self.claim,
             owner: Some(owner),
-            completed: false,
         };
         stage_execution_cache_commit(move || pending.commit());
     }
@@ -514,8 +549,8 @@ where
     key: K,
     epoch: u64,
     cacheable: bool,
+    claim: Option<ExecutionCacheAttemptId>,
     owner: Option<T>,
-    completed: bool,
 }
 
 impl<K, T> PendingReturn<K, T>
@@ -527,10 +562,10 @@ where
         let owner = self.owner.take().expect("pending return owns its runtime");
         let mut victims = Vec::new();
         if let Ok(mut state) = self.inner.state.lock() {
-            let attached = state
-                .entries
-                .get(&self.key)
-                .is_some_and(|entry| entry.epoch == self.epoch);
+            let attached = state.entries.get_mut(&self.key).is_some_and(|entry| {
+                entry.release_claim(self.claim);
+                entry.epoch == self.epoch
+            });
             let bytes = owner.committed_requested_bytes();
             let can_cache = attached
                 && self.cacheable
@@ -538,32 +573,7 @@ where
                 && self.inner.limits.max_idle_entries > 0
                 && bytes <= self.inner.limits.max_idle_committed_requested_bytes;
             if can_cache {
-                while state.idle_entries >= self.inner.limits.max_idle_entries
-                    || state
-                        .idle_committed_requested_bytes
-                        .checked_add(bytes)
-                        .is_none_or(|total| {
-                            total > self.inner.limits.max_idle_committed_requested_bytes
-                        })
-                {
-                    let Some((victim_key, victim_id)) = state.idle_lru.pop_front() else {
-                        break;
-                    };
-                    let victim = state.entries.get_mut(&victim_key).and_then(|entry| {
-                        let index = entry.idle.iter().position(|idle| idle.id == victim_id)?;
-                        entry.idle.remove(index)
-                    });
-                    if let Some(victim) = victim {
-                        state.idle_entries = state.idle_entries.saturating_sub(1);
-                        state.idle_committed_requested_bytes = state
-                            .idle_committed_requested_bytes
-                            .saturating_sub(victim.owner.committed_requested_bytes());
-                        if let Some(entry) = state.entries.get_mut(&victim_key) {
-                            entry.instances = entry.instances.saturating_sub(1);
-                        }
-                        victims.push(victim.owner);
-                    }
-                }
+                state.detach_lru(self.inner.limits, bytes, &mut victims);
                 let id = state.next_owner_id;
                 state.next_owner_id = state.next_owner_id.wrapping_add(1).max(1);
                 if let Some(entry) = state.entries.get_mut(&self.key) {
@@ -575,21 +585,14 @@ where
                     .idle_committed_requested_bytes
                     .checked_add(bytes)
                     .expect("idle byte limit proves sum fits");
+                self.inner.build_finished.notify_all();
             } else {
-                if let Some(entry) = state.entries.get_mut(&self.key) {
-                    entry.instances = entry.instances.saturating_sub(1);
-                }
-                victims.push(owner);
+                victims.push((self.key.clone(), owner));
             }
-            state
-                .entries
-                .retain(|_, entry| entry.instances > 0 || entry.building);
         } else {
-            victims.push(owner);
+            victims.push((self.key.clone(), owner));
         }
-        self.completed = true;
-        self.inner.build_finished.notify_all();
-        drop(victims);
+        self.inner.retire(victims);
     }
 }
 
@@ -599,28 +602,27 @@ where
     T: AdmittedExclusivePoolOwner,
 {
     fn drop(&mut self) {
-        if self.completed {
-            return;
-        }
-        let owner = self.owner.take();
-        if let Ok(mut state) = self.inner.state.lock() {
-            if let Some(entry) = state.entries.get_mut(&self.key) {
-                entry.instances = entry.instances.saturating_sub(1);
+        if let Some(owner) = self.owner.take() {
+            if self.claim.is_some()
+                && let Ok(mut state) = self.inner.state.lock()
+                && let Some(entry) = state.entries.get_mut(&self.key)
+            {
+                entry.release_claim(self.claim);
             }
-            state
-                .entries
-                .retain(|_, entry| entry.instances > 0 || entry.building);
+            self.inner.retire([(self.key.clone(), owner)]);
         }
-        self.inner.build_finished.notify_all();
-        drop(owner);
     }
 }
 
-fn release_failed_build<K, T>(state: &mut PoolState<K, T>, key: &K)
-where
+fn release_failed_build<K, T>(
+    state: &mut PoolState<K, T>,
+    key: &K,
+    claim: Option<ExecutionCacheAttemptId>,
+) where
     K: Eq + Hash,
 {
     if let Some(entry) = state.entries.get_mut(key) {
+        entry.release_claim(claim);
         entry.instances = entry.instances.saturating_sub(1);
         entry.building = false;
     }
@@ -661,6 +663,7 @@ mod tests {
     {
         pool.checkout_or_try_build(
             key,
+            None,
             || Ok((bytes, ())),
             |()| {
                 let value = builds.fetch_add(1, Ordering::SeqCst) + 1;
@@ -668,6 +671,142 @@ mod tests {
             },
             |reason| reason,
         )
+    }
+
+    #[test]
+    fn teardown_holds_the_permit_without_holding_the_pool_lock() {
+        struct BlockingDrop(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for BlockingDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv_timeout(Duration::from_secs(5));
+            }
+        }
+
+        for cacheable in [false, true] {
+            let pool = AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(
+                1, 1024, 1,
+            ));
+            let (began, entering_drop) = mpsc::channel();
+            let (release, proceed) = mpsc::channel();
+            let bytes = if cacheable { 32 } else { 2048 };
+            let lease = pool
+                .checkout_or_try_build(
+                    "model",
+                    None,
+                    || Ok::<_, String>((bytes, ())),
+                    |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            BlockingDrop(began, proceed),
+                            bytes,
+                        ))
+                    },
+                    |reason| reason,
+                )
+                .unwrap();
+            let other = pool.clone();
+            let worker = thread::spawn(move || {
+                drop(lease);
+                if cacheable {
+                    other.clear();
+                }
+            });
+            entering_drop.recv_timeout(Duration::from_secs(3)).unwrap();
+            {
+                let state = pool
+                    .inner
+                    .state
+                    .try_lock()
+                    .expect("destructor cannot hold pool lock");
+                let entry = state
+                    .entries
+                    .get("model")
+                    .expect("owner still holds its lease");
+                assert_eq!(entry.instances, 1);
+                assert!(entry.idle.is_empty());
+                assert_eq!(state.idle_entries, 0);
+            }
+            release.send(()).unwrap();
+            worker.join().unwrap();
+            assert!(pool.inner.state.lock().unwrap().entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn idle_hint_excludes_other_keys_busy_actors_and_evicted_entries() {
+        let pool =
+            AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(4, 1024, 3));
+        let builds = Arc::new(AtomicUsize::new(0));
+        assert!(!pool.has_idle(&"first"));
+        let actor = checkout(&pool, "first", 32, &builds).unwrap();
+        assert!(!pool.has_idle(&"first"));
+        drop(actor);
+        assert!(pool.has_idle(&"first"));
+        assert!(!pool.has_idle(&"second"));
+        let actor = checkout(&pool, "first", 32, &builds).unwrap();
+        assert!(!pool.has_idle(&"first"));
+        drop(actor);
+        // A sizing hint cannot bypass admission when a different thread
+        // unloads the idle owner before actual checkout.
+        std::thread::scope(|scope| {
+            scope.spawn(|| pool.clear()).join().unwrap();
+        });
+        assert!(!pool.has_idle(&"first"));
+        let denied = pool.checkout_or_try_build(
+            "first",
+            None,
+            || Err::<(u64, ()), _>("denied".to_string()),
+            |()| panic!("evicted actor was rebuilt without a quote"),
+            |reason| reason,
+        );
+        assert!(matches!(denied, Err(reason) if reason == "denied"));
+        drop(checkout(&pool, "first", 32, &builds).unwrap());
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn offline_workers_wait_for_busy_weights_but_independent_clients_can_grow() {
+        use crate::models::native_execution_services::{
+            ActivationReservationContext, install_activation_reservation_context,
+        };
+        let pool =
+            AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(4, 1024, 3));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let batch = ActivationReservationContext::mint();
+        let first = {
+            let _scope = install_activation_reservation_context(Some(batch));
+            checkout(&pool, "model", 32, &builds).unwrap()
+        };
+        let waiting = pool.clone();
+        let count = Arc::clone(&builds);
+        let (ready, started) = mpsc::sync_channel(0);
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _scope = install_activation_reservation_context(Some(batch));
+            ready.send(()).unwrap();
+            let next = checkout(&waiting, "model", 32, &count).unwrap();
+            tx.send(**next).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        drop(first);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        worker.join().unwrap();
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Existing independent sessions keep their configured concurrency.
+        let first = checkout(&pool, "model", 32, &builds).unwrap();
+        let second = checkout(&pool, "model", 32, &builds).unwrap();
+        assert_ne!(**first, **second);
+        drop((first, second));
+        let _scope = install_activation_reservation_context(Some(batch));
+        let left = checkout(&pool, "model", 32, &builds).unwrap();
+        let right = checkout(&pool, "model", 32, &builds).unwrap();
+        assert_ne!(**left, **right);
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -686,6 +825,7 @@ mod tests {
             first_pool
                 .checkout_or_try_build(
                     "same",
+                    None,
                     || Ok::<_, String>((32, ())),
                     |()| {
                         first_builds.fetch_add(1, Ordering::SeqCst);
@@ -714,6 +854,7 @@ mod tests {
             let checkout = second_pool
                 .checkout_or_try_build(
                     "same",
+                    None,
                     || Ok::<_, String>((32, ())),
                     |()| {
                         second_builds.fetch_add(1, Ordering::SeqCst);
@@ -740,6 +881,46 @@ mod tests {
         assert_eq!(maximum_active_builders.load(Ordering::SeqCst), 1);
         assert_eq!(builds.load(Ordering::SeqCst), 2);
         assert_eq!(pool.usage_for_test().0, builds.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn canceled_waiter_leaves_an_exclusive_owner_available_to_its_holder() {
+        let pool =
+            AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(1, 1024, 1));
+        let builds = AtomicUsize::new(0);
+        let first = checkout(&pool, "same", 32, &builds).expect("initial checkout");
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&flag);
+        let waiting_pool = pool.clone();
+        let (started, ready) = mpsc::sync_channel(0);
+        let (tx, rx) = mpsc::channel();
+        let waiting = thread::spawn(move || {
+            started.send(()).unwrap();
+            let result = waiting_pool.checkout_or_try_build(
+                "same",
+                Some(&cancel),
+                || Ok::<_, String>((32, ())),
+                |()| panic!("a canceled waiter must never build"),
+                |reason| reason,
+            );
+            tx.send(result.err()).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        flag.store(true, Ordering::Release);
+        let error = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter exits without a return notification");
+        assert!(error.is_some_and(|e| e.contains("canceled")));
+        waiting.join().unwrap();
+        assert_eq!(**first, 1);
+        drop(first);
+        let next = checkout(&pool, "same", 32, &builds).unwrap();
+        assert_eq!(**next, 1);
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -786,6 +967,7 @@ mod tests {
             AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(1, 64, 1));
         let failed = pool.checkout_or_try_build(
             "key",
+            None,
             || Ok::<_, String>((32, ())),
             |()| Err::<SystemMemoryOwner<usize>, _>("failed".to_string()),
             |reason| reason,
@@ -793,6 +975,7 @@ mod tests {
         assert!(matches!(failed, Err(ref reason) if reason == "failed"));
         let panicked = pool.checkout_or_try_build(
             "key",
+            None,
             || Ok::<_, String>((32, ())),
             |()| -> Result<SystemMemoryOwner<usize>, String> { panic!("boom") },
             |reason| reason,

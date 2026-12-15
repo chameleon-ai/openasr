@@ -4,6 +4,7 @@
 //! SwiGLU, RoPE, GQA, and tied input/output embeddings, rather than v1's
 //! LayerNorm, absolute positions, and independent output head.
 
+use crate::models::tensor_binding::render_shape;
 use std::collections::BTreeSet;
 
 use thiserror::Error;
@@ -62,6 +63,7 @@ const MAX_HEADS: usize = 1_024;
 const MAX_FFN_DIM: usize = 262_144;
 const MAX_MELS: usize = 4_096;
 const MAX_CONTEXT: usize = 1_048_576;
+pub(super) const VOCAB_SIZE: usize = 16_384;
 const MAX_SUBSAMPLING_CHANNELS: usize = 16_384;
 
 // Verified against both official checkpoint tokenizers:
@@ -289,7 +291,7 @@ pub(crate) fn parse_cohere_v2_execution_metadata<M: ScalarMetadataView>(
         && encoder_ffn_dim == 2304
         && decoder_layers == 4;
     if !(full || nano)
-        || vocab_size != 16_384
+        || vocab_size != VOCAB_SIZE
         || encoder_conv_kernel != 9
         || encoder_subsampling_channels != 256
         || encoder_subsampling_factor != 8
@@ -781,15 +783,7 @@ fn invalid<T>(key: &'static str, reason: &str) -> Result<T, CohereV2RuntimeContr
         reason: reason.to_string(),
     })
 }
-fn render_shape(dims: &[u64]) -> String {
-    format!(
-        "[{}]",
-        dims.iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-}
+
 fn map_metadata_contract_error(e: MetadataContractError) -> CohereV2RuntimeContractError {
     match e {
         MetadataContractError::MissingRequiredKey { key } => {
@@ -961,6 +955,30 @@ mod tests {
                 )
             );
             validate_official_tokenizer_entries(&official_tokens(), got).unwrap();
+        }
+    }
+
+    #[test]
+    fn cache_layout_tracks_the_admitted_pool_even_for_a_single_remaining_slice() {
+        use crate::ggml_runtime::GgmlCpuGraphBackend::{Cpu, Gpu, Metal};
+        use crate::models::cohere_v2::capacity::CacheShape;
+        use crate::models::ggml_asr_executor::GgmlAsrExecutionOptions;
+
+        let model = parse_cohere_v2_execution_metadata(&metadata()).unwrap();
+        for backend in [Cpu, Gpu, Metal] {
+            for width in [0, 1, 2, 8] {
+                let options = GgmlAsrExecutionOptions {
+                    concurrent_slice_width: width,
+                    ..Default::default()
+                };
+                let layout = CacheShape::new(model, 257, backend, &options);
+                assert_eq!(layout.max_frames, 257);
+                let expected = match (backend, width) {
+                    (Cpu | Gpu, 0 | 1) => 4,
+                    _ => 2,
+                };
+                assert_eq!(layout.element_bytes, expected);
+            }
         }
     }
 

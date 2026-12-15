@@ -67,7 +67,7 @@ bump, or CI's `--locked` builds fail:
    Agents do not dispatch this workflow.
 
    ```bash
-   gh workflow run release-core.yml -f version=X.Y.Z
+   gh workflow run release-core.yml --ref main -f version=X.Y.Z -f stage=draft
    ```
 
    - If no GitHub Release exists yet, the workflow creates the **draft**, then
@@ -152,7 +152,7 @@ The only remaining local maintainer steps are the two production-seed
 signatures (qualification manifests, then the catalog). Everything else runs
 in Actions after Environment approval.
 
-1. Dispatch `Release core`. Stage 1 creates the draft and lets its single
+1. Dispatch `Release core` with `stage=draft`. It creates the draft and lets its single
    formal `release-binaries.yml` call build and checksum the complete release
    matrix, sign the applicable Windows binaries, and attest the full subject
    set. From that point the 1 Vulkan, 6 CUDA, and 14 HIP backend-pack files
@@ -167,7 +167,7 @@ in Actions after Environment approval.
    the production catalog signing seed. It signs the 21 inert exact-cell
    qualification manifests, uploads only the detached
    `openasr-X.Y.Z-qualification-<cell>.signature.json` assets to the draft,
-   and re-verifies the published pairs. Stage 2's finalizer refuses to publish
+   and re-verifies the published pairs. The finalizer refuses to publish
    without the full signature set. If an aborted run leaves
    `openasr-X.Y.Z-qualification-mutation.lock` on the draft and no other
    signer is running, delete that asset before retrying.
@@ -182,7 +182,10 @@ in Actions after Environment approval.
    attested subject set (the same completeness gate as the original matrix, so
    a later CI-only fix can still see the draft), then runs the reusable
    pre-publication family contract against the immutable draft CLI and the
-   real-pack CPU family gate. The orchestrator then calls the sole deployment
+   real-pack CPU family gate.
+6. Approve `authorize-publication` in the `core-release` Environment for both
+   catalog deployment and GitHub publication. The job rechecks the draft,
+   tag commit and current main before calling the sole deployment
    entrypoint, `.github/workflows/deploy-catalog.yml`, with
    `activation_transition: published-inert`. The deploy job checks the signed
    catalog, release-mirror payloads, and released-binary compatibility before

@@ -35,6 +35,7 @@ use crate::models::decode_policy_component_registry::{
     BuiltinDecodePolicyLongformProfile, BuiltinDecodePolicyLongformPromptCarryMode,
     resolve_builtin_decode_policy_for_architecture,
 };
+use crate::models::ggml_asr_executor::OfflineBatching;
 use crate::models::ggml_family_adapter::GgmlFamilyAdapterSelectionError;
 use crate::models::graph_runtime_config::install_request_inference_threads_override;
 #[cfg(test)]
@@ -51,7 +52,9 @@ use crate::api::backend::{
     FailureCategory, SpeakerEmbeddingPayload, log_failure_context, log_request_context,
 };
 
-use super::{BackendError, Transcription, TranscriptionRequest};
+use super::{
+    BackendError, Transcription, TranscriptionRequest, decode_logits_consumers_for_options,
+};
 use crate::Segment;
 use crate::WordTimestamp;
 use crate::api::backend::{
@@ -403,12 +406,7 @@ fn run_dispatch_once_with_progress_and_policy(
             execution_context.native_execution_receipt(),
         );
     for (candidate_index, candidate) in candidates.iter().enumerate() {
-        let backend_preference = match candidate.placement {
-            ExecutionPlacement::CpuOnly => GgmlAsrBackendPreference::CpuOnly,
-            ExecutionPlacement::FullDevice | ExecutionPlacement::Hybrid => {
-                GgmlAsrBackendPreference::Accelerated
-            }
-        };
+        let backend_preference = super::coarse_backend_preference_for_candidate(candidate);
         let _activation_pack =
             crate::models::native_execution_services::install_candidate_activation_pack(
                 verified_pack.clone(),
@@ -417,6 +415,9 @@ fn run_dispatch_once_with_progress_and_policy(
             execution_services.as_ref(),
             candidate,
             || {
+                if execution_context.is_canceled() {
+                    return Err(BackendError::TranscriptionCanceled);
+                }
                 run_dispatch_once_with_progress(
                     dispatch,
                     execution_services,
@@ -436,6 +437,9 @@ fn run_dispatch_once_with_progress_and_policy(
                 )
             },
         );
+        if execution_context.is_canceled() {
+            return Err(BackendError::TranscriptionCanceled);
+        }
         match (attempt.result, attempt.candidate_failure) {
             (Ok(result), None) => {
                 let fallback = (!failures.is_empty()).then(|| SliceExecutionFallback {
@@ -479,62 +483,32 @@ fn run_dispatch_once_with_progress_and_policy(
     })
 }
 
-/// Upper bound on concurrent long-audio slice workers. Kept at 2: that still
-/// fills encode/decode GPU bubbles on a single discrete GPU without keeping
-/// four resident decoder runtimes + KV caches, which is what pushed HIP
-/// longform peak RSS above the v0.1.36 packaged host. Extra width remains
-/// available via `OPENASR_SLICE_PIPELINE_WIDTH` (clamped to this max).
+/// Only executors with a shared decoder accept wider longform slice batches.
 const SLICE_PIPELINE_MAX_WIDTH: usize = 2;
 
-/// Memory head-room the concurrent slice pipeline always leaves free when
-/// deciding how many workers fit, so it never claims the last of available
-/// memory and pushes the host into swap thrash.
-const SLICE_PIPELINE_MEMORY_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+/// Leave headroom for the OS and other work when sizing files or slices.
+const OFFLINE_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Floor for the per-worker memory estimate when the runtime pack size cannot be
-/// stat'd, so the capacity gate never divides available memory by an
-/// unrealistically small number and over-admits workers.
-const SLICE_PIPELINE_PER_WORKER_BYTES_FLOOR: u64 = 256 * 1024 * 1024;
+/// Minimum per-lane budget for activations and private state.
+const OFFLINE_MIN_LANE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Explicit slice-pipeline width override from `OPENASR_SLICE_PIPELINE_WIDTH`.
-///
-/// `None` when the variable is unset or unparseable -- the carry-gated default
-/// in [`slice_pipeline_requested_width`] then decides. A parsed value is
-/// clamped to `1..=`[`SLICE_PIPELINE_MAX_WIDTH`], so "0" and "1" both mean an
-/// explicit serial pin. The override wins in both directions: it can force the
-/// concurrent path onto a carry-active run (accepting the carry-light quality
-/// cost) and force serial onto a carry-disabled run.
 fn slice_pipeline_explicit_width() -> Option<usize> {
     std::env::var("OPENASR_SLICE_PIPELINE_WIDTH")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .map(|value| value.clamp(1, SLICE_PIPELINE_MAX_WIDTH))
 }
 
-/// Requested concurrent slice-pipeline width for one run, gated on that run's
-/// normalized effective prompt-carry state ([`longform_prompt_carry_mode`],
-/// which already folds the request option and the family's decode policy
-/// together -- deliberately not a per-family list). The provider gate in
-/// [`effective_slice_pipeline_width`] then keeps the automatic concurrent path
-/// on independently addressable discrete-GPU lanes; CPU and unified-memory
-/// Metal already saturate their shared compute/memory domain inside one decode
-/// and default to serial slices.
-///
-/// - Carry `Disabled`: the serial loop threads no cross-slice prompt anyway,
-///   so the carry-light concurrent path is transcript-equivalent (proven
-///   byte-identical by `concurrent_slice_pipeline_equivalence`). Default to
-///   one worker so peak RSS stays at a single decoder+KV; extra width is
-///   opt-in through `OPENASR_SLICE_PIPELINE_WIDTH` (clamped to
-///   [`SLICE_PIPELINE_MAX_WIDTH`]).
-/// - Carry active (`Text` / `TokenHistory`): the concurrent path would drop
-///   the carry and change the transcript (the short-audio audit measured
-///   whole-clause deletions), so the default stays 1 -- the byte-identical
-///   serial + prompt-carry path. Only an explicit
-///   `OPENASR_SLICE_PIPELINE_WIDTH>=2` overrides that, and the run then
-///   records the dropped carry in its provenance.
-fn slice_pipeline_requested_width(carry_prompt_mode: LongformPromptCarryMode) -> usize {
+/// Serial decoding preserves request-level carry. As before, forcing width
+/// above one explicitly accepts independent slices and records dropped carry.
+fn slice_pipeline_requested_width(
+    carry_prompt_mode: LongformPromptCarryMode,
+    shared_limit: Option<usize>,
+) -> usize {
+    if crate::models::native_execution_services::current_file_batch_width().is_some() {
+        return 1;
+    }
     if let Some(explicit) = slice_pipeline_explicit_width() {
-        return explicit;
+        return explicit.clamp(1, shared_limit.unwrap_or(SLICE_PIPELINE_MAX_WIDTH).max(1));
     }
     match carry_prompt_mode {
         LongformPromptCarryMode::Disabled
@@ -543,59 +517,29 @@ fn slice_pipeline_requested_width(carry_prompt_mode: LongformPromptCarryMode) ->
     }
 }
 
-/// Pure capacity gate for the concurrent slice pipeline: how many workers may
-/// run at once given `available_bytes` of head-room and a conservative
-/// `per_worker_bytes` estimate. Returns >= 1 and never exceeds `requested_width`
-/// or `decode_slice_count`. When nothing fits it falls back to 1 (serial), never
-/// 0 -- the gate can only ever reduce concurrency, so it cannot OOM the host.
-fn slice_pipeline_capped_width(
+/// Bound an offline window by its owner contract and the live memory
+/// estimate. One job still goes through normal allocation and admission.
+fn offline_capped_width(
     requested_width: usize,
-    decode_slice_count: usize,
+    limit: usize,
     available_bytes: Option<u64>,
     per_worker_bytes: u64,
     reserve_bytes: u64,
 ) -> usize {
-    let ceiling = requested_width.min(decode_slice_count);
-    if ceiling <= 1 {
-        return 1;
-    }
-    // No memory probe on this host: honor the requested width rather than
-    // silently disabling it, matching the serve-batch VRAM-cap precedent
-    // (`serve_batch_vram_capped_max_batch` returns the request unchanged when no
-    // memory sample is available). The reserve plus the conservative per-worker
-    // estimate still bound the real risk.
+    let ceiling = requested_width.min(limit);
     let Some(available) = available_bytes else {
-        return ceiling;
+        return 1;
     };
-    if per_worker_bytes == 0 {
-        return ceiling;
-    }
-    let usable = available.saturating_sub(reserve_bytes);
-    let fits = (usable / per_worker_bytes).min(ceiling as u64) as usize;
-    fits.max(1)
+    let fits = available
+        .saturating_sub(reserve_bytes)
+        .checked_div(per_worker_bytes)
+        .unwrap_or(0);
+    (fits.min(ceiling as u64) as usize).max(1)
 }
 
-/// Conservative per-worker memory estimate for the capacity gate: one runtime
-/// pack's on-disk size (with a floor). The mmapped weights are actually shared
-/// across workers, so charging each worker a whole pack over-estimates the true
-/// marginal cost (KV cache + compute buffers) and errs toward fewer workers --
-/// the safe direction for an OOM gate.
-fn slice_pipeline_per_worker_bytes(runtime_preflight: &GgufRuntimeSourcePreflight) -> u64 {
-    // Size the exact mapped generation already proven by preflight. Re-stating
-    // the display path could observe a replacement and would also add a system
-    // call to every request for information the pinned source already owns.
-    let pack_bytes = runtime_preflight.runtime_source.byte_len();
-    pack_bytes.max(SLICE_PIPELINE_PER_WORKER_BYTES_FLOOR)
-}
-
-/// Automatic slice concurrency is only enabled for independently addressable
-/// discrete-GPU providers. CPU workers compete for the same cores, while ggml
-/// Metal already uses command-buffer concurrency and every extra slice creates
-/// another large runtime in the same unified-memory domain. On both routes the
-/// observed result is higher RSS without a latency win, and cold candidates can
-/// also make each other fall back. CUDA/HIP/Vulkan retain the bubble-filling
-/// path. An explicit `OPENASR_SLICE_PIPELINE_WIDTH` remains an operator escape
-/// hatch and bypasses this default provider cap.
+/// CPU and Metal share host resources. Only discrete devices can use a
+/// wider default if the carry policy permits one. Explicit widths remain
+/// subject to the same memory and ownership limits on every provider.
 fn slice_pipeline_default_provider_width(
     requested_width: usize,
     provider: crate::ExecutionProvider,
@@ -611,18 +555,13 @@ fn slice_pipeline_default_provider_width(
     }
 }
 
-/// Concurrent-width decision wired to the live host: caps `requested_width` by
-/// swap-aware available memory ([`crate::host::host_available_memory_bytes`], the
-/// capacity source) against the conservative per-worker estimate, and by the
-/// slice count. Returns 1 (serial) whenever concurrency is not worth it or does
-/// not fit. `slices.len()` is an upper bound on decodable slices (some may be
-/// suppressed as silent at run time); the gate only ever caps downward, so the
-/// bound is safe.
+/// A silent slice may be suppressed later. The plan length is an upper bound.
 fn effective_slice_pipeline_width(
     requested_width: usize,
     slices: &[crate::longform::AudioSlice],
     runtime_preflight: &GgufRuntimeSourcePreflight,
     execution_plan: &ExecutionPlan,
+    batching: OfflineBatching,
 ) -> usize {
     let requested_width = if slice_pipeline_explicit_width().is_some() {
         requested_width
@@ -641,12 +580,168 @@ fn effective_slice_pipeline_width(
     if requested_width <= 1 || slices.len() <= 1 {
         return 1;
     }
-    slice_pipeline_capped_width(
-        requested_width,
-        slices.len(),
-        crate::host::host_available_memory_bytes(),
-        slice_pipeline_per_worker_bytes(runtime_preflight),
-        SLICE_PIPELINE_MEMORY_RESERVE_BYTES,
+    offline_capacity(
+        requested_width.min(slices.len()),
+        runtime_preflight,
+        execution_plan,
+        batching,
+    )
+}
+
+fn accepts_file_calibration(
+    request: &TranscriptionRequest,
+    emits_punctuation: Option<bool>,
+) -> bool {
+    super::plain_file_request(request)
+        && request
+            .language
+            .as_deref()
+            .is_none_or(|lang| lang.eq_ignore_ascii_case("auto"))
+        && request.task.unwrap_or_default() == crate::TranscriptionTask::Transcribe
+        && request.inference_threads.is_none()
+        && !should_run_punctuation_stage(request.punctuate, emits_punctuation)
+}
+
+/// Resolve the same verified pack and candidate policy as a single request.
+/// A missing observation or unsupported executor cannot increase concurrency.
+pub(super) fn file_batch_width(
+    services: &NativeExecutionServices,
+    request: &TranscriptionRequest,
+    pack: &VerifiedPack,
+    requested: usize,
+) -> Result<usize, BackendError> {
+    if requested <= 1 || slice_pipeline_explicit_width().is_some_and(|n| n > 1) {
+        return Ok(1);
+    }
+    let preflight = pack.preflight();
+    let family = validate_runtime_source_and_select_adapter(
+        normalize_and_validate_model_id(request)?,
+        pack,
+        &selection_metadata_from_gguf(&preflight.metadata),
+    )?;
+    let mut plan = resolve_native_execution_plan(
+        services,
+        &family,
+        request_execution_intent(request.execution_target.clone()),
+    )?;
+    let mut width = requested;
+    if let Some(hint) = request.execution_context.file_preference.as_ref() {
+        let matched = accepts_file_calibration(
+            request,
+            emits_punctuation_for_model_architecture(family.model_architecture),
+        ) && plan.prefer_measured_file_route(hint, pack.content_id());
+        if let Some(jobs) = hint.automatic_jobs {
+            if !matched {
+                return Ok(1);
+            }
+            width = width.min(usize::from(jobs).max(1));
+        }
+    }
+    let batching = offline_batching(services, &family, preflight, &plan);
+    Ok(offline_capacity(width, preflight, &plan, batching))
+}
+
+fn offline_batching(
+    services: &NativeExecutionServices,
+    family: &GgmlFamilyAdapterDescriptor,
+    preflight: &GgufRuntimeSourcePreflight,
+    plan: &ExecutionPlan,
+) -> OfflineBatching {
+    let key = plan
+        .candidates()
+        .first()
+        .and_then(|candidate| offline_weight_key(services, preflight, candidate));
+    services
+        .offline_dispatch()
+        .offline_batching(family, key.as_ref())
+}
+
+fn offline_weight_key(
+    services: &NativeExecutionServices,
+    preflight: &GgufRuntimeSourcePreflight,
+    candidate: &ExecutionCandidate,
+) -> Option<crate::models::ggml_asr_executor::OfflineWeightKey> {
+    let lane = candidate_execution_lane(candidate)?;
+    // Planning precedes candidate entry. Match checkout's service scope
+    // even when this thread is currently serving a different client.
+    let _scope = crate::models::native_execution_services::install_native_execution_scope(
+        services.scope_id(),
+    );
+    let pack = crate::models::runtime_cache_coordinator::PackContentKey::for_runtime_source(
+        preflight.runtime_source(),
+    );
+    Some((pack, lane))
+}
+
+fn offline_capacity(
+    requested: usize,
+    preflight: &GgufRuntimeSourcePreflight,
+    plan: &ExecutionPlan,
+    batching: OfflineBatching,
+) -> usize {
+    let Some(first) = plan.candidates().first() else {
+        return 1;
+    };
+    let device = first
+        .device
+        .memory
+        .and_then(|m| m.normalized().ok())
+        .map(|m| m.free_bytes);
+    let host = crate::host::host_available_memory_bytes();
+    let available = offline_available_bytes(first.device.route.provider, host, device);
+    // Use the verified mapping. A fresh stat could see a different generation.
+    let pack = preflight.runtime_source.byte_len();
+    let width = bounded_offline_window(batching, requested, pack, available);
+    crate::stage_timing::log_detail_event(
+        "native_transcribe",
+        format_args!(
+            "stage=offline_window mode={batching:?} requested={requested} capacity={width} host_bytes={host:?} available_bytes={available:?} pack_bytes={pack}"
+        ),
+    );
+    width
+}
+
+/// Physical budgets overlap on unified memory. Dedicated routes need a
+/// measurement of both domains. Unknown capacity never raises concurrency.
+fn offline_available_bytes(
+    provider: ExecutionProvider,
+    host: Option<u64>,
+    device: Option<u64>,
+) -> Option<u64> {
+    let host = host?;
+    match provider {
+        ExecutionProvider::Cpu | ExecutionProvider::Metal => Some(host.min(device.unwrap_or(host))),
+        ExecutionProvider::Cuda | ExecutionProvider::Hip | ExecutionProvider::Vulkan => {
+            Some(host.min(device?))
+        }
+        ExecutionProvider::Accelerator | ExecutionProvider::Unknown => None,
+    }
+}
+
+fn bounded_offline_window(
+    batching: OfflineBatching,
+    requested: usize,
+    pack_bytes: u64,
+    available: Option<u64>,
+) -> usize {
+    let pack = pack_bytes.max(OFFLINE_MIN_LANE_BYTES);
+    // Reuse only applies to equivalent actor keys. Different capacities or
+    // placements can still need independent actors. Only a shared decoder
+    // guarantees one binding. The allocator always rechecks the actual quote.
+    let (per_worker, reserve) = match batching {
+        OfflineBatching::Serial => return 1,
+        OfflineBatching::Pooled | OfflineBatching::CapacityKeyed => (pack, OFFLINE_RESERVE_BYTES),
+        OfflineBatching::SharedDecoder { resident, .. } => (
+            OFFLINE_MIN_LANE_BYTES,
+            OFFLINE_RESERVE_BYTES.saturating_add(if resident { 0 } else { pack }),
+        ),
+    };
+    offline_capped_width(
+        requested,
+        batching.file_limit(),
+        available,
+        per_worker,
+        reserve,
     )
 }
 
@@ -877,7 +972,8 @@ fn run_concurrent_slice_pipeline(pipeline: ConcurrentSlicePipeline) -> Result<()
                         // Carry-light: no cross-slice prompt carry in the
                         // concurrent path (that is the serial dependency this
                         // path trades away for overlap).
-                        let slice_options = request_options.clone();
+                        let mut slice_options = request_options.clone();
+                        slice_options.concurrent_slice_width = worker_count;
                         let chunk =
                             plan_audio.slice(item.slice.start_sample..item.slice.end_sample);
                         let outcome = run_dispatch_once_with_progress_and_policy(
@@ -1070,10 +1166,6 @@ struct SpeakerFinalizationContext {
     embedder: Option<Arc<dyn crate::diarize::embed::SpeakerEmbedder>>,
     plan: SpeakerPlan,
     scope_by_segment: Vec<Option<usize>>,
-    /// Retained for decode-path bookkeeping (`word_timestamps_forced_for_diarization`).
-    /// Word stripping after projection is decided from request keep-words policy.
-    #[allow(dead_code)]
-    strip_forced_word_timestamps: bool,
     /// Enrolled-person naming. Anonymous remote diarize leaves this off.
     name_enrolled: bool,
     /// Built from clustering centroids while the embedder is still live, then
@@ -1082,26 +1174,6 @@ struct SpeakerFinalizationContext {
 }
 
 impl SpeakerFinalizationContext {
-    fn new(
-        attribution: SpeakerAttribution,
-        embedder: Option<Arc<dyn crate::diarize::embed::SpeakerEmbedder>>,
-        plan: SpeakerPlan,
-        scope_by_segment: Vec<Option<usize>>,
-        strip_forced_word_timestamps: bool,
-        name_enrolled: bool,
-        speaker_embeddings: Option<SpeakerEmbeddingPayload>,
-    ) -> Self {
-        Self {
-            attribution,
-            embedder,
-            plan,
-            scope_by_segment,
-            strip_forced_word_timestamps,
-            name_enrolled,
-            speaker_embeddings,
-        }
-    }
-
     /// External Voice ID needs word anchors when a multi-speaker segment must
     /// be split for text ownership. Empty words or present-but-unreliable
     /// anchors both force FA / fail-closed; single-speaker identity alone does not.
@@ -1154,10 +1226,11 @@ pub(super) fn run_native_transcription_with_intent(
     execution_services: Arc<NativeExecutionServices>,
     execution_intent: Option<ExecutionIntent>,
 ) -> Result<Transcription, BackendError> {
-    run_native_transcription_fallible(request, &execution_services, execution_intent).inspect_err(
-        |error| {
-            log_failure_context(classify_backend_error_for_failure_log(error), None);
-        },
+    run_native_transcription_with_input(
+        request,
+        &execution_services,
+        execution_intent,
+        NativeRuntimePackInput::CandidatePath,
     )
 }
 
@@ -1167,23 +1240,40 @@ pub(super) fn run_native_transcription_with_verified_pack(
     execution_intent: Option<ExecutionIntent>,
     verified_pack: Arc<crate::models::pack_verifier::VerifiedPack>,
 ) -> Result<Transcription, BackendError> {
-    run_native_transcription_fallible_with_input(
+    run_native_transcription_with_input(
         request,
         &execution_services,
         execution_intent,
         NativeRuntimePackInput::Verified(verified_pack),
+    )
+}
+
+pub(super) fn run_native_transcription_with_input(
+    request: TranscriptionRequest,
+    execution_services: &Arc<NativeExecutionServices>,
+    execution_intent: Option<ExecutionIntent>,
+    input: NativeRuntimePackInput,
+) -> Result<Transcription, BackendError> {
+    run_native_transcription_fallible_with_input(
+        request,
+        execution_services,
+        execution_intent,
+        input,
     )
     .inspect_err(|error| {
         log_failure_context(classify_backend_error_for_failure_log(error), None);
     })
 }
 
-enum NativeRuntimePackInput {
+pub(super) enum NativeRuntimePackInput {
     /// Untrusted ingress used by the direct `TranscriptionBackend` interface.
     CandidatePath,
     /// Exact open generation already proven while resolving the product
     /// `NativeRuntimeModelAdapter`.
-    Verified(Arc<crate::models::pack_verifier::VerifiedPack>),
+    Verified(Arc<VerifiedPack>),
+    /// A command-scoped proof from NativeBackendBatch. Serial requests and
+    /// partial windows must be able to reuse the same capacity-keyed actor.
+    BatchFile(Arc<VerifiedPack>),
 }
 
 /// Coarse [`FailureCategory`] bucket for a final `BackendError`. Candidate
@@ -1222,6 +1312,7 @@ fn classify_backend_error_for_failure_log(error: &BackendError) -> FailureCatego
     }
 }
 
+#[cfg(test)]
 fn run_native_transcription_fallible(
     request: TranscriptionRequest,
     execution_services: &Arc<NativeExecutionServices>,
@@ -1703,7 +1794,7 @@ fn punctuate_transcription_segments_with_actor(
 /// and a WAV loaded here enter the same representation; every later consumer
 /// receives a cheap range view, so a second reference can never trigger a
 /// whole-recording clone.
-fn resolve_prepared_audio_samples(
+pub(super) fn resolve_prepared_audio_samples(
     input_path: &Path,
     prepared_samples: Option<Arc<Vec<f32>>>,
 ) -> Result<PcmBuffer, crate::NativeAsrError> {
@@ -2454,6 +2545,8 @@ fn run_native_transcription_impl(
         .model_pack_path
         .as_deref()
         .ok_or(BackendError::NativeModelPackPathRequired)?;
+    let batch_file = matches!(&runtime_pack_input, NativeRuntimePackInput::BatchFile(_))
+        && super::offline_file_request(&request);
     let verified_pack = match runtime_pack_input {
         NativeRuntimePackInput::CandidatePath => {
             let runtime_source =
@@ -2469,7 +2562,8 @@ fn run_native_transcription_impl(
                     })?,
             )
         }
-        NativeRuntimePackInput::Verified(verified_pack) => {
+        NativeRuntimePackInput::Verified(verified_pack)
+        | NativeRuntimePackInput::BatchFile(verified_pack) => {
             if verified_pack.preflight().runtime_source().path() != model_pack_path {
                 return Err(BackendError::NativeFailClosed {
                     reason: format!(
@@ -2501,7 +2595,7 @@ fn run_native_transcription_impl(
         emits_punctuation_for_model_architecture(selected_family.model_architecture);
     let request_execution_intent = execution_intent
         .unwrap_or_else(|| request_execution_intent(request.execution_target.clone()));
-    let execution_plan = resolve_native_execution_plan(
+    let mut execution_plan = resolve_native_execution_plan(
         execution_services.as_ref(),
         &selected_family,
         request_execution_intent.clone(),
@@ -2605,6 +2699,12 @@ fn run_native_transcription_impl(
     // Rebuild plan with known duration / speaker path so overall weights match
     // the remaining real stages (external: diarize+identify before decode;
     // in-decoder: identify after decode).
+    if let Some(hint) = execution_context.file_preference.as_ref()
+        && crate::NativeBackendBatch::short_sample_count(prepared_audio.len())
+        && accepts_file_calibration(&request, emits_punctuation)
+    {
+        execution_plan.prefer_measured_file_route(hint, verified_pack.content_id());
+    }
     let audio_duration_s = prepared_audio.len() as f32 / 16_000.0;
     let mut backend_class = progress_backend_class(&request_execution_intent);
     let external_diarize = speaker_plan == SpeakerPlan::External;
@@ -2805,6 +2905,13 @@ fn run_native_transcription_impl(
         request.phrase_bias.clone(),
         execution_longform,
     );
+    if batch_file && crate::NativeBackendBatch::short_sample_count(prepared_audio.len()) {
+        let width =
+            crate::models::native_execution_services::current_file_batch_width().unwrap_or(1);
+        request_options.concurrent_slice_width = dispatch
+            .offline_batching(&selected_family, None)
+            .file_decoder_width(width);
+    }
     request_options.task = request.task.unwrap_or_default();
     request_options.inference_threads = request.inference_threads.map(usize::from);
     request_options.serve_batch = crate::models::serve_batch_env::ServeBatchPolicy {
@@ -3057,15 +3164,14 @@ fn run_native_transcription_impl(
                 prepared_audio,
                 emits_punctuation,
                 word_timestamp_source,
-                speaker_finalization: SpeakerFinalizationContext::new(
-                    speaker_turns,
-                    voice_id_embedder,
-                    speaker_plan,
-                    Vec::new(),
-                    strip_forced_word_timestamps,
-                    request.voice_id,
+                speaker_finalization: SpeakerFinalizationContext {
+                    attribution: speaker_turns,
+                    embedder: voice_id_embedder,
+                    plan: speaker_plan,
+                    scope_by_segment: Vec::new(),
+                    name_enrolled: request.voice_id,
                     speaker_embeddings,
-                ),
+                },
                 progress_backend: backend_class,
                 progress_segmenter: segmenter_kind,
             });
@@ -3802,15 +3908,14 @@ fn run_native_transcription_impl(
                     prepared_audio,
                     emits_punctuation,
                     word_timestamp_source,
-                    speaker_finalization: SpeakerFinalizationContext::new(
-                        speaker_turns,
-                        voice_id_embedder,
-                        speaker_plan,
-                        Vec::new(),
-                        strip_forced_word_timestamps,
-                        request.voice_id,
+                    speaker_finalization: SpeakerFinalizationContext {
+                        attribution: speaker_turns,
+                        embedder: voice_id_embedder,
+                        plan: speaker_plan,
+                        scope_by_segment: Vec::new(),
+                        name_enrolled: request.voice_id,
                         speaker_embeddings,
-                    ),
+                    },
                     progress_backend: backend_class,
                     progress_segmenter: segmenter_kind,
                 });
@@ -3827,15 +3932,14 @@ fn run_native_transcription_impl(
                 prepared_audio,
                 emits_punctuation,
                 word_timestamp_source,
-                speaker_finalization: SpeakerFinalizationContext::new(
-                    speaker_turns,
-                    voice_id_embedder,
-                    speaker_plan,
-                    speaker_scope_by_segment,
-                    strip_forced_word_timestamps,
-                    request.voice_id,
+                speaker_finalization: SpeakerFinalizationContext {
+                    attribution: speaker_turns,
+                    embedder: voice_id_embedder,
+                    plan: speaker_plan,
+                    scope_by_segment: speaker_scope_by_segment,
+                    name_enrolled: request.voice_id,
                     speaker_embeddings,
-                ),
+                },
                 progress_backend: backend_class,
                 progress_segmenter: segmenter_kind,
             });
@@ -3936,15 +4040,14 @@ fn run_native_transcription_impl(
         prepared_audio,
         emits_punctuation,
         word_timestamp_source,
-        speaker_finalization: SpeakerFinalizationContext::new(
-            speaker_turns,
-            voice_id_embedder,
-            speaker_plan,
-            Vec::new(),
-            strip_forced_word_timestamps,
-            request.voice_id,
+        speaker_finalization: SpeakerFinalizationContext {
+            attribution: speaker_turns,
+            embedder: voice_id_embedder,
+            plan: speaker_plan,
+            scope_by_segment: Vec::new(),
+            name_enrolled: request.voice_id,
             speaker_embeddings,
-        ),
+        },
         progress_backend: backend_class,
         progress_segmenter: segmenter_kind,
     })
@@ -6501,8 +6604,18 @@ fn run_auxiliary_stage_with_policy<T>(
         let attempt = crate::models::native_execution_services::run_execution_candidate_attempt(
             execution_services,
             candidate,
-            || operation(candidate),
+            || {
+                if crate::ggml_runtime::thread_job_cancel_requested() {
+                    return Err(BackendError::TranscriptionCanceled);
+                }
+                operation(candidate)
+            },
         );
+        if crate::ggml_runtime::thread_job_cancel_requested() {
+            return Err(PolicyResolvedAuxRuntimeError::Operation(
+                BackendError::TranscriptionCanceled,
+            ));
+        }
         match (attempt.result, attempt.candidate_failure) {
             (Ok(value), None) => return Ok(value),
             (Err(error), None) => {
@@ -6554,21 +6667,6 @@ fn execution_policy_error_to_backend(error: ExecutionPolicyError) -> BackendErro
             reason: format!("could not resolve an execution candidate: {other}"),
         },
     }
-}
-
-fn decode_logits_consumers_for_options(
-    adapter_id: &str,
-    options: &GgmlAsrExecutionOptions,
-) -> crate::ggml_runtime::GgmlDecodeLogitsConsumers {
-    crate::models::device_greedy_token::decode_logits_consumers_for_request(
-        adapter_id,
-        options
-            .phrase_bias
-            .as_ref()
-            .is_some_and(|bias| !bias.is_empty()),
-        options.word_timestamps,
-        crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_some(),
-    )
 }
 
 fn resolved_runtime_for_family_preference(
@@ -8308,6 +8406,53 @@ mod tests {
             required_auxiliary_stage_error(error),
             BackendError::TranscriptionCanceled
         ));
+    }
+
+    #[test]
+    fn canceled_auxiliary_admission_never_executes_or_retries_vad() {
+        use crate::device::execution_memory::{
+            DeviceMemorySnapshot, DomainReservationRequest, MemoryDomainKey,
+            MemoryObservationConfidence,
+        };
+        let services = native_execution_services_for_test();
+        let plan =
+            resolve_longform_vad_execution_plan(services.as_ref(), &ExecutionIntent::Auto).unwrap();
+        let broker = services.memory_broker();
+        let host = MemoryDomainKey::SystemMemory;
+        let baseline = broker.usage(&host);
+        let blocking = broker
+            .try_reserve_batch(vec![DomainReservationRequest {
+                domain: host.clone(),
+                snapshot: DeviceMemorySnapshot {
+                    free_bytes: 1 << 32,
+                    total_bytes: 1 << 33,
+                    confidence: MemoryObservationConfidence::DeviceSnapshot,
+                },
+                peak_bytes: 4096,
+                retained_bytes: 4096,
+                observed_peak_bytes: None,
+                requires_reconciliation: true,
+                resource_id: "blocking".into(),
+                cohort_id: None,
+            }])
+            .unwrap();
+        let control = Arc::new(crate::TranscriptionControl::new());
+        let _armed = control.arm_for_native_decode();
+        control.request_cancel();
+        let error = run_auxiliary_stage_with_policy::<()>(
+            services.as_ref(),
+            &plan,
+            "longform-vad",
+            longform_vad_activation_quote_for_test(),
+            |_| panic!("must not enter a canceled VAD operation"),
+        )
+        .expect_err("canceled reservation");
+        assert!(matches!(
+            required_auxiliary_stage_error(error),
+            BackendError::TranscriptionCanceled
+        ));
+        drop(blocking);
+        assert_eq!(broker.usage(&host), baseline);
     }
 
     #[test]
@@ -12915,33 +13060,127 @@ mod tests {
     fn capacity_gate_caps_by_slice_count_and_never_returns_zero() {
         // Plenty of memory: width is bounded only by the slice count.
         assert_eq!(
-            slice_pipeline_capped_width(4, 2, Some(64 << 30), 1 << 20, 0),
+            offline_capped_width(4, 2, Some(64 << 30), 1 << 20, 0),
             2,
             "cannot run more workers than there are slices"
         );
         // Tight memory: only one worker fits, and the gate floors at 1 (serial),
-        // never 0 -- it can only reduce concurrency, so it cannot OOM.
+        // never 0. Serial allocation is still subject to admission.
         assert_eq!(
-            slice_pipeline_capped_width(4, 8, Some(1_200 << 20), 1 << 30, 512 << 20),
+            offline_capped_width(4, 8, Some(1_200 << 20), 1 << 30, 512 << 20),
             1,
             "one worker's worth of head-room -> serial, never zero"
         );
         // Enough memory for exactly three workers.
         assert_eq!(
-            slice_pipeline_capped_width(4, 8, Some((3 << 30) + (512 << 20)), 1 << 30, 512 << 20),
+            offline_capped_width(4, 8, Some((3 << 30) + (512 << 20)), 1 << 30, 512 << 20),
             3
         );
-        // No memory probe: honor the explicit opt-in (serve-batch precedent).
-        assert_eq!(
-            slice_pipeline_capped_width(3, 8, None, 1 << 30, 512 << 20),
-            3
-        );
-        // A zero per-worker estimate cannot divide; fall back to the ceiling.
-        assert_eq!(slice_pipeline_capped_width(3, 8, Some(1 << 30), 0, 0), 3);
+        // An unavailable probe or invalid estimate cannot justify more workers.
+        assert_eq!(offline_capped_width(3, 8, None, 1 << 30, 512 << 20), 1);
+        assert_eq!(offline_capped_width(3, 8, Some(1 << 30), 0, 0), 1);
         // A width-1 request is always serial regardless of memory.
+        assert_eq!(offline_capped_width(1, 8, Some(64 << 30), 1 << 20, 0), 1);
+    }
+
+    #[test]
+    fn offline_window_matches_checkout_scope_device_and_placement() {
+        use crate::models::native_execution_services::install_native_execution_scope;
+        use crate::models::runtime_cache_coordinator::PackContentKey;
+        let dir = tempfile::tempdir().unwrap();
+        let pack = tiny_whisper_preflight(dir.path());
+        let services = native_execution_services_for_test();
+        let other = native_execution_services_for_test();
+        let first = policy_test_candidate(
+            ExecutionProvider::Vulkan,
+            "gpu0",
+            ExecutionPlacement::FullDevice,
+        );
+        let _ambient = install_native_execution_scope(other.scope_id());
+        let planned = offline_weight_key(&services, &pack, &first).unwrap();
+        let current = || PackContentKey::for_runtime_source(pack.runtime_source());
+        assert_ne!(planned.0, current());
+        assert_eq!(current().execution_scope_id, Some(other.scope_id()));
+        {
+            let _inside = install_native_execution_scope(services.scope_id());
+            assert_eq!(planned.0, current());
+            assert_ne!(planned.0, PackContentKey::new("other-content"));
+        }
+        for (id, placement) in [
+            ("gpu1", ExecutionPlacement::FullDevice),
+            ("gpu0", ExecutionPlacement::Hybrid),
+        ] {
+            let changed = policy_test_candidate(ExecutionProvider::Vulkan, id, placement);
+            assert_ne!(
+                planned,
+                offline_weight_key(&services, &pack, &changed).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn offline_windows_require_all_relevant_memory_domains() {
+        use ExecutionProvider::*;
+        for provider in [Cpu, Metal, Cuda, Vulkan, Hip] {
+            assert_eq!(offline_available_bytes(provider, None, Some(8)), None);
+            assert_eq!(offline_available_bytes(provider, Some(5), Some(7)), Some(5));
+            assert_eq!(offline_available_bytes(provider, Some(7), Some(5)), Some(5));
+        }
+        for provider in [Cpu, Metal] {
+            assert_eq!(offline_available_bytes(provider, Some(5), None), Some(5));
+        }
+        for provider in [Cuda, Vulkan, Hip, Accelerator, Unknown] {
+            assert_eq!(offline_available_bytes(provider, Some(5), None), None);
+        }
+    }
+
+    #[test]
+    fn offline_windows_respect_the_ownership_budget() {
+        let gib = 1_u64 << 30;
+        let headroom = OFFLINE_RESERVE_BYTES;
+        let joint = |resident| OfflineBatching::SharedDecoder { lanes: 8, resident };
+        for (mode, available, expected) in [
+            (OfflineBatching::Serial, 10 * gib, 1),
+            (OfflineBatching::Pooled, 2 * gib - 1, 1),
+            (OfflineBatching::Pooled, 2 * gib, 2),
+            (OfflineBatching::Pooled, 10 * gib, 8),
+            (OfflineBatching::CapacityKeyed, 10 * gib, 8),
+            (joint(false), 0, 1),
+            (joint(false), 2 * gib, 4),
+            (joint(false), 3 * gib, 8),
+            (joint(true), 0, 1),
+            (joint(true), 2 * gib, 8),
+        ] {
+            assert_eq!(
+                bounded_offline_window(mode, 8, gib, Some(available + headroom)),
+                expected,
+                "{mode:?}, {available} usable bytes"
+            );
+        }
         assert_eq!(
-            slice_pipeline_capped_width(1, 8, Some(64 << 30), 1 << 20, 0),
+            bounded_offline_window(OfflineBatching::Pooled, 8, u64::MAX, Some(0)),
             1
+        );
+        assert_eq!(
+            bounded_offline_window(joint(false), 2, u64::MAX, Some(u64::MAX)),
+            1
+        );
+        for mode in [
+            OfflineBatching::Pooled,
+            OfflineBatching::CapacityKeyed,
+            joint(true),
+        ] {
+            for count in [9, 17, 99] {
+                assert_eq!(
+                    bounded_offline_window(mode, count, gib, Some(u64::MAX)),
+                    crate::NativeBackendBatch::MAX_FILES
+                );
+            }
+        }
+        assert_eq!(bounded_offline_window(joint(true), 8, gib, None), 1);
+        assert_eq!(
+            bounded_offline_window(OfflineBatching::Pooled, 8, 1, Some(gib)),
+            2
         );
     }
 
@@ -12974,13 +13213,13 @@ mod tests {
         // Default is serial so longform peak RSS stays at one decoder+KV.
         // Concurrent width is opt-in via OPENASR_SLICE_PIPELINE_WIDTH.
         assert_eq!(
-            slice_pipeline_requested_width(LongformPromptCarryMode::Disabled),
+            slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
             1,
             "carry-disabled run defaults to serial"
         );
         assert_eq!(
-            slice_pipeline_capped_width(
-                slice_pipeline_requested_width(LongformPromptCarryMode::Disabled),
+            offline_capped_width(
+                slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
                 8,
                 Some(64 << 30),
                 1 << 20,
@@ -12989,8 +13228,8 @@ mod tests {
             1,
         );
         assert_eq!(
-            slice_pipeline_capped_width(
-                slice_pipeline_requested_width(LongformPromptCarryMode::Disabled),
+            offline_capped_width(
+                slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
                 8,
                 Some(1_200 << 20),
                 1 << 30,
@@ -13001,15 +13240,35 @@ mod tests {
         // Carry active: the concurrent path would drop the carry, so the
         // default stays on the byte-identical serial + prompt-carry path.
         assert_eq!(
-            slice_pipeline_requested_width(LongformPromptCarryMode::Text),
+            slice_pipeline_requested_width(LongformPromptCarryMode::Text, None),
             1,
             "text-carry run defaults to serial"
         );
         assert_eq!(
-            slice_pipeline_requested_width(LongformPromptCarryMode::TokenHistory),
+            slice_pipeline_requested_width(LongformPromptCarryMode::TokenHistory, None),
             1,
             "token-history-carry run defaults to serial"
         );
+    }
+
+    #[test]
+    fn file_worker_never_nests_a_slice_pipeline() {
+        use crate::models::native_execution_services::{
+            current_file_batch_width, install_activation_reservation_context,
+        };
+        assert_eq!(current_file_batch_width(), None);
+        let guard = install_activation_reservation_context(Some(
+            crate::ActivationReservationContext::files(8),
+        ));
+        assert_eq!(current_file_batch_width(), Some(8));
+        for mode in [
+            LongformPromptCarryMode::Disabled,
+            LongformPromptCarryMode::Text,
+        ] {
+            assert_eq!(slice_pipeline_requested_width(mode, Some(8)), 1);
+        }
+        drop(guard);
+        assert_eq!(current_file_batch_width(), None);
     }
 
     #[test]
@@ -13029,7 +13288,11 @@ mod tests {
                 LongformPromptCarryMode::TokenHistory,
             ] {
                 assert_eq!(
-                    slice_pipeline_requested_width(carry_mode),
+                    slice_pipeline_requested_width(carry_mode, Some(8)),
+                    value.parse::<usize>().unwrap().clamp(1, 8),
+                );
+                assert_eq!(
+                    slice_pipeline_requested_width(carry_mode, None),
                     expected,
                     "OPENASR_SLICE_PIPELINE_WIDTH={value} carry={carry_mode:?}"
                 );
@@ -13041,11 +13304,11 @@ mod tests {
             std::env::set_var("OPENASR_SLICE_PIPELINE_WIDTH", "junk");
         }
         assert_eq!(
-            slice_pipeline_requested_width(LongformPromptCarryMode::Disabled),
+            slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
             1,
         );
         assert_eq!(
-            slice_pipeline_requested_width(LongformPromptCarryMode::TokenHistory),
+            slice_pipeline_requested_width(LongformPromptCarryMode::TokenHistory, None),
             1,
         );
         unsafe {

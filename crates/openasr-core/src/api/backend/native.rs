@@ -75,17 +75,134 @@ pub struct NativeBackend {
     execution_services: Arc<NativeExecutionServices>,
 }
 
-/// Command-scoped proof cache for serial native batch transcription.
+/// Command-scoped proof cache for native batch transcription.
 ///
 /// This is intentionally owned by a caller's one batch command, rather than a
 /// process-wide cache. The proof is reused only while the canonical local path
 /// still resolves to the same strong file generation.
 #[derive(Debug, Default)]
 pub struct NativeBackendBatch {
+    proof: FilePackProof,
+    last_file_window: usize,
+}
+
+#[derive(Debug, Default)]
+struct FilePackProof {
     verified_pack: Option<Arc<crate::models::pack_verifier::VerifiedPack>>,
 }
 
+type VerifiedFile = (
+    TranscriptionRequest,
+    Arc<crate::models::pack_verifier::VerifiedPack>,
+);
+
+// Sizing one resident decoder is independent of whether its requests may
+// overlap. In particular, subtitles and explicit segmentation stay serial.
+fn offline_file_request(request: &TranscriptionRequest) -> bool {
+    request.source == crate::RequestSource::CliTranscribe
+        && request.serve_batch_max_native_sessions.is_none()
+        && request.adapter_path.is_none()
+        && request.phrase_bias.is_none()
+        && request.prompt.is_none()
+}
+
+fn plain_file_request(request: &TranscriptionRequest) -> bool {
+    offline_file_request(request)
+        && !request.word_timestamps_refine
+        && request.longform.is_none()
+        && !request.word_timestamps
+        && !request.needs_subtitle_export
+        && !request.voice_id
+        && !request.anonymous_diarize
+        && !request.return_speaker_embeddings
+        && request.diarize_speakers.is_none()
+        && request.timeline_precision == crate::subtitle::TimelinePrecisionPolicy::Auto
+}
+
+fn same_file_command(items: &mut [TranscriptionRequest]) -> bool {
+    if items.len() < 2 {
+        return false;
+    }
+    // Public contexts and their controls can both be cloned. Only new
+    // detached contexts wholly transferred into this call are eligible.
+    if !items.iter_mut().all(|request| {
+        Arc::get_mut(&mut request.execution_context)
+            .is_some_and(crate::RequestExecutionContext::is_unobserved_offline)
+    }) {
+        return false;
+    }
+    let first = &items[0];
+    items.iter().all(|request| {
+        plain_file_request(request)
+            && request.model_pack_path == first.model_pack_path
+            && request.execution_context.file_preference == first.execution_context.file_preference
+            && request.model_id == first.model_id
+            && request.language == first.language
+            && request.task == first.task
+            && request.inference_threads == first.inference_threads
+            && request.punctuate == first.punctuate
+            && request.execution_target == first.execution_target
+    })
+}
+
 impl NativeBackendBatch {
+    /// Largest admitted file window in the most recent iterator. This is a
+    /// dispatch count. Executors may still split decoder work into smaller groups.
+    pub fn last_file_window(&self) -> usize {
+        self.last_file_window
+    }
+
+    /// Maximum number of independent files accepted in one parallel window.
+    pub const MAX_FILES: usize = 8;
+
+    /// Upper bound on one short clip in a shared file window.
+    pub const MAX_CLIP_SECONDS: f64 = crate::arch::DEFAULT_ENCODER_CHUNK_SECONDS as f64;
+
+    // The caller's duration is only a prefetch hint. Before sharing a
+    // decoder, pin the exact PCM the worker will use. A missing duration or
+    // a long file stays on its own request path. Never re-open a checked WAV.
+    fn pin_short_clip(request: &mut TranscriptionRequest) -> Result<(), BackendError> {
+        if request.prepared_samples.is_none()
+            && crate::audio::probe_wav_duration(&request.input_path)
+                .is_some_and(|s| s > 0.0 && s <= Self::MAX_CLIP_SECONDS)
+        {
+            request.prepared_samples = Some(
+                native_transcribe::resolve_prepared_audio_samples(&request.input_path, None)
+                    .map_err(|error| BackendError::NativeUnsupportedInputFormat {
+                        reason: error.to_string(),
+                    })?
+                    .shared_backing(),
+            );
+        }
+        Ok(())
+    }
+
+    fn is_short_clip(request: &TranscriptionRequest) -> bool {
+        request
+            .prepared_samples
+            .as_ref()
+            .is_some_and(|samples| Self::short_sample_count(samples.len()))
+    }
+
+    pub(super) fn short_sample_count(count: usize) -> bool {
+        (1..=(Self::MAX_CLIP_SECONDS * 16_000.0) as usize).contains(&count)
+    }
+}
+
+impl FilePackProof {
+    fn verify_item(
+        &mut self,
+        mut request: TranscriptionRequest,
+    ) -> Result<VerifiedFile, BackendError> {
+        let path = request
+            .model_pack_path
+            .as_deref()
+            .ok_or(BackendError::NativeModelPackPathRequired)?;
+        let (canonical_path, verified_pack) = self.verified_pack_for_path(path)?;
+        request.model_pack_path = Some(canonical_path);
+        Ok((request, verified_pack))
+    }
+
     fn verified_pack_for_path(
         &mut self,
         model_pack_path: &Path,
@@ -147,20 +264,131 @@ impl NativeBackend {
     pub fn transcribe_batch_item(
         &self,
         batch: &mut NativeBackendBatch,
-        mut request: TranscriptionRequest,
+        request: TranscriptionRequest,
     ) -> Result<Transcription, BackendError> {
-        let model_pack_path = request
-            .model_pack_path
-            .as_deref()
-            .ok_or(BackendError::NativeModelPackPathRequired)?;
-        let (canonical_path, verified_pack) = batch.verified_pack_for_path(model_pack_path)?;
-        request.model_pack_path = Some(canonical_path);
-        native_transcribe::run_native_transcription_with_verified_pack(
+        self.run_verified_file(batch.proof.verify_item(request)?)
+    }
+
+    /// Run short clips from one CLI command in bounded windows. The limit
+    /// applies to each window, including when a caller supplies a longer list.
+    /// Each request is verified once. Incompatible items run serially. Results
+    /// arrive in input order. Dropping the iterator never starts another
+    /// group, though the current group may already have completed.
+    pub fn transcribe_batch_items<'a>(
+        &'a self,
+        batch: &'a mut NativeBackendBatch,
+        mut requests: Vec<TranscriptionRequest>,
+    ) -> impl Iterator<Item = Result<Transcription, BackendError>> + 'a {
+        let NativeBackendBatch {
+            proof,
+            last_file_window,
+        } = batch;
+        *last_file_window = usize::from(!requests.is_empty());
+        let compatible = same_file_command(&mut requests);
+        let mut inputs = requests
+            .into_iter()
+            .map(move |item| {
+                let (mut request, pack) = proof.verify_item(item)?;
+                if compatible {
+                    NativeBackendBatch::pin_short_clip(&mut request)?;
+                }
+                Ok::<_, BackendError>((request, pack))
+            })
+            .peekable();
+        let mut ready = std::collections::VecDeque::new();
+        std::iter::from_fn(move || {
+            if let Some(result) = ready.pop_front() {
+                return Some(result);
+            }
+            let first = match inputs.next()? {
+                Ok(item) => item,
+                Err(error) => return Some(Err(error)),
+            };
+            let remaining = inputs.len();
+            if !compatible || remaining == 0 || !NativeBackendBatch::is_short_clip(&first.0) {
+                return Some(self.run_verified_file(first));
+            }
+            let width = native_transcribe::file_batch_width(
+                &self.execution_services,
+                &first.0,
+                &first.1,
+                remaining + 1,
+            )
+            .unwrap_or(1);
+            if width <= 1 {
+                return Some(self.run_verified_file(first));
+            }
+            // A changed path may fail verification or resolve to a different
+            // open generation. Keep that result for its own turn in the queue.
+            let mut files = vec![first];
+            while files.len() < width
+                && inputs.peek().is_some_and(|item| {
+                    item.as_ref().is_ok_and(|(req, pack)| {
+                        Arc::ptr_eq(&files[0].1, pack) && NativeBackendBatch::is_short_clip(req)
+                    })
+                })
+            {
+                if let Some(Ok(item)) = inputs.next() {
+                    files.push(item);
+                }
+            }
+            if files.len() == 1 {
+                return Some(self.run_verified_file(files.remove(0)));
+            }
+            let command = Arc::clone(&files[0].0.execution_context);
+            for (request, _) in &mut files[1..] {
+                request.execution_context = Arc::clone(&command);
+            }
+            *last_file_window = files.len().max(*last_file_window);
+            ready = self.run_file_window(files);
+            ready.pop_front()
+        })
+    }
+
+    fn run_verified_file(
+        &self,
+        (request, pack): VerifiedFile,
+    ) -> Result<Transcription, BackendError> {
+        native_transcribe::run_native_transcription_with_input(
             request,
-            Arc::clone(&self.execution_services),
+            &self.execution_services,
             None,
-            verified_pack,
+            native_transcribe::NativeRuntimePackInput::BatchFile(pack),
         )
+    }
+
+    fn run_file_window(
+        &self,
+        files: Vec<VerifiedFile>,
+    ) -> std::collections::VecDeque<Result<Transcription, BackendError>> {
+        use crate::models::native_execution_services::install_activation_reservation_context;
+        let group = crate::ActivationReservationContext::files(files.len());
+        crate::stage_timing::log_detail_event(
+            "native_transcribe",
+            format_args!("stage=file_window files={}", files.len()),
+        );
+        std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(files.len());
+            for file in files {
+                workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _guard = install_activation_reservation_context(Some(group));
+                    self.run_verified_file(file)
+                }));
+            }
+            workers
+                .into_iter()
+                .map(|worker| {
+                    let handle = worker.map_err(|error| BackendError::NativeFailClosed {
+                        reason: format!("could not start native file worker: {error}"),
+                    })?;
+                    handle.join().unwrap_or_else(|_| {
+                        Err(BackendError::NativeFailClosed {
+                            reason: "native file worker stopped before returning a result".into(),
+                        })
+                    })
+                })
+                .collect()
+        })
     }
 }
 
@@ -1979,6 +2207,100 @@ fn native_runtime_adapter_segments_speakers_in_decoder(
     adapter.is_some_and(|adapter| adapter.capabilities().supports_in_decoder_speakers)
 }
 
+// Exercise real-pack fixtures through production verification, reservation,
+// and decoder planning. Keep file I/O and verification outside the timer.
+#[cfg(test)]
+impl NativeBackend {
+    pub(crate) fn for_pack_test() -> Self {
+        use crate::models::native_execution_services::test_native_execution_services_with_receipts;
+        use crate::models::runtime_receipts::RuntimeReceiptCollector;
+        // A single MiMo JFK pass emits over 17k events. Give this test
+        // recorder space for the entire pass without changing production.
+        Self::new(test_native_execution_services_with_receipts(|scope| {
+            RuntimeReceiptCollector::new_for_test(scope, 32_768).expect("real-pack receipt window")
+        }))
+    }
+
+    pub(crate) fn transcribe_pack_fixture(
+        &self,
+        pack_path: PathBuf,
+        architecture: &str,
+        wav_path: PathBuf,
+        backend: GgmlAsrBackendPreference,
+    ) -> (String, std::time::Duration, f32) {
+        use crate::models::pack_verifier::{PackCandidate, PackVerifier};
+
+        let pack = PackVerifier
+            .verify_candidate(PackCandidate::new(&pack_path))
+            .expect("verify real test pack");
+        assert_eq!(pack.model_architecture(), architecture);
+        let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
+            &wav_path,
+            "transcription fixture",
+            "transcription fixture",
+        )
+        .expect("load wav fixture");
+        let seconds = samples.len() as f32 / 16_000.0;
+        let target = match backend {
+            GgmlAsrBackendPreference::CpuOnly => ExecutionTarget::Cpu,
+            GgmlAsrBackendPreference::Accelerated => ExecutionTarget::Accelerated,
+            GgmlAsrBackendPreference::Auto => ExecutionTarget::Auto,
+        };
+        let request = TranscriptionRequest::new(wav_path, crate::NATIVE_RUNTIME_MODEL_ID_AUTO)
+            .with_model_pack_path(Some(pack_path))
+            .with_prepared_samples(Some(Arc::new(samples)))
+            .with_execution_target(Some(target));
+        // Scope events like a receipt-enabled request. Keep live owners across
+        // calls without requiring the bounded ring to hold both decodes.
+        self.execution_services
+            .runtime_receipts()
+            .begin_request_event_window();
+        let started_at = std::time::Instant::now();
+        let result = native_transcribe::run_native_transcription_with_verified_pack(
+            request,
+            Arc::clone(&self.execution_services),
+            None,
+            Arc::new(pack),
+        )
+        .expect("transcribe real pack");
+        (result.text, started_at.elapsed(), seconds)
+    }
+
+    pub(crate) fn assert_fixture_actor_reused(
+        &self,
+        worker: &str,
+        first: &crate::models::runtime_receipts::RuntimeReceiptSnapshot,
+    ) {
+        use crate::models::runtime_receipts::RuntimeReceiptEvent;
+        let second = self.execution_services.runtime_receipts().snapshot();
+        assert!(
+            first.completeness.complete && second.completeness.complete,
+            "incomplete request receipts: {:?}, {:?}",
+            first.completeness,
+            second.completeness
+        );
+        assert_eq!(first.scope_id, second.scope_id);
+        let actor = self
+            .execution_services
+            .runtime_receipts()
+            .owner_descriptor("pinned-runtime-actor", None, Some(worker), None)
+            .expect("actor identity");
+        let mut owners = first.live_owners.iter().filter(|owner| {
+            owner.descriptor.component == actor.component && owner.descriptor.source == actor.source
+        });
+        let owner = owners
+            .next()
+            .unwrap_or_else(|| panic!("missing live {worker}"));
+        assert!(owners.next().is_none(), "ambiguous live {worker}");
+        assert!(
+            second.events.iter().any(|event| {
+                matches!(event, RuntimeReceiptEvent::OwnerReused { owner_id, .. } if *owner_id == owner.id)
+            }) && second.live_owners.iter().any(|live| live.id == owner.id),
+            "second transcription must reuse the original {worker}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3507,6 +3829,131 @@ mod tests {
         ));
     }
 
+    fn file_request(path: &str) -> TranscriptionRequest {
+        TranscriptionRequest::new(path, "model").with_source(crate::RequestSource::CliTranscribe)
+    }
+
+    #[test]
+    fn file_window_keeps_serial_output_stages_eligible_for_stable_capacity() {
+        let mut custom = file_request("a");
+        custom.longform = Some(crate::LongFormOptions::default());
+        for item in [
+            custom,
+            file_request("a").with_needs_subtitle_export(true),
+            file_request("a").with_voice_id(true),
+        ] {
+            assert!(offline_file_request(&item));
+            assert!(!plain_file_request(&item));
+        }
+        let mut serving = file_request("b");
+        serving.serve_batch_max_native_sessions = Some(1);
+        assert!(!offline_file_request(&serving));
+        for source in [
+            crate::RequestSource::ServerTranscribe,
+            crate::RequestSource::CliLive,
+            crate::RequestSource::ServerRealtime,
+        ] {
+            assert!(!offline_file_request(
+                &file_request("a").with_source(source)
+            ));
+        }
+    }
+
+    #[test]
+    fn file_window_requires_owned_compatible_requests() {
+        assert!(same_file_command(&mut [
+            file_request("a"),
+            file_request("b")
+        ]));
+        assert!(!same_file_command(&mut []));
+        assert!(!same_file_command(&mut [file_request("a")]));
+        let mut many = (0..=NativeBackendBatch::MAX_FILES)
+            .map(|_| file_request("file"))
+            .collect::<Vec<_>>();
+        assert!(same_file_command(&mut many));
+        many.extend((0..NativeBackendBatch::MAX_FILES).map(|_| file_request("tail")));
+        assert!(same_file_command(&mut many));
+        // A control on the last request still prevents sharing earlier ones.
+        many.last()
+            .unwrap()
+            .execution_context
+            .control
+            .request_cancel();
+        assert!(!same_file_command(&mut many));
+        let mut prompt = file_request("b");
+        prompt.prompt = Some("initial context".into());
+        let mut different = file_request("b");
+        different.model_id = "different".into();
+        let mut subtitle = file_request("b");
+        subtitle.needs_subtitle_export = true;
+        let controlled = file_request("b").with_execution_context(Arc::new(
+            crate::RequestExecutionContext::new(None, Arc::new(crate::TranscriptionControl::new())),
+        ));
+        let foreign = file_request("b");
+        let _retained_context = Arc::clone(&foreign.execution_context);
+        let shared = file_request("b");
+        let _retained_control = Arc::clone(&shared.execution_context.control);
+        let paused = file_request("b");
+        paused.execution_context.control.request_pause();
+        for request in [
+            foreign, shared, controlled, paused, prompt, different, subtitle,
+        ] {
+            assert!(!same_file_command(&mut [file_request("a"), request]));
+        }
+    }
+
+    #[test]
+    fn file_window_checks_normalized_pcm_and_pins_the_bytes_it_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("clip.wav");
+        let mut clip = file_request(path.to_str().unwrap());
+        NativeBackendBatch::pin_short_clip(&mut clip).unwrap();
+        assert!(!NativeBackendBatch::is_short_clip(&clip));
+        let limit = (NativeBackendBatch::MAX_CLIP_SECONDS * 16_000.0) as usize;
+        for (samples, eligible) in [(0, false), (1, true), (limit, true), (limit + 1, false)] {
+            clip.prepared_samples = Some(Arc::new(vec![0.0; samples]));
+            assert_eq!(NativeBackendBatch::is_short_clip(&clip), eligible);
+        }
+        write_mono_pcm16_wav(&path, 16_000, limit as u32 + 1);
+        clip.prepared_samples = None;
+        NativeBackendBatch::pin_short_clip(&mut clip).unwrap();
+        assert!(!NativeBackendBatch::is_short_clip(&clip));
+        write_mono_pcm16_wav(&path, 16_000, 3_200);
+        clip.prepared_samples = None;
+        NativeBackendBatch::pin_short_clip(&mut clip).unwrap();
+        let pinned = clip.prepared_samples.clone().unwrap();
+        assert!(NativeBackendBatch::is_short_clip(&clip));
+        std::fs::write(&path, b"replaced after validation").unwrap();
+        NativeBackendBatch::pin_short_clip(&mut clip).unwrap();
+        assert!(Arc::ptr_eq(
+            &pinned,
+            clip.prepared_samples.as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn file_window_does_not_probe_later_packs_after_a_serial_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let pack = temp.path().join("later.oasr");
+        write_tiny_gguf_runtime_source(
+            &pack,
+            &TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready("later"),
+        )
+        .unwrap();
+        let backend = native_backend_for_test();
+        let mut batch = NativeBackendBatch::default();
+        let first = TranscriptionRequest::new("first.wav", "model")
+            .with_source(crate::RequestSource::CliTranscribe);
+        let later = first.clone().with_model_pack_path(Some(pack));
+        let mut results = backend.transcribe_batch_items(&mut batch, vec![first, later]);
+        assert!(matches!(
+            results.next(),
+            Some(Err(BackendError::NativeModelPackPathRequired))
+        ));
+        drop(results);
+        assert!(batch.proof.verified_pack.is_none());
+    }
+
     #[test]
     fn batch_pack_cache_reverifies_changed_generation_and_keeps_last_valid_proof() {
         let temp = tempfile::tempdir().unwrap();
@@ -3516,7 +3963,7 @@ mod tests {
             &TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready("batch-initial"),
         )
         .unwrap();
-        let mut batch = NativeBackendBatch::default();
+        let mut batch = NativeBackendBatch::default().proof;
         let (_, first) = batch.verified_pack_for_path(&pack_path).unwrap();
         let first_content_id = first.content_id().to_string();
 

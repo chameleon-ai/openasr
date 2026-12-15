@@ -747,8 +747,9 @@ where
                     .map(|descriptor| (descriptor, current_execution_cache_attempt_id()))
             });
         let mapper = &map_actor_error;
-        self.pool.checkout_or_try_build(
+        let checkout = self.pool.checkout_or_try_build(
             key,
+            crate::ggml_runtime::thread_job_cancel_flag().as_deref(),
             quote,
             move |allocation_quote| {
                 PinnedRuntimeActor::spawn_with_receipt(worker_name, receipt, move || {
@@ -760,7 +761,21 @@ where
                 })
             },
             |reason| mapper(PinnedRuntimeActorError::PoolFailure { reason }),
-        )
+        )?;
+        // The dedicated worker lives exactly as long as its actor. This
+        // covers runtimes that manage weights outside the ggml pack loader.
+        crate::stage_timing::log_detail_event(
+            "native_runtime",
+            format_args!(
+                "stage=actor_checkout worker={worker_name} thread={:?}",
+                checkout.inner.worker_thread_id
+            ),
+        );
+        Ok(checkout)
+    }
+
+    pub(crate) fn has_idle(&self, key: &K) -> bool {
+        self.pool.has_idle(key)
     }
 
     pub(crate) fn clear(&self) {
@@ -969,11 +984,15 @@ mod tests {
     struct ThreadPinnedRuntime {
         value: Rc<Cell<usize>>,
         drops: Arc<AtomicUsize>,
+        notify_drop: Option<mpsc::SyncSender<()>>,
     }
 
     impl Drop for ThreadPinnedRuntime {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = self.notify_drop.take() {
+                let _ = tx.send(());
+            }
         }
     }
 
@@ -986,6 +1005,7 @@ mod tests {
             ThreadPinnedRuntime {
                 value: Rc::new(Cell::new(value)),
                 drops,
+                notify_drop: None,
             },
             bytes,
         )
@@ -1371,20 +1391,24 @@ mod tests {
                 |error| error.to_string(),
             )
             .unwrap();
+        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
         let error = actor
-            .call_mut::<(), _>(|_| panic!("operation boom"))
+            .call_mut::<(), _>(move |runtime| {
+                runtime.notify_drop = Some(dropped_tx);
+                panic!("operation boom")
+            })
             .expect_err("panic is converted to a typed actor failure");
         assert!(matches!(
             error,
             PinnedRuntimeActorError::OperationPanicked { ref message }
                 if message.contains("operation boom")
         ));
-        for _ in 0..100 {
-            if drops.load(Ordering::SeqCst) == 1 {
-                break;
-            }
-            thread::yield_now();
-        }
+        // Poisoning precedes the reply, but the worker drops the owner
+        // only after the failed job returns to its command loop.
+        assert!(!actor.is_alive());
+        dropped_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the poisoned runtime must be dropped without another command");
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert!(matches!(
             actor.call_mut(|_| ()),

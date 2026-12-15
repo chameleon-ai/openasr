@@ -50,7 +50,7 @@ uploads only detached signatures, and re-downloads every pair for production-roo
 verification. A failure at any point leaves qualification incomplete; it never
 publishes a catalog entry or activates a provider.
 
-The signer, the formal Actions upload path, and the final `draft -> published`
+The signer, the CDN sync, the formal Actions upload path, and the `draft -> published`
 transition acquire the same atomic draft-release asset lock before reading,
 replacing, or publishing manifests/signatures. Lock ownership is nonce-bound,
 and release completeness rejects a stale lock, so a local signing run cannot

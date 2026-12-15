@@ -115,6 +115,7 @@ pub(crate) struct TranscribeCommandOptions<'a> {
     pub(crate) adapter: Option<&'a Path>,
     pub(crate) output: Option<&'a Path>,
     pub(crate) continue_on_error: bool,
+    pub(crate) jobs: Option<u8>,
     pub(crate) benchmark: bool,
     pub(crate) longform: NativeLongFormCliOptions,
     pub(crate) phrase_bias: PhraseBiasCliOptions,
@@ -138,6 +139,9 @@ pub(crate) struct BenchSuiteCommandOptions<'a> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct BatchRunContext<'a> {
+    pub(crate) preference:
+        Option<std::sync::Arc<openasr_core::device::execution_policy::FileExecutionPreference>>,
+    pub(crate) punctuate: bool,
     pub(crate) output_dir: &'a Path,
     pub(crate) formats: &'a [ResponseFormat],
     pub(crate) model_id: &'a str,
@@ -272,6 +276,8 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Recommend a local model, device and file count without downloading.
+    Recommend(crate::recommend_cli::Options),
     /// Search the model catalog for models you can pull.
     Search {
         /// Optional name or family filter.
@@ -548,6 +554,10 @@ pub(crate) enum Command {
         /// at the end instead of stopping at the first failure.
         #[arg(long)]
         continue_on_error: bool,
+        /// Maximum number of files to run together on a compatible native
+        /// executor. Use 1 for serial execution. Requires multiple inputs.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=openasr_core::NativeBackendBatch::MAX_FILES as i64))]
+        jobs: Option<u8>,
         /// Print run timing (elapsed, audio duration, real-time factor) instead
         /// of the transcript. Single input only.
         #[arg(long)]

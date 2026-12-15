@@ -325,7 +325,8 @@ pub(crate) const GGML_TYPE_IQ4_NL: c_int = 20;
 pub(crate) const GGML_TYPE_F8_E4M3: c_int = 43;
 pub(crate) const GGML_TYPE_COUNT: c_int = 44;
 
-const _: () = assert!(GGML_TYPE_Q2_0 < GGML_TYPE_COUNT);
+const _: () = assert!(GGML_TYPE_Q2_0 < GGML_TYPE_F8_E4M3);
+const _: () = assert!(GGML_TYPE_F8_E4M3 < GGML_TYPE_COUNT);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InvalidGgmlType {
@@ -1053,7 +1054,6 @@ unsafe extern "C" {
     pub(crate) fn ggml_graph_n_nodes(cgraph: GgmlCgraphRaw) -> c_int;
     pub(crate) fn ggml_graph_node(cgraph: GgmlCgraphRaw, index: c_int) -> GgmlTensorRaw;
     pub(crate) fn ggml_set_input(tensor: GgmlTensorRaw);
-    pub(crate) fn ggml_set_output(tensor: GgmlTensorRaw);
     // Sizing helpers for no_alloc metadata contexts. `ggml_tensor_overhead`
     // returns the per-tensor bookkeeping cost (ggml_object + ggml_tensor) and
     // `ggml_graph_overhead_custom` the bytes a cgraph of `size` nodes consumes

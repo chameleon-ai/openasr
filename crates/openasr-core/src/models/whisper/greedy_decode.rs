@@ -1,12 +1,10 @@
-use thiserror::Error;
-
 use crate::PhraseBiasConfig;
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, BuiltinSeq2SeqDecodePolicyTokenSource,
     run_builtin_seq2seq_decode_policy,
 };
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,21 +76,18 @@ pub(crate) fn run_whisper_greedy_decode_loop(
     token_source: &dyn BuiltinSeq2SeqDecodePolicyTokenSource,
     phrase_bias: Option<&PhraseBiasConfig>,
     step_executor: &mut dyn Seq2SeqGreedyDecodeStepExecutor,
-    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, WhisperGreedyDecodeError>,
+    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
     control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<&crate::api::backend::UnstableDecodeTextObserver>,
-) -> Result<WhisperGreedyDecodeResult, WhisperGreedyDecodeError> {
-    let shared = run_builtin_seq2seq_decode_policy(
+) -> Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError> {
+    run_builtin_seq2seq_decode_policy(
         crate::WHISPER_DECODE_POLICY_ID,
         config,
         token_source,
         phrase_bias,
         step_executor,
         decode_text_token_ids,
-        map_whisper_error_to_shared,
-        map_shared_error,
-        map_registry_error,
         control,
         decode_work_progress,
         unstable_decode_text,
@@ -106,116 +101,8 @@ pub(crate) fn run_whisper_greedy_decode_loop(
     })
 }
 
-fn map_whisper_error_to_shared(error: WhisperGreedyDecodeError) -> Seq2SeqGreedyDecodeError {
-    match error {
-        WhisperGreedyDecodeError::EmptyInitialPrompt => {
-            Seq2SeqGreedyDecodeError::EmptyInitialPrompt
-        }
-        WhisperGreedyDecodeError::EmptyVocab => Seq2SeqGreedyDecodeError::EmptyVocab,
-        WhisperGreedyDecodeError::EmptyMaxGeneratedTokens => {
-            Seq2SeqGreedyDecodeError::EmptyMaxGeneratedTokens
-        }
-        WhisperGreedyDecodeError::EmptyStepLogits { step_index } => {
-            Seq2SeqGreedyDecodeError::EmptyStepLogits { step_index }
-        }
-        WhisperGreedyDecodeError::StepLogitsVocabMismatch {
-            step_index,
-            got,
-            expected,
-        } => Seq2SeqGreedyDecodeError::StepLogitsVocabMismatch {
-            step_index,
-            got,
-            expected,
-        },
-        WhisperGreedyDecodeError::NonFiniteStepLogits { step_index } => {
-            Seq2SeqGreedyDecodeError::NonFiniteStepLogits { step_index }
-        }
-        WhisperGreedyDecodeError::SelectedTokenOutOfVocab {
-            step_index,
-            token_id,
-            vocab_size,
-        } => Seq2SeqGreedyDecodeError::SelectedTokenOutOfVocab {
-            step_index,
-            token_id,
-            vocab_size,
-        },
-        WhisperGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            generated_tokens,
-            generated_probabilities,
-        } => Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            generated_tokens,
-            generated_probabilities,
-        },
-        WhisperGreedyDecodeError::DecoderStepFailed { reason } => {
-            Seq2SeqGreedyDecodeError::DecoderStepFailed { reason }
-        }
-        WhisperGreedyDecodeError::TokenizerDecodeFailed { reason } => {
-            Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { reason }
-        }
-        WhisperGreedyDecodeError::Canceled => Seq2SeqGreedyDecodeError::Canceled,
-    }
-}
-
-fn map_shared_error(error: Seq2SeqGreedyDecodeError) -> WhisperGreedyDecodeError {
-    match error {
-        Seq2SeqGreedyDecodeError::EmptyInitialPrompt => {
-            WhisperGreedyDecodeError::EmptyInitialPrompt
-        }
-        Seq2SeqGreedyDecodeError::EmptyVocab => WhisperGreedyDecodeError::EmptyVocab,
-        Seq2SeqGreedyDecodeError::EmptyMaxGeneratedTokens => {
-            WhisperGreedyDecodeError::EmptyMaxGeneratedTokens
-        }
-        Seq2SeqGreedyDecodeError::EmptyStepLogits { step_index } => {
-            WhisperGreedyDecodeError::EmptyStepLogits { step_index }
-        }
-        Seq2SeqGreedyDecodeError::StepLogitsVocabMismatch {
-            step_index,
-            got,
-            expected,
-        } => WhisperGreedyDecodeError::StepLogitsVocabMismatch {
-            step_index,
-            got,
-            expected,
-        },
-        Seq2SeqGreedyDecodeError::NonFiniteStepLogits { step_index } => {
-            WhisperGreedyDecodeError::NonFiniteStepLogits { step_index }
-        }
-        Seq2SeqGreedyDecodeError::SelectedTokenOutOfVocab {
-            step_index,
-            token_id,
-            vocab_size,
-        } => WhisperGreedyDecodeError::SelectedTokenOutOfVocab {
-            step_index,
-            token_id,
-            vocab_size,
-        },
-        Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            generated_tokens,
-            generated_probabilities,
-        } => WhisperGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            generated_tokens,
-            generated_probabilities,
-        },
-        Seq2SeqGreedyDecodeError::DecoderStepFailed { reason } => {
-            WhisperGreedyDecodeError::DecoderStepFailed { reason }
-        }
-        Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { reason } => {
-            WhisperGreedyDecodeError::TokenizerDecodeFailed { reason }
-        }
-        Seq2SeqGreedyDecodeError::Canceled => WhisperGreedyDecodeError::Canceled,
-    }
-}
-
-fn map_registry_error(
-    error: crate::models::decode_policy_component_registry::BuiltinDecodePolicyComponentRegistryError,
-) -> WhisperGreedyDecodeError {
-    WhisperGreedyDecodeError::DecoderStepFailed {
-        reason: error.to_string(),
-    }
+pub(super) fn greedy_decode_message(error: &Seq2SeqGreedyDecodeError) -> String {
+    error.display_for("whisper").to_string()
 }
 
 #[cfg(test)]
@@ -225,6 +112,7 @@ mod tests {
     use super::*;
     use crate::models::seq2seq_greedy_decode::{
         Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
+        Seq2SeqGreedyDecodeStopReason,
     };
 
     struct SyntheticStepExecutor {
@@ -294,6 +182,17 @@ mod tests {
     }
 
     #[test]
+    fn tokenizer_error_keeps_the_family_label_and_original_reason() {
+        let error = Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
+            reason: "seq2seq token 17".to_owned(),
+        };
+        assert_eq!(
+            greedy_decode_message(&error),
+            "whisper greedy decode tokenizer decode failed: seq2seq token 17"
+        );
+    }
+
+    #[test]
     fn greedy_decode_turns_token_sequence_into_text() {
         let mut step_executor = SyntheticStepExecutor {
             vocab_size: 16,
@@ -305,7 +204,7 @@ mod tests {
             let mut out = String::new();
             for token_id in token_ids {
                 let Some(piece) = token_table.get(token_id) else {
-                    return Err(WhisperGreedyDecodeError::TokenizerDecodeFailed {
+                    return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                         reason: format!("token {token_id} missing from synthetic decoder table"),
                     });
                 };
@@ -351,7 +250,7 @@ mod tests {
             let mut out = String::new();
             for token_id in token_ids {
                 let Some(piece) = token_table.get(token_id) else {
-                    return Err(WhisperGreedyDecodeError::TokenizerDecodeFailed {
+                    return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                         reason: format!("token {token_id} missing from synthetic decoder table"),
                     });
                 };
@@ -384,7 +283,7 @@ mod tests {
         // prefix, not silently drop it. Before this fix,
         // `map_shared_error` discarded the shared driver's
         // `generated_tokens`/`generated_probabilities` with a `..` pattern
-        // (the field didn't even exist on `WhisperGreedyDecodeError` yet),
+        // (the field didn't even exist on `Seq2SeqGreedyDecodeError` yet),
         // so a caller had no partial output to degrade to and had to
         // hard-fail the whole transcription on any max-tokens-cap runaway
         // (e.g. an OOD decode with no `--language` hint). The executor layer
@@ -393,7 +292,7 @@ mod tests {
         // cohere/moonshine/qwen -- this test pins that the data survives the
         // round trip so that degrade path has something to degrade to.
         match error {
-            WhisperGreedyDecodeError::EotNotReachedBeforeMaxTokens {
+            Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
                 max_generated_tokens,
                 generated_tokens,
                 generated_probabilities,
@@ -421,7 +320,7 @@ mod tests {
             let mut out = String::new();
             for token_id in token_ids {
                 let Some(piece) = token_table.get(token_id) else {
-                    return Err(WhisperGreedyDecodeError::TokenizerDecodeFailed {
+                    return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                         reason: format!("token {token_id} missing from synthetic decoder table"),
                     });
                 };

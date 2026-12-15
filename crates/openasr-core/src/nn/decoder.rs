@@ -36,10 +36,8 @@ use crate::nn::norm::{
     AffineLayerNormSteps, RmsNormSteps, apply_affine_layer_norm, apply_rms_norm,
 };
 
-/// Persistent in-place KV graph reuse is authorized only by the immutable
-/// planner `reuse_mode`. GPU class is a placement category, not proof of
-/// reuse correctness; CPU/scheduler mechanical limits live in planner-internal
-/// evidence. Production reuse evidence is Unknown, so every lane is FreshGraph.
+/// The planner selects graph reuse from execution evidence for the
+/// specific route. Family code must honor the selected mode.
 pub(crate) fn reusable_decode_graph_supported(reuse_mode: GgmlDecodeReuseMode) -> bool {
     reuse_mode == GgmlDecodeReuseMode::ReusableGraph
 }
@@ -1664,7 +1662,7 @@ where
     F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
 {
     let base = if preserve_f32_rhs_range {
-        graph.mul_mat_preserving_f32_rhs_range(weight, input)
+        graph.mul_mat_preserving_f32_range(weight, input)
     } else {
         graph.mul_mat(weight, input)
     }
@@ -2220,7 +2218,7 @@ where
         ));
     };
     let scores = graph
-        .mul_mat_preserving_f32_rhs_range(k_full, q)
+        .mul_mat_preserving_f32_range(k_full, q)
         .map_err(|source| map_err("llm_naive_attn_scores", source))?;
     let probabilities = graph
         .soft_max_ext(scores, Some(mask), scale, 0.0)
@@ -2235,7 +2233,7 @@ where
         .cont(v_t)
         .map_err(|source| map_err("llm_naive_attn_v_cont", source))?;
     let attended = graph
-        .mul_mat_preserving_f32_rhs_range(v_t, probabilities)
+        .mul_mat_preserving_f32_range(v_t, probabilities)
         .map_err(|source| map_err("llm_naive_attn_context", source))?;
     let attended = graph
         .permute(attended, 0, 2, 1, 3)
@@ -3228,7 +3226,7 @@ mod tests {
         initial_key_history: Option<&[f32]>,
         initial_value_history: Option<&[f32]>,
     ) -> Vec<f32> {
-        compute_single_layer_llm_stack_outputs(
+        compute_single_layer_llm_stack_outputs::<false>(
             token_count,
             n_seq,
             state_values,
@@ -3247,7 +3245,7 @@ mod tests {
         projected_v: Vec<f32>,
     }
 
-    fn compute_single_layer_llm_stack_outputs(
+    fn compute_single_layer_llm_stack_outputs<const PLAN_UPLOADS: bool>(
         token_count: usize,
         n_seq: usize,
         state_values: &[f32],
@@ -3384,6 +3382,12 @@ mod tests {
         )
         .expect("LLM stack should build");
         graph.set_output(stack.state).expect("state output");
+        if PLAN_UPLOADS {
+            let (k, v) = stack.kv_outputs[0];
+            graph
+                .prepare_one_shot_outputs_for_upload(&[stack.state, k, v])
+                .expect("plan prefill outputs before uploading history");
+        }
 
         graph
             .set_f32_slice(state, state_values, "state")
@@ -3539,6 +3543,28 @@ mod tests {
                 assert_f32_slices_close(&batched[start..start + 2], &serial, 1.0e-4);
             }
         }
+    }
+
+    #[test]
+    fn llm_prefill_reusing_temporaries_preserves_hidden_and_projected_history() {
+        // Distinct nonempty histories for two independent sequences.
+        fn run<const PLAN: bool>() -> LlmTestStackOutput {
+            compute_single_layer_llm_stack_outputs::<PLAN>(
+                2,
+                2,
+                &[0.25, -0.5, 0.3, 0.8, -0.5, 0.8, 0.65, -0.8],
+                &[1, 2, 1, 2],
+                &[1, 2, 1, 2],
+                &[3, 3],
+                Some(&[0.2, 0.8, 0., 0., 0., 0., -0.7, 0.4, 0., 0., 0., 0.]),
+                Some(&[1.5, -0.1, 0., 0., 0., 0., 0.3, 0.5, 0., 0., 0., 0.]),
+            )
+        }
+        let serial = run::<false>();
+        let planned = run::<true>();
+        assert_eq!(planned.state, serial.state);
+        assert_eq!(planned.projected_k, serial.projected_k);
+        assert_eq!(planned.projected_v, serial.projected_v);
     }
 
     #[test]

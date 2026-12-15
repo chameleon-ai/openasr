@@ -25,8 +25,9 @@ use thiserror::Error;
 use crate::device::{
     execution_memory::{
         AllocationLifetime, DeviceMemoryBrokerSet, DeviceMemoryPolicy,
-        DeviceMemoryReservationBatch, DeviceMemorySnapshot, MappingEnvelopeHandle, MemoryDomainKey,
-        MemoryReservationCohortId, PhaseSet, PhysicalDeviceKey, QuoteConfidence,
+        DeviceMemoryReservationBatch, DeviceMemorySnapshot, HostActivationForecast,
+        MappingEnvelopeHandle, MemoryDomainKey, MemoryReservationCohortId, PhaseSet,
+        PhysicalDeviceKey, QuoteConfidence,
     },
     execution_policy::{
         DefaultExecutionPolicyResolver, ExecutionCandidate, ExecutionCandidateFailure,
@@ -74,7 +75,7 @@ use super::{
     runtime_receipts::{
         RuntimeOwnerPlacement, RuntimeReceiptCollector, SafeExecutionLaneProjection,
     },
-    system_memory_owner::SystemMemoryAllocationQuote,
+    system_memory_owner::{SystemMemoryAllocationQuote, reserve_host_activation},
 };
 
 static NEXT_EXECUTION_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
@@ -153,7 +154,7 @@ thread_local! {
     /// Explicit outer activation cohort shared by every nested reservation
     /// during staged materialization. It takes precedence over the inner cache
     /// journal attempt id and propagates through worker contexts.
-    static CURRENT_ACTIVATION_RESERVATION_COHORT: Cell<Option<MemoryReservationCohortId>> = const {
+    static CURRENT_ACTIVATION_RESERVATION_COHORT: Cell<Option<ActivationReservationContext>> = const {
         Cell::new(None)
     };
     /// Strict receipt collection is opt-in and follows the concrete request
@@ -680,12 +681,19 @@ pub(crate) struct NativeExecutionContext {
     observation_sink: Option<ExecutionObservationSink>,
     failure_sink: Option<ExecutionCandidateFailureSink>,
     cache_attempt_id: Option<ExecutionCacheAttemptId>,
-    activation_reservation_cohort: Option<MemoryReservationCohortId>,
+    activation_reservation_cohort: Option<ActivationReservationContext>,
     execution_telemetry: Option<GgmlExecutionTelemetryCollector>,
     receipt: Option<NativeExecutionReceiptCollector>,
 }
 
 impl NativeExecutionContext {
+    /// Slice cohorts are minted once per pipeline. Without one, unrelated
+    /// requests could look identical even when they reuse a control object.
+    /// Receipt collectors require one graph per attempt.
+    pub(crate) fn permits_shared_slices(&self) -> bool {
+        self.activation_reservation_cohort.is_some() && self.receipt.is_none()
+    }
+
     /// Stable execution-lane equality for a shared worker/engine key. The
     /// request-local failure sink is intentionally excluded: two jobs may
     /// share an engine only when their scope, broker, backend and placement
@@ -785,7 +793,7 @@ pub(crate) struct NativeExecutionContextGuard {
     previous_observation_sink: Option<ExecutionObservationSink>,
     previous_failure_sink: Option<ExecutionCandidateFailureSink>,
     previous_cache_attempt_id: Option<ExecutionCacheAttemptId>,
-    previous_activation_reservation_cohort: Option<MemoryReservationCohortId>,
+    previous_activation_reservation_cohort: Option<ActivationReservationContext>,
     execution_telemetry: GgmlExecutionTelemetryGuard,
     _graph_lifecycle: GgmlGraphLifecycleGuard,
     previous_receipt: Option<NativeExecutionReceiptCollector>,
@@ -937,7 +945,7 @@ pub(crate) fn current_native_execution_context() -> Option<NativeExecutionContex
         observation_sink: current_execution_observation_sink(),
         failure_sink: current_execution_candidate_failure_sink(),
         cache_attempt_id: current_execution_cache_attempt_id(),
-        activation_reservation_cohort: current_activation_reservation_cohort_id(),
+        activation_reservation_cohort: current_activation_reservation_context(),
         execution_telemetry: current_execution_telemetry_collector(),
         receipt: current_execution_receipt_collector(),
     })
@@ -1210,18 +1218,26 @@ pub(crate) fn current_execution_cache_attempt_id() -> Option<ExecutionCacheAttem
 /// enter the provisional domain gate held by their own candidate without
 /// weakening exclusion between independent candidates.
 pub(crate) fn current_memory_reservation_cohort_id() -> Option<MemoryReservationCohortId> {
-    current_activation_reservation_cohort_id().or_else(|| {
-        current_execution_cache_attempt_id()
-            .map(|attempt| MemoryReservationCohortId::new(attempt.0))
-    })
+    current_activation_reservation_context()
+        .map(|context| context.cohort_id)
+        .or_else(|| {
+            current_execution_cache_attempt_id()
+                .map(|attempt| MemoryReservationCohortId::new(attempt.0))
+        })
 }
 
-fn current_activation_reservation_cohort_id() -> Option<MemoryReservationCohortId> {
+/// An offline pipeline can overlap preparation and independent stages. Its
+/// workers must not each load another copy of a busy stage's weights.
+pub(super) fn in_offline_batch() -> bool {
+    current_activation_reservation_context().is_some_and(|context| context.offline_batch.is_some())
+}
+
+fn current_activation_reservation_context() -> Option<ActivationReservationContext> {
     CURRENT_ACTIVATION_RESERVATION_COHORT.with(Cell::get)
 }
 
 pub(crate) struct ActivationReservationContextGuard {
-    previous: Option<MemoryReservationCohortId>,
+    previous: Option<ActivationReservationContext>,
 }
 
 impl Drop for ActivationReservationContextGuard {
@@ -1233,8 +1249,7 @@ impl Drop for ActivationReservationContextGuard {
 pub(crate) fn install_activation_reservation_context(
     context: Option<ActivationReservationContext>,
 ) -> ActivationReservationContextGuard {
-    let previous = CURRENT_ACTIVATION_RESERVATION_COHORT
-        .with(|current| current.replace(context.map(|context| context.cohort_id)));
+    let previous = CURRENT_ACTIVATION_RESERVATION_COHORT.with(|current| current.replace(context));
     ActivationReservationContextGuard { previous }
 }
 
@@ -1434,7 +1449,7 @@ pub(crate) fn install_native_execution_services(
         observation_sink: current_execution_observation_sink(),
         failure_sink: current_execution_candidate_failure_sink(),
         cache_attempt_id: current_execution_cache_attempt_id(),
-        activation_reservation_cohort: current_activation_reservation_cohort_id(),
+        activation_reservation_cohort: current_activation_reservation_context(),
         execution_telemetry: current_execution_telemetry_collector(),
         receipt: current_execution_receipt_collector(),
     })
@@ -1485,7 +1500,7 @@ pub(crate) fn install_execution_candidate_attempt(
         observation_sink: current_execution_observation_sink(),
         failure_sink: Some(failure_sink),
         cache_attempt_id: current_execution_cache_attempt_id(),
-        activation_reservation_cohort: current_activation_reservation_cohort_id(),
+        activation_reservation_cohort: current_activation_reservation_context(),
         execution_telemetry: current_execution_telemetry_collector(),
         receipt: current_execution_receipt_collector(),
     })
@@ -1696,13 +1711,27 @@ fn observed_placement_violation(
     })
 }
 
-/// Broker-backed reservation for one candidate activation. Quote is obtained
-/// separately; this token is the atomic `try_reserve*` result.
 /// Opaque identity shared by an outer activation reservation and every
 /// nested owner allocation performed while materializing that candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivationReservationContext {
     cohort_id: MemoryReservationCohortId,
+    offline_batch: Option<OfflineBatch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfflineBatch {
+    Slices,
+    Files(usize),
+}
+
+/// File workers consume the command's concurrency budget. Do not also
+/// pipeline slices within each file or drop the file's own prompt carry.
+pub(crate) fn current_file_batch_width() -> Option<usize> {
+    match current_activation_reservation_context()?.offline_batch? {
+        OfflineBatch::Files(width) => Some(width),
+        OfflineBatch::Slices => None,
+    }
 }
 
 impl ActivationReservationContext {
@@ -1712,12 +1741,21 @@ impl ActivationReservationContext {
     pub(crate) fn mint() -> Self {
         Self {
             cohort_id: MemoryReservationCohortId::new(ExecutionCacheAttemptId::next().0),
+            offline_batch: Some(OfflineBatch::Slices),
+        }
+    }
+
+    pub(crate) fn files(width: usize) -> Self {
+        Self {
+            offline_batch: Some(OfflineBatch::Files(width)),
+            ..Self::mint()
         }
     }
 }
 
+/// Broker-backed reservation for one candidate activation.
 pub struct BrokerActivationReservation {
-    batch: Option<DeviceMemoryReservationBatch>,
+    batch: Option<HostActivationForecast>,
     envelope: Option<MappingEnvelopeHandle>,
     context: ActivationReservationContext,
 }
@@ -1727,15 +1765,13 @@ impl BrokerActivationReservation {
         batch: DeviceMemoryReservationBatch,
         cohort_id: MemoryReservationCohortId,
     ) -> Result<Self, String> {
-        if batch.is_empty() {
-            return Err(
-                "candidate activation quote produced no physical-domain reservation".to_string(),
-            );
-        }
         Ok(Self {
-            batch: Some(batch),
+            batch: Some(HostActivationForecast::new(batch)?),
             envelope: None,
-            context: ActivationReservationContext { cohort_id },
+            context: ActivationReservationContext {
+                cohort_id,
+                offline_batch: None,
+            },
         })
     }
 
@@ -1746,7 +1782,10 @@ impl BrokerActivationReservation {
         Self {
             batch: None,
             envelope: Some(envelope),
-            context: ActivationReservationContext { cohort_id },
+            context: ActivationReservationContext {
+                cohort_id,
+                offline_batch: None,
+            },
         }
     }
 
@@ -1988,8 +2027,7 @@ fn resolve_resident_topology_plan(
         components: topology
             .components()
             .iter()
-            .map(|component| {
-                let verified = component.verified();
+            .map(|verified| {
                 let spec = verified.spec();
                 DefaultModelResidentComponentPlan {
                     component: spec.component(),
@@ -1999,7 +2037,7 @@ fn resolve_resident_topology_plan(
                     dependencies: spec.dependencies().to_vec(),
                     representations: spec.representations().to_vec(),
                     checkout: spec.checkout(),
-                    placement: verified.resolved_variant().placement(),
+                    placement: verified.resolved_variant(),
                 }
             })
             .collect(),
@@ -2318,17 +2356,16 @@ fn reserve_pack_mapping(
     let cohort_id = current_memory_reservation_cohort_id()
         .unwrap_or_else(|| MemoryReservationCohortId::new(ExecutionCacheAttemptId::next().0));
     let collector = services.runtime_receipts();
-    let handle = services
-        .memory_broker()
-        .open_mapping_envelope(
-            mapping.snapshot,
+    let handle = reserve_host_activation(mapping.snapshot, |snapshot| {
+        services.memory_broker().open_mapping_envelope(
+            snapshot,
             mapping.source.clone(),
             cohort_id,
             mapping.resource_id.clone(),
             Some(services.scope_id),
             RuntimeOwnerPlacement::HostNeutral,
         )
-        .map_err(|error| format!("candidate activation reserve: {error}"))?;
+    })?;
     if collector.is_available()
         && let Some(owner) = collector.host_neutral_owner_descriptor(
             "mapping-envelope",
@@ -2363,12 +2400,14 @@ fn reserve_activation_plan(
     candidate: &ExecutionCandidate,
     content_id: Option<&str>,
 ) -> Result<BrokerActivationReservation, String> {
-    let mut requests = plan.reservation_requests().to_vec();
+    let [request] = plan.reservation_requests() else {
+        return Err("host activation must quote one physical domain".to_owned());
+    };
+    if request.domain != MemoryDomainKey::SystemMemory {
+        return Err("declared host activation must use system memory".to_owned());
+    }
     let cohort_id = current_memory_reservation_cohort_id()
         .unwrap_or_else(|| MemoryReservationCohortId::new(ExecutionCacheAttemptId::next().0));
-    for request in &mut requests {
-        request.cohort_id = Some(cohort_id);
-    }
     let collector = services.runtime_receipts();
     let backend = match candidate.device.route.provider {
         ExecutionProvider::Cpu => GgmlCpuGraphBackend::Cpu,
@@ -2389,14 +2428,18 @@ fn reserve_activation_plan(
         RuntimeOwnerPlacement::Unknown,
         RuntimeOwnerPlacement::LaneBound,
     );
-    let mut batch = services
-        .memory_broker()
-        .try_reserve_batch_for_scope_and_placement(
-            requests,
-            Some(services.scope_id),
-            owner_placement,
-        )
-        .map_err(|error| format!("candidate activation reserve: {error}"))?;
+    let mut batch = reserve_host_activation(request.snapshot, |snapshot| {
+        let mut request = request.clone();
+        request.cohort_id = Some(cohort_id);
+        request.snapshot = snapshot;
+        services
+            .memory_broker()
+            .try_reserve_batch_for_scope_and_placement(
+                vec![request],
+                Some(services.scope_id),
+                owner_placement,
+            )
+    })?;
     if let Some(lane) = lane
         && let Some(owner) = collector.owner_descriptor(
             "candidate-activation-reservation",
@@ -2831,6 +2874,41 @@ impl NativeExecutionServices {
         self.scope_id
     }
 
+    /// Preview the existing Auto policy without opening a model, admitting
+    /// memory, or loading an optional backend. Uses the same typed descriptor
+    /// and executor capabilities as native inference. The verified pack and
+    /// the live device inventory remain authoritative when a request runs.
+    pub fn preview_file_execution(
+        &self,
+        model: &crate::CatalogModel,
+        inventory: &[crate::EnumeratedComputeDevice],
+    ) -> Option<(crate::device::execution_policy::ExecutionPlan, usize)> {
+        let mut matches = crate::arch::OpenAsrArchitectureRegistry::with_builtins()
+            .descriptors()
+            .iter()
+            .filter(|row| row.identity.catalog_family_id == model.family);
+        let family = matches.next()?.ggml_family_adapter_descriptor();
+        if matches.next().is_some() || model.kind != crate::CatalogModelKind::AsrModel {
+            return None;
+        }
+        let plan = self
+            .policy_resolver()
+            .resolve(
+                crate::device::execution_policy::ExecutionIntent::Auto,
+                crate::arch::family_auto_gpu_policy_for_model_architecture(
+                    family.model_architecture,
+                ),
+                family.execution_capabilities,
+                inventory,
+            )
+            .ok()?;
+        let limit = self
+            .offline_dispatch()
+            .offline_batching(&family, None)
+            .file_limit();
+        Some((plan, limit))
+    }
+
     pub fn policy_resolver(&self) -> &Arc<dyn ExecutionPolicyResolver> {
         &self.policy_resolver
     }
@@ -2973,25 +3051,28 @@ impl Eq for NativeExecutionServices {}
 
 #[cfg(test)]
 pub(crate) fn test_native_execution_services() -> Arc<NativeExecutionServices> {
-    Arc::new(
-        NativeExecutionServices::new_with_broker(
-            Arc::new(DefaultExecutionPolicyResolver),
-            Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy::default())),
-        )
-        .expect("builtin native execution services must construct for tests"),
-    )
+    test_native_execution_services_with_receipts(RuntimeReceiptCollector::new)
 }
 
 #[cfg(test)]
 pub(crate) fn test_native_execution_services_with_entropy_failure() -> Arc<NativeExecutionServices>
 {
+    test_native_execution_services_with_receipts(
+        RuntimeReceiptCollector::new_with_entropy_failure_for_test,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn test_native_execution_services_with_receipts(
+    factory: impl FnOnce(NativeExecutionScopeId) -> RuntimeReceiptCollector,
+) -> Arc<NativeExecutionServices> {
     Arc::new(
         NativeExecutionServices::new_with_broker_and_receipt_factory(
             Arc::new(DefaultExecutionPolicyResolver),
             Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy::default())),
-            RuntimeReceiptCollector::new_with_entropy_failure_for_test,
+            factory,
         )
-        .expect("receipt entropy failure must not block service construction"),
+        .expect("builtin native execution services must construct for tests"),
     )
 }
 
@@ -3778,7 +3859,9 @@ mod tests {
         let candidate = cpu_candidate();
         let parent = ActivationReservationContext::mint();
         let parent_id = parent.cohort_id;
-        let _guard = install_activation_reservation_context(Some(parent));
+        assert!(!in_offline_batch());
+        let guard = install_activation_reservation_context(Some(parent));
+        assert!(in_offline_batch());
         let outcome = run_execution_candidate_attempt(services.as_ref(), &candidate, || {
             assert_eq!(
                 current_memory_reservation_cohort_id().expect("attempt cohort"),
@@ -3791,6 +3874,7 @@ mod tests {
             let context = current_native_execution_context().expect("attempt context");
             let worker = std::thread::spawn(move || {
                 let _guard = install_native_execution_context(context);
+                assert!(in_offline_batch());
                 current_memory_reservation_cohort_id().expect("worker cohort")
             })
             .join()
@@ -3798,6 +3882,8 @@ mod tests {
             assert_eq!(worker, parent_id);
             Ok::<_, ()>(())
         });
+        drop(guard);
+        assert!(!in_offline_batch());
         assert!(outcome.result.is_ok());
         assert!(outcome.candidate_failure.is_none());
     }
@@ -3918,6 +4004,29 @@ mod tests {
         assert_eq!(
             second.runtime_receipts().snapshot().scope_id,
             second.scope_id()
+        );
+    }
+
+    #[test]
+    fn shared_slices_require_the_same_explicit_activation_cohort() {
+        let services = test_native_execution_services();
+        let candidate = cpu_candidate();
+        let capture = |cohort| {
+            let _parent = install_activation_reservation_context(cohort);
+            let _attempt = install_execution_candidate_attempt(
+                services.as_ref(),
+                &candidate,
+                ExecutionCandidateFailureSink::new(),
+            );
+            current_native_execution_context().unwrap()
+        };
+        assert!(!capture(None).permits_shared_slices());
+        let group = Some(ActivationReservationContext::mint());
+        let first = capture(group);
+        assert!(first.permits_shared_slices());
+        assert!(first.shares_execution_lane_with(&capture(group)));
+        assert!(
+            !first.shares_execution_lane_with(&capture(Some(ActivationReservationContext::mint())))
         );
     }
 
@@ -4141,6 +4250,52 @@ mod tests {
             .is_none()
         );
         assert!(exact_lane_memory_sample_from_device_infos(&lane, &[vulkan, cuda0]).is_none());
+    }
+
+    #[test]
+    fn offline_candidate_cannot_wait_on_its_own_uncommitted_return() {
+        use super::super::admitted_exclusive_object_pool::{
+            AdmittedExclusiveObjectPool, AdmittedExclusiveObjectPoolLimits,
+        };
+        use super::super::system_memory_owner::SystemMemoryOwner;
+
+        let services = test_native_execution_services();
+        let candidate = cpu_candidate();
+        let pool =
+            AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(2, 1024, 2));
+        let _guard =
+            install_activation_reservation_context(Some(ActivationReservationContext::mint()));
+        let checkout = |value| {
+            pool.checkout_or_try_build(
+                "same",
+                None,
+                || Ok::<_, String>((16, ())),
+                |()| {
+                    Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                        value, 16,
+                    ))
+                },
+                |reason| reason,
+            )
+        };
+
+        let failed = run_execution_candidate_attempt(services.as_ref(), &candidate, || {
+            let first = checkout(1)?;
+            drop(first);
+            assert_eq!(pool.usage_for_test(), (0, 0));
+            checkout(2).map(drop)
+        });
+        assert!(failed.result.unwrap_err().contains("already holds"));
+        assert_eq!(pool.usage_for_test(), (0, 0));
+
+        let retry = run_execution_candidate_attempt(services.as_ref(), &candidate, || {
+            let next = checkout(3)?;
+            assert_eq!(**next, 3);
+            Ok::<_, String>(())
+        });
+        retry.result.unwrap();
+        assert_eq!(pool.usage_for_test(), (1, 16));
+        assert_eq!(**checkout(4).unwrap(), 3);
     }
 
     #[test]

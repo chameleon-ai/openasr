@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from windows_shared_plugin import shared_row
+
 
 MATRIX_PATH = Path(__file__).resolve().parent / "release_binaries_matrix.json"
 

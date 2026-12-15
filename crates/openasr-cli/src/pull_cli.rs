@@ -161,7 +161,7 @@ pub(crate) fn automatic_pull_license_refusal(resolved: &ResolvedCatalogPull) -> 
     }
 }
 
-pub(crate) fn list_installed(json: bool) -> Result<()> {
+pub(crate) fn list_installed(json: bool, services: &Arc<NativeExecutionServices>) -> Result<()> {
     let home = openasr_home()?;
     let packs = list_installed_packs(home)?;
     if json {
@@ -169,7 +169,8 @@ pub(crate) fn list_installed(json: bool) -> Result<()> {
         return Ok(());
     }
     if packs.is_empty() {
-        println!("No models installed. Pull one with: openasr pull qwen3-asr-0.6b");
+        println!("No models installed.");
+        crate::recommend_cli::show_first_choice(services);
         return Ok(());
     }
     for pack in packs {
@@ -353,6 +354,13 @@ pub(crate) fn ensure_asr_model_installed(
     } else {
         // Guaranteed interactive here (the non-interactive case failed closed above).
         eprintln!("{disclosure}");
+        if model.is_none() && packs.is_empty() {
+            crate::recommend_cli::show_bootstrap_cost(
+                native_execution_services,
+                &catalog,
+                &resolved,
+            );
+        }
         if !consent::confirm("Download this model now?") {
             return Err(CliExit::new(
                 ExitCode::ModelNotInstalled,

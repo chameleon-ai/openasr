@@ -75,9 +75,13 @@ openasr transcribe meeting.wav -f srt --diarize
 openasr align recording.wav --transcript script.txt -f srt -o recording.srt
 ```
 
-详细步骤见 [Quickstart](docs/QUICKSTART.md),或 `openasr --help` 查看完整命令。
+下载前可运行 `openasr recommend --language zh`，查看适合本机的模型和量化版本。安装模型后，运行 `openasr recommend --calibrate`，用内置录音测试可用设备和批处理并行数。详见[设备选择与批处理](docs/design/local-calibration.md)。
+
+详细步骤见 [Quickstart](docs/QUICKSTART.md)，或运行 `openasr --help` 查看完整命令。
 
 使用 Codex 或 Claude Code 时，可以[安装 OpenASR Skill](docs/AGENT_INTEGRATION.md#1-skill-cli-path)，然后让它转写本地录音，返回原文和对应时间。运行 `openasr skill` 可查看当前 CLI 自带的指南。
+
+用支持批处理的模型转写多段短录音时，可运行 `openasr transcribe clips/ -o transcripts/ --jobs 4`。[文件批处理说明](docs/AGENT_INTEGRATION.md#local-file-batches)列出了内存限制和出错时的行为。
 
 ### 本地 API
 

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -170,6 +174,44 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
             binaries,
             "shared dispatch/call inputs must use the typed inputs context",
         )
+
+    @unittest.skipIf(os.name == "nt", "the workflow runs bash on Ubuntu")
+    def test_draft_sync_and_publish_are_disjoint_on_repeated_dispatch(self) -> None:
+        release = (ROOT / ".github/workflows/release-core.yml").read_text(encoding="utf-8")
+        self.assertIn("default: draft", release)
+        self.assertIn("STAGE: ${{ inputs.stage }}", release)
+        body = release.split('          case "$STAGE" in', 1)[1].split("      - id: highlights", 1)[0]
+        script = """
+            set -euo pipefail
+            gh() { [ "$EXISTING" != missing ] || return 1; echo "$EXISTING"; }
+            git() { [ "$1" = merge-base ] && [ "$ANCESTOR" = yes ]; }
+            tag=v1.2.3
+            tag_commit=abc
+            GITHUB_SHA=abc
+            GITHUB_REPOSITORY=owner/project
+            case "$STAGE" in
+        """ + body
+        for stage, existing, ancestor, expected in [
+            ("draft", "missing", "yes", "should_build=true"),
+            ("draft", "true", "yes", ""),
+            ("draft", "false", "yes", ""),
+            ("sync-cdn", "true", "yes", "should_sync=true"),
+            ("publish", "true", "yes", "should_finalize=true"),
+            ("other", "true", "yes", ""),
+            *((stage, state, ancestor, "")
+              for stage in ("sync-cdn", "publish")
+              for state, ancestor in [("missing", "yes"), ("false", "yes"), ("true", "no")]),
+        ]:
+            with self.subTest(stage=stage, existing=existing, ancestor=ancestor), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "out"
+                output.touch()
+                result = subprocess.run(
+                    ["bash", "-c", textwrap.dedent(script)], capture_output=True, text=True,
+                    env={**os.environ, "GITHUB_OUTPUT": str(output), "STAGE": stage,
+                         "EXISTING": existing, "ANCESTOR": ancestor},
+                )
+                self.assertEqual(result.returncode == 0, bool(expected), result.stderr)
+                self.assertEqual(output.read_text().strip(), expected)
 
     def test_core_release_stays_draft_until_signed_backend_catalog_is_live(self) -> None:
         release = (ROOT / ".github/workflows/release-core.yml").read_text(encoding="utf-8")

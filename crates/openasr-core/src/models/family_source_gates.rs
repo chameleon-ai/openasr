@@ -77,6 +77,7 @@ pub(super) struct ProductionSyntax {
     calls: BTreeSet<String>,
     methods: BTreeSet<String>,
     unsafe_impl_traits: BTreeSet<String>,
+    seq2seq_step_evidence: Vec<bool>,
     provider_name_parses: BTreeSet<String>,
     block_stack_none: bool,
     creates_request_output_pack: bool,
@@ -136,6 +137,17 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
                 && let Some(trait_name) = trait_path.segments.last()
             {
                 self.unsafe_impl_traits.insert(trait_name.ident.to_string());
+            }
+            if let Some((_, path, _)) = &node.trait_
+                && path
+                    .segments
+                    .last()
+                    .is_some_and(|part| part.ident == "Seq2SeqGreedyDecodeStepExecutor")
+            {
+                self.seq2seq_step_evidence.push(node.items.iter().any(|item| {
+                    matches!(item, syn::ImplItem::Fn(method)
+                        if method.sig.ident == "take_compute_evidence" && !is_test_only(&method.attrs))
+                }));
             }
             visit::visit_item_impl(self, node);
         }
@@ -504,29 +516,17 @@ fn retired_family_apis_cannot_return_to_agent_guidance() {
         .parent()
         .and_then(Path::parent)
         .expect("openasr-core lives under <repo>/crates");
-    let guidance = [
-        repo_root.join("AGENTS.md"),
-        repo_root.join("docs/MODEL_ONBOARDING.md"),
-        repo_root.join("docs/design/model-onboarding-contract.md"),
-        repo_root.join("docs/design/model-family-lifecycle.md"),
-    ];
-    let forbidden = [
-        "OpenAsrFamilyIntegrationDescriptor",
-        "GgmlAsrRuntimeSourcePreflight",
-        "FamilyDefinitionRegistry",
-        "GgmlFamilyRegistry",
-        "ggml_family_registry",
-        "BUILTIN_COMPONENT_DESCRIPTORS",
-        "_runtime_descriptor_v1",
-        "materialize_builtin_executor_component",
-        "shared_decode_driver",
-        "block_stack: None",
-    ];
+    let policy = include_str!("retired_guidance.txt").replace("\r\n", "\n");
+    let (guidance, forbidden) = policy
+        .trim()
+        .split_once("\n\n")
+        .expect("expected paths and retired symbols separated by a blank line");
     let mut violations = Vec::new();
-    for path in guidance {
+    for name in guidance.lines() {
+        let path = repo_root.join(name);
         let source = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        for symbol in forbidden {
+        for symbol in forbidden.lines() {
             if source.contains(symbol) {
                 violations.push(format!("{} contains {symbol}", path.display()));
             }
@@ -811,9 +811,10 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
         "WhisperDecoderPersistentSessionKey",
         &[
             "PackContentKey",
+            "StrongFileIdentity",
             "ExecutionLaneKey",
             "Seq2SeqResidentCapacity",
-            "WhisperGpuLoadedF16WeightMode",
+            "WhisperLoadedF16WeightMode",
         ],
     );
     assert_tuple_alias_components(
@@ -821,9 +822,10 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
         "WhisperUnifiedPersistentSessionKey",
         &[
             "PackContentKey",
+            "StrongFileIdentity",
             "ExecutionLaneKey",
             "Seq2SeqResidentCapacity",
-            "WhisperGpuLoadedF16WeightMode",
+            "WhisperLoadedF16WeightMode",
         ],
     );
     assert_tuple_alias_components(
@@ -1046,6 +1048,26 @@ fn decode_drivers_forward_request_scoped_work_progress() {
 }
 
 #[test]
+fn evidence_gate_checks_each_generic_step_impl_and_excludes_test_fixtures() {
+    let file: syn::File = syn::parse_quote! {
+        impl<M> crate::Seq2SeqGreedyDecodeStepExecutor for First<M> {
+            fn take_compute_evidence(&mut self) {}
+        }
+        impl Seq2SeqGreedyDecodeStepExecutor for Second {
+            #[cfg(test)]
+            fn take_compute_evidence(&mut self) {}
+        }
+        #[cfg(test)]
+        mod fixtures {
+            impl Seq2SeqGreedyDecodeStepExecutor for TestOnly {}
+        }
+    };
+    let mut syntax = ProductionSyntax::default();
+    syntax.visit_file(&file);
+    assert_eq!(syntax.seq2seq_step_evidence, [true, false]);
+}
+
+#[test]
 fn production_seq2seq_step_executors_mint_compute_evidence() {
     let root = models_root();
     let mut files = Vec::new();
@@ -1053,24 +1075,15 @@ fn production_seq2seq_step_executors_mint_compute_evidence() {
     for path in files {
         let source = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        if !source.contains("impl Seq2SeqGreedyDecodeStepExecutor for") {
+        if !source.contains("Seq2SeqGreedyDecodeStepExecutor") {
             continue;
         }
-        let production_impl = source.lines().any(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("impl Seq2SeqGreedyDecodeStepExecutor for")
-                && !trimmed.contains("Synthetic")
-                && !trimmed.contains("Recording")
-                && !trimmed.contains("FixedLogits")
-                && !trimmed.contains("Hinting")
-                && !trimmed.contains("Counting")
-                && !trimmed.contains("Publishing")
-        });
-        if !production_impl {
+        let evidence = ProductionSyntax::collect(&path).seq2seq_step_evidence;
+        if evidence.is_empty() {
             continue;
         }
         assert!(
-            source.contains("fn take_compute_evidence"),
+            evidence.into_iter().all(|minted| minted),
             "{} implements Seq2SeqGreedyDecodeStepExecutor without take_compute_evidence; GPU receipts fail closed without a minted selection witness",
             path.display()
         );

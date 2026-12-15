@@ -492,31 +492,27 @@ fn offline_invocation_envelope_samples(
     sample_rate_hz: NonZeroU32,
     actual_samples: usize,
 ) -> Result<usize, GgmlAsrDecoderStatePlanningError> {
-    let configured_samples = if request_options.longform_mode_enabled() {
+    let seconds = if request_options.longform_mode_enabled() {
         request_options
             .longform
             .as_ref()
-            .map(|options| {
-                crate::longform::executor_window_limit_samples(
-                    options.max_chunk_seconds,
-                    sample_rate_hz,
-                )
-                .map_err(|error| {
-                    GgmlAsrDecoderStatePlanningError::InvalidEnvelopeDuration {
-                        value: match error {
-                            crate::longform::ExecutorWindowLimitError::InvalidDuration {
-                                value,
-                            } => value,
-                        },
-                    }
-                })
-            })
-            .transpose()?
-            .unwrap_or(actual_samples)
+            .map(|o| o.max_chunk_seconds)
+    } else if request_options.concurrent_slice_width != 0 {
+        // A capacity-keyed actor needs a stable KV allocation across files
+        // even with one worker. The logical invocation and mask still use
+        // the exact sample count of this clip.
+        Some(crate::arch::DEFAULT_ENCODER_CHUNK_SECONDS)
     } else {
-        actual_samples
+        None
     };
-    Ok(configured_samples)
+    let Some(seconds) = seconds else {
+        return Ok(actual_samples);
+    };
+    crate::longform::executor_window_limit_samples(seconds, sample_rate_hz).map_err(
+        |crate::longform::ExecutorWindowLimitError::InvalidDuration { value }| {
+            GgmlAsrDecoderStatePlanningError::InvalidEnvelopeDuration { value }
+        },
+    )
 }
 
 pub(crate) type GgmlAsrDecoderStatePlanner = for<'a> fn(
@@ -660,6 +656,9 @@ pub struct GgmlAsrExecutionOptions {
     pub in_decoder_speakers: bool,
     pub longform: Option<LongFormOptions>,
     pub longform_chunk_count_hint: Option<usize>,
+    /// Zero leaves capacity request-local. One reserves a stable envelope
+    /// without concurrency. Larger widths can also enable concurrent decodes.
+    pub(crate) concurrent_slice_width: usize,
     /// Auto-only performance hint set from the architecture descriptor when
     /// multi-chunk longform on Metal should use the CPU decoder. Explicit or
     /// provider-constrained accelerated requests must never set this field.
@@ -728,6 +727,7 @@ impl GgmlAsrExecutionOptions {
             in_decoder_speakers: false,
             longform,
             longform_chunk_count_hint: None,
+            concurrent_slice_width: 0,
             auto_prefer_cpu_decoder_for_multichunk_metal: false,
             serve_batch: crate::models::serve_batch_env::ServeBatchPolicy::serial(),
             runtime_build_identity: None,
@@ -1180,6 +1180,56 @@ pub trait GgmlAsrExecutor: Send + Sync {
     fn unload_idle_state(&self) {}
 }
 
+/// A weight-only actor is identifiable before audio and KV planning.
+pub(crate) type OfflineWeightKey = (
+    crate::models::runtime_cache_coordinator::PackContentKey,
+    ExecutionLaneKey,
+);
+
+/// Offline scheduling is separate from server sessions. A pooled executor can
+/// overlap work on independent files but its mutable actors are exclusive.
+/// Only a decoder with a shared weight binding may charge a single copy to
+/// its whole window or raise the long-recording slice limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfflineBatching {
+    Serial,
+    Pooled,
+    /// The actor key includes the resident capacity. A stable envelope keeps
+    /// different clip lengths from creating independent weight bindings.
+    CapacityKeyed,
+    SharedDecoder {
+        lanes: usize,
+        resident: bool,
+    },
+}
+
+impl OfflineBatching {
+    pub(crate) fn file_limit(self) -> usize {
+        match self {
+            Self::Serial => 1,
+            Self::Pooled | Self::CapacityKeyed => crate::NativeBackendBatch::MAX_FILES,
+            Self::SharedDecoder { lanes, .. } => {
+                lanes.clamp(1, crate::NativeBackendBatch::MAX_FILES)
+            }
+        }
+    }
+
+    pub(crate) fn file_decoder_width(self, files: usize) -> usize {
+        match self {
+            Self::Serial | Self::Pooled => 0,
+            Self::SharedDecoder { .. } if files <= 1 => 0,
+            Self::CapacityKeyed | Self::SharedDecoder { .. } => files.min(self.file_limit()),
+        }
+    }
+
+    pub(crate) fn shared_slice_limit(self) -> Option<usize> {
+        match self {
+            Self::SharedDecoder { .. } => Some(self.file_limit()),
+            Self::Serial | Self::Pooled | Self::CapacityKeyed => None,
+        }
+    }
+}
+
 /// Required zero-copy contract for executors owned by the built-in runtime.
 ///
 /// This trait deliberately stays crate-private. Public extensions continue to
@@ -1189,6 +1239,15 @@ pub trait GgmlAsrExecutor: Send + Sync {
 /// enter the native registry without implementing this view contract.
 pub(crate) trait GgmlAsrViewExecutor: Send + Sync {
     fn executor_id(&self) -> &'static str;
+    /// Built-ins reuse exclusive actors under an offline reservation. This
+    /// does not opt them into a multi-row graph or a server batch.
+    fn offline_batching(
+        &self,
+        _family: &GgmlFamilyAdapterDescriptor,
+        _weights: Option<&OfflineWeightKey>,
+    ) -> OfflineBatching {
+        OfflineBatching::Pooled
+    }
     fn adapter_binding_strategy(&self) -> GgmlAdapterBindingStrategy {
         GgmlAdapterBindingStrategy::Unsupported
     }
@@ -1583,6 +1642,19 @@ impl GgmlAsrExecutionDispatch {
             })
     }
 
+    pub(crate) fn offline_batching(
+        &self,
+        family: &GgmlFamilyAdapterDescriptor,
+        weights: Option<&OfflineWeightKey>,
+    ) -> OfflineBatching {
+        match self.executor_for(family) {
+            Some(GgmlAsrExecutorSlot::SharedView(executor)) => {
+                executor.offline_batching(family, weights)
+            }
+            Some(GgmlAsrExecutorSlot::OwnedCompatibility(_)) | None => OfflineBatching::Serial,
+        }
+    }
+
     /// Invoke the selected executor's family-owned planner. Dispatch only
     /// selects the registered component; it contains no model-family switch
     /// and no metadata constants.
@@ -1833,6 +1905,57 @@ mod tests {
     use crate::arch::{
         QWEN3_ASR_GGML_ADAPTER_ID, WHISPER_GGML_ADAPTER_ID, builtin_adapter_descriptor,
     };
+
+    #[test]
+    fn file_concurrency_does_not_opt_into_joint_slice_decoding() {
+        assert_eq!(OfflineBatching::Serial.file_limit(), 1);
+        assert_eq!(
+            OfflineBatching::Pooled.file_limit(),
+            crate::NativeBackendBatch::MAX_FILES
+        );
+        assert_eq!(OfflineBatching::Pooled.shared_slice_limit(), None);
+        assert_eq!(OfflineBatching::CapacityKeyed.shared_slice_limit(), None);
+        assert_eq!(OfflineBatching::Serial.file_decoder_width(8), 0);
+        assert_eq!(OfflineBatching::Pooled.file_decoder_width(8), 0);
+        assert_eq!(OfflineBatching::CapacityKeyed.file_decoder_width(4), 4);
+        let joint = |lanes| OfflineBatching::SharedDecoder {
+            lanes,
+            resident: false,
+        };
+        assert_eq!(joint(0).file_limit(), 1);
+        assert_eq!(joint(4).shared_slice_limit(), Some(4));
+        assert_eq!(joint(4).file_decoder_width(8), 4);
+        assert_eq!(joint(4).file_decoder_width(1), 0);
+        assert_eq!(OfflineBatching::CapacityKeyed.file_decoder_width(1), 1);
+        assert_eq!(
+            joint(usize::MAX).file_limit(),
+            crate::NativeBackendBatch::MAX_FILES
+        );
+    }
+
+    #[test]
+    fn file_batch_envelope_is_stable_for_different_clip_lengths() {
+        let rate = NonZeroU32::new(16_000).unwrap();
+        let serial = GgmlAsrExecutionOptions::default();
+        let limit = (crate::arch::DEFAULT_ENCODER_CHUNK_SECONDS * 16_000.0) as usize;
+        for samples in [16000, 159_999, limit] {
+            assert_eq!(
+                offline_invocation_envelope_samples(&serial, rate, samples).unwrap(),
+                samples
+            );
+            for width in [1, 2, 8] {
+                let batch = GgmlAsrExecutionOptions {
+                    concurrent_slice_width: OfflineBatching::CapacityKeyed
+                        .file_decoder_width(width),
+                    ..GgmlAsrExecutionOptions::default()
+                };
+                assert_eq!(
+                    offline_invocation_envelope_samples(&batch, rate, samples).unwrap(),
+                    limit
+                );
+            }
+        }
+    }
 
     #[test]
     fn offline_envelope_maps_longform_oracle_errors() {
@@ -2296,6 +2419,14 @@ mod tests {
             }),
         );
 
+        assert_eq!(
+            dispatch.offline_batching(&view.selected_family, None),
+            OfflineBatching::Serial
+        );
+        assert_eq!(
+            GgmlAsrExecutionDispatch::default().offline_batching(&view.selected_family, None),
+            OfflineBatching::Serial
+        );
         let result = dispatch
             .execute_view(&view)
             .expect("compatibility dispatch");

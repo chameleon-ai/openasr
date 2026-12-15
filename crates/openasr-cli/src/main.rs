@@ -49,6 +49,7 @@ mod progress;
 mod pull_cli;
 mod qualification_cli;
 mod real_family_cli;
+mod recommend_cli;
 
 use catalog_cli::*;
 use cli_args::*;
@@ -151,6 +152,7 @@ fn command_reads_the_model_store(command: &Command) -> bool {
     matches!(
         command,
         Command::List { .. }
+            | Command::Recommend(_)
             | Command::Pull { .. }
             | Command::Rm { .. }
             | Command::Doctor
@@ -369,7 +371,12 @@ async fn run() -> Result<()> {
     }
     match command {
         Command::Skill { .. } => unreachable!("handled before runtime initialization"),
-        Command::List { json } => pull_cli::list_installed(json),
+        Command::List { json } => pull_cli::list_installed(json, &native_execution_services),
+        Command::Recommend(options) => tokio::task::spawn_blocking(move || {
+            recommend_cli::run(&native_execution_services, options)
+        })
+        .await
+        .context("local recommendation worker task failed")?,
         Command::Search { query } => {
             tokio::task::spawn_blocking(move || search_models(query.as_deref()))
                 .await
@@ -459,6 +466,7 @@ async fn run() -> Result<()> {
             adapter,
             output,
             continue_on_error,
+            jobs,
             benchmark,
             yes,
             offline,
@@ -482,6 +490,7 @@ async fn run() -> Result<()> {
                     adapter: adapter.as_deref(),
                     output: output.as_deref(),
                     continue_on_error,
+                    jobs,
                     benchmark,
                     longform,
                     phrase_bias,
@@ -1541,6 +1550,13 @@ fn transcribe(
         .into());
     }
 
+    if options.jobs.is_some() && !per_file_output {
+        return Err(consent::CliExit::new(
+            consent::ExitCode::InputError,
+            "--jobs requires multiple inputs or an input directory.".to_string(),
+        )
+        .into());
+    }
     if options.benchmark {
         if per_file_output || files.len() != 1 {
             return Err(consent::CliExit::new(
@@ -1613,7 +1629,15 @@ fn transcribe(
     print_audio_input_notes(prepared.original());
     print_audio_preparation_notes(&prepared);
 
+    let preference = recommend_cli::preference(
+        native_execution_services,
+        &prepared_run,
+        &options,
+        1,
+        prepared.duration_seconds(),
+    );
     let request = TranscriptionRequest::new(prepared.path(), prepared_run.model_source.model_id)
+        .with_file_preference(preference)
         .with_source(openasr_core::RequestSource::CliTranscribe)
         .with_source_audio_format(
             prepared.original().sample_rate_hz,

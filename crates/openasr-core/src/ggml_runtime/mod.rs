@@ -116,7 +116,7 @@ pub(crate) use execution_telemetry::{
     current_execution_telemetry_collector, install_execution_telemetry_collector,
 };
 #[cfg(test)]
-pub(crate) use ffi::{GGML_TYPE_COUNT, GGML_TYPE_Q2_0, checked_ggml_type};
+pub(crate) use ffi::{GGML_TYPE_COUNT, GGML_TYPE_F8_E4M3, GGML_TYPE_Q2_0, checked_ggml_type};
 pub(crate) use ffi::{
     GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, ggml_is_quantized_checked,
 };
@@ -139,7 +139,9 @@ pub use gguf_tensor_data::{
     GgufHostTensorPayload, GgufOwnedWeightTensorPayload, GgufTensorDataReadError,
     GgufTensorDataReader, GgufWeightTensorElementType, GgufWeightTensorPayload,
 };
-pub(crate) use gguf_tensor_data::{dequantize_ggml_row_to_f32, ggml_row_size_bytes};
+pub(crate) use gguf_tensor_data::{
+    HostF16Bits, HostTensorBytes, dequantize_ggml_row_to_f32, ggml_row_size_bytes,
+};
 #[cfg(test)]
 pub(crate) use gguf_tensor_index::GgufTensorIndexSnapshot;
 pub(crate) use gguf_tensor_index::read_gguf_tensor_index_from_runtime_source_with_limits;
@@ -165,12 +167,12 @@ pub(crate) use graph_lifecycle::{
     GgmlComputeEvidenceRef, GgmlGraphLifecycleGeneration, GgmlSelectionEvidenceRef,
     current_graph_lifecycle_collector, install_graph_lifecycle_collector, mint_opaque_graph_id,
 };
+#[cfg(test)]
+pub(crate) use job_cancel::thread_job_cancel_flag_data;
 pub(crate) use job_cancel::{
     InheritedJobCancelGuard, arm_thread_job_cancel_flag, cancel_flag_requested_from_data,
-    disarm_thread_job_cancel_flag_if_current, thread_job_cancel_flag,
+    disarm_thread_job_cancel_flag_if_current, thread_job_cancel_flag, thread_job_cancel_requested,
 };
-#[cfg(test)]
-pub(crate) use job_cancel::{thread_job_cancel_flag_data, thread_job_cancel_requested};
 pub(crate) use kv_element::GgmlKvElementType;
 #[cfg(test)]
 pub(crate) use kv_element::dequantize_q8_0_rows;

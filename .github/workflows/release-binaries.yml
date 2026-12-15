@@ -81,7 +81,7 @@ jobs:
           REQUESTED_REF: ${{ inputs.ref || github.ref }}
         run: |
           set -euo pipefail
-          checkout_commit="$(git rev-parse HEAD^{commit})"
+          checkout_commit="$(git rev-parse "HEAD^{commit}")"
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || {
             echo "GITHUB_SHA is not a lowercase commit digest" >&2
             exit 1
@@ -197,9 +197,9 @@ jobs:
       # Do not let a hosted-runner image rename silently create an ABI that
       # cannot be reproduced or compared by the signed backend catalog.
       OPENASR_BACKEND_TOOLCHAIN_CONTRACT: ${{ contains(matrix.target, 'windows-msvc') && 'msvc-v143' || 'platform-default' }}
-      # Each release plugin is target-scoped. A manual diagnostic build may
-      # still override a CUDA leg explicitly; tag/workflow_call releases use
-      # the matrix target rather than emitting one opaque fatbin.
+      # Full releases compile one screened module per GPU provider. An exact
+      # diagnostic row can still build the corresponding single-target control.
+      SHARED_PLUGIN: ${{ matrix.shared_plugin && '1' || '0' }}
       OPENASR_CUDA_GPU_TARGETS: ${{ matrix.cuda_gpu_target || inputs.cuda_gpu_targets || '' }}
       OPENASR_HIP_GPU_TARGETS: ${{ matrix.hip_gpu_target || '' }}
       # AMD HIP SDK "PRO Edition" silent-installer release train, matched to
@@ -497,7 +497,7 @@ jobs:
           # headers live in cuda-cccl, cuBLAS is a lib* package (installed
           # via non-cuda-sub-packages below), and the libcuda.so driver stub
           # ggml-cuda's VMM path links against comes from cuda-driver-dev.
-          sub-packages: '["nvcc", "crt", "cudart", "cudart-dev", "cccl", "driver-dev"]'
+          sub-packages: '["nvcc", "crt", "cudart", "cudart-dev", "cccl", "driver-dev", "nvml-dev"]'
           non-cuda-sub-packages: '["libcublas", "libcublas-dev"]'
           use-github-cache: true
 
@@ -520,7 +520,9 @@ jobs:
           # the installer for either fails before any build starts. `nvcc`
           # carries the compiler payload; cudart supplies the runtime DLL,
           # cublas(+dev) the GEMM library, and thrust the CUB/CCCL headers.
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust"]'
+          # ggml includes nvml.h for GPU identification. The driver supplies
+          # nvml.dll at runtime, so only the development component is needed.
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "nvml_dev"]'
           use-github-cache: true
 
       - name: Install official Linux GPU image extras
@@ -646,12 +648,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ "$SHARED_PLUGIN" = "1" ]; then
+            output="$RUNNER_TEMP/openasr-shared"
+            python tooling/release-manifest/windows_shared_plugin.py "${{ matrix.provider }}" --build "$output"
+            echo "RELEASE_DIR=$output/x86_64-pc-windows-msvc/release" >> "$GITHUB_ENV"
+            exit 0
+          fi
           if [ "${{ matrix.distribution }}" = "plugin" ]; then
             cargo build --locked --release -p openasr-plugin-build --features "release-plugin,${{ matrix.features }}"
             exit 0
           fi
           crate="openasr-cli"
-          if [ "${{ matrix.zigbuild }}" = "true" ]; then
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu-cuda" ]; then
+            # Only the distributed Linux CUDA binary looks up adjacent libraries.
+            cargo rustc --locked --release -p "$crate" --bin openasr --features cuda -- \
+              -C "link-arg=-Wl,-rpath,\$ORIGIN/lib"
+          elif [ "${{ matrix.zigbuild }}" = "true" ]; then
             cargo zigbuild --release -p "${crate}" --target ${{ matrix.rust_target }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
           else
             cargo build --release -p "${crate}" ${{ matrix.rust_target && format('--target {0}', matrix.rust_target) || '' }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
@@ -719,11 +731,22 @@ jobs:
           mkdir -p "$dist_dir/docs"
           cp "${RELEASE_DIR}/${{ matrix.binary_name }}" "$dist_dir/"
           if [ "${{ matrix.features }}" = "cuda" ]; then
-            # The CUDA exe dlopens the CUDA runtime; ship NVIDIA's
-            # redistributable runtime .so files so end users only need a
-            # GPU driver, not a CUDA toolkit install.
-            find "${CUDA_PATH}/lib64" -maxdepth 1 \( -name 'libcudart.so*' -o -name 'libcublas.so*' -o -name 'libcublasLt.so*' \) \
-              -exec cp {} "$dist_dir/" \;
+            # Toolkit lib64 can itself be a symlink. Copy only the three
+            # runtime SONAMEs the ELF needs, never the driver or its stub.
+            mkdir -p "$dist_dir/lib"
+            dynamic=$(readelf -d "$dist_dir/openasr")
+            for lib in libcudart libcublas libcublasLt; do
+              soname=$(awk -F '[][]' -v lib="$lib" '$1 ~ /NEEDED/ && index($2,lib ".so.") == 1 { print $2 }' <<<"$dynamic")
+              [[ "$soname" =~ ^(libcudart|libcublas|libcublasLt)\.so\.[0-9]+$ ]] || exit 1
+              cp -L "$CUDA_PATH/lib64/$soname" "$dist_dir/lib/$soname"
+            done
+            # libcuda.so.1 is provided by the driver on the target machine.
+            # Verify that the other libraries resolve inside the staged tree.
+            resolved=$(env -u LD_LIBRARY_PATH ldd "$dist_dir/openasr")
+            for file in "$dist_dir"/lib/*.so.*; do
+              actual=$(awk -v lib="$(basename "$file")" '$1 == lib { print $3 }' <<<"$resolved")
+              test "$file" -ef "$actual" || { echo "Wrong CUDA runtime for $file: $actual" >&2; exit 1; }
+            done
           fi
           if [ "${{ matrix.features }}" = "hip" ]; then
             # The HIP exe dlopens the ROCm runtime + rocBLAS; ship them (and
@@ -763,7 +786,9 @@ jobs:
             Copy-Item (Join-Path $env:RELEASE_DIR "openasr-backend-packs\$provider\openasr-backend-host-abi-v1.json") $distDir -Force
             Copy-Item (Join-Path $env:RELEASE_DIR "openasr-backend-packs\$provider\openasr-backend-build-v1.json") $distDir -Force
             Add-Content $env:GITHUB_ENV "PLUGIN_ASSET_PATH=$pluginAsset"
-            $targetPack = if ($provider -eq "cuda") {
+            $targetPack = if ($env:SHARED_PLUGIN -eq "1") {
+              "shared"
+            } elseif ($provider -eq "cuda") {
               "sm_${{ matrix.cuda_gpu_target }}"
             } elseif ($provider -eq "hip") {
               "${{ matrix.hip_gpu_target }}"
@@ -1216,6 +1241,11 @@ jobs:
           fi
           python_bin="python3"
           command -v python3 >/dev/null 2>&1 || python_bin="python"
+          if [ "$SHARED_PLUGIN" = "1" ]; then
+            output_args=(--shared-out-dir dist)
+          else
+            output_args=(--require-single-target --out "dist/${BACKEND_PACK_NAME}")
+          fi
           "$python_bin" tooling/release-manifest/backend_catalog.py compile \
             --build-manifest "$DIST_DIR/openasr-backend-build-v1.json" \
             --provider "${{ matrix.provider }}" \
@@ -1247,7 +1277,10 @@ jobs:
             paths="${paths}"$'\n'"dist/${VENDOR_ASSET_NAME}"
           fi
           if [ "${{ matrix.distribution }}" = "plugin" ]; then
-            paths="${paths}"$'\n'"dist/${BACKEND_PACK_NAME}"
+            for entry in dist/backend-pack-*.json; do
+              test -s "$entry"
+              paths="${paths}"$'\n'"$entry"
+            done
           fi
           {
             echo "UPLOAD_PATHS<<UPLOAD_PATHS_EOF"

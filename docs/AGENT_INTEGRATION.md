@@ -43,6 +43,21 @@ Prerequisite: the `openasr` binary must be on `PATH` (`cargo install
 --path crates/openasr-cli` from a source checkout, or a released binary).
 The Skill itself does not install OpenASR.
 
+### Local file batches
+
+```sh
+openasr transcribe clips/ --model cohere-transcribe-2.0-nano:q4_k \
+  --offline --jobs 4 -f json -o transcripts/
+```
+
+Use an installed pack. `--jobs` accepts 1 through 8 for multiple inputs or a directory. The default is one unless the user has [calibrated the installed pack](design/local-calibration.md) on this device. All built-in ASR models can reuse an exclusive runtime for compatible clips up to 30 seconds in the same command. Reading and preparing files can overlap even when the model processes them one at a time. Cohere Transcribe 2 and Nano can also decode multiple rows together. Each clip keeps its own tokens and timestamps. The requested count is an upper bound. Available memory, audio preparation, model support and arrival order can reduce it. Long clips, custom segmentation, speaker identification, subtitle export and unsupported executors keep their usual execution path.
+
+More lanes need extra working memory. A full window can delay the first result, and numerical differences may change a few tokens. Use `--jobs 1` for serial file execution. This option never forces parallel slices within a long recording.
+
+The CLI writes results in input order. A prepared group may already have finished when the first error is reported. By default the CLI preserves earlier outputs and stops before writing later files or dispatching the next group. With `--continue-on-error` it reports failed files, proceeds with the remaining results and exits with an error if any file failed. An input preparation or output write error belongs to that file. A failed shared execution graph can fail every participating clip. The CLI does not replay the failed group on another unapproved device.
+
+See the [offline memory measurements](design/offline-memory.md) for details.
+
 ## 2. Local HTTP API path
 
 ```bash

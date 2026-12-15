@@ -1983,7 +1983,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                     crate::models::cohere_v2::CohereV2Executor,
                 >,
             execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
-            execution_capabilities: COHERE_V2_EXECUTION,
+            execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
             phrase_bias: OpenAsrPhraseBiasStrategy::Always,
             supports_translation_task: false,
             supports_source_language_hint: true,
@@ -3766,6 +3766,18 @@ mod tests {
         OpenAsrArchitectureRegistry::with_builtins()
             .validate_references()
             .expect("builtins must satisfy inventory invariants");
+    }
+
+    #[test]
+    fn cohere_v2_uses_the_same_full_device_routes_as_other_single_stage_families() {
+        let registry = OpenAsrArchitectureRegistry::with_builtins();
+        let descriptor = registry
+            .find_by_model_architecture(COHERE_V2_GGML_ARCHITECTURE_ID)
+            .expect("Cohere v2 must be registered");
+        assert_eq!(
+            descriptor.execution_contract.execution_capabilities,
+            CPU_AND_FULL_DEVICE_EXECUTION
+        );
     }
 
     #[test]
