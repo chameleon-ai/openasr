@@ -55,6 +55,17 @@ pub(crate) const NEMOTRON_TRANSCRIBE_FALLBACK_PROMPT: &str = "Transcribe the fol
 /// candidate still has to clear the same CTC-evidence adoption gates.
 pub(crate) const NEMOTRON_TRANSCRIBE_NO_MARKUP_PROMPT: &str = "Transcribe every spoken word in the audio as plain words. Do not output event tags, style tags, speaker tags, or any angle-bracket markup. Output: transcript only. <|audio|>";
 
+/// Guard-tail re-decode window-size ladder (seconds, descending). A guard
+/// cut's uncovered tail can be long enough that even a spliced tail-only
+/// re-decode loops into the repeat guard (gilbert's [38,58] tail: 21 s of
+/// four fast back-to-back sentences collapse the full-tail pass before a
+/// single word is placed, while the onboarding probes measured the same
+/// speech shape decoding cleanly at ~15 s windows). The rescue walk decodes
+/// the tail in windows of these sizes, largest fitting step first, advancing
+/// past each window's last adopted word. The whole tail fitting one window
+/// reproduces the pre-ladder behavior exactly.
+pub(crate) const NEMOTRON_GUARD_TAIL_LADDER_STEPS: [f32; 2] = [15.0, 10.0];
+
 pub(crate) const NEMOTRON_TRANSCRIBE_MAX_OUTPUT_TOKENS: usize = 21664;
 pub(crate) const NEMOTRON_TRANSCRIBE_MIN_OUTPUT_TOKENS: usize = 24;
 pub(crate) const NEMOTRON_TRANSCRIBE_OUTPUT_TOKENS_PER_SECOND: f32 = 6.0;

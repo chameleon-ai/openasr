@@ -28,7 +28,7 @@ use super::ctc_align::{
     AlignmentConfig, AlignmentInputs, align_record, alignment_targets, clean_sot_transcript,
     public_words,
 };
-use super::ctc_head::{CTC_BLANK_ID, CTC_UPSAMPLING, CTC_VOCAB_SIZE, CtcHeadRuntime, bf16_round};
+use super::ctc_head::{CTC_BLANK_ID, CTC_D_MODEL, CTC_UPSAMPLING, CTC_VOCAB_SIZE, CtcHeadRuntime, bf16_round};
 use super::ctc_spm::CtcSpm;
 use super::decode_executor::NemotronDecodeScratch;
 use super::decode_executor::NemotronTranscribeDecodeSession;
@@ -451,14 +451,21 @@ fn nemotron_transcript_words(
         max_word_frames: 12 * CTC_UPSAMPLING,
         ..Default::default()
     };
+    // Windowed geometry: `states`/`activity10` may be a sub-range of the
+    // slice's encoder output (the guard-tail walk aligns one window's text
+    // against that window's frames). The alignment grid must describe the
+    // states actually passed, or the word windows are measured against a
+    // grid wider than the audio the text was decoded from.
     let inputs = AlignmentInputs {
         log_probs: &emissions,
         frames: ctc_frames,
         speaker_probs: Some(speaker_probs),
-        speaker_frames: enc_frames,
+        speaker_frames: state_frames,
         speakers,
         activity10: Some(activity10),
-        label_frames: enc_frames.min(8 * enc_frames),
+        // `activity10` is the 10 ms grid: 8 rows per 80 ms frame (the
+        // reference passes `probs10.size() / n_spk` rows).
+        label_frames: (state_frames * 8).min(8 * enc_frames),
         label_speakers: speakers,
         label_seconds: 0.01,
         duration: f64::from(duration),
@@ -1414,7 +1421,8 @@ impl NemotronTranscribeGgmlExecutor {
                      states: &[f32],
                      state_frames: usize,
                      duration: f32,
-                     time_offset: f64|
+                     time_offset: f64,
+                     activity_from_frame: usize|
                      -> Option<NemotronCtcEvidence> {
                         if !word_timestamps || state_frames == 0 {
                             return None;
@@ -1424,27 +1432,112 @@ impl NemotronTranscribeGgmlExecutor {
                             return None;
                         }
                         let ctc_frames = state_frames * CTC_UPSAMPLING;
-                        let targets = alignment_targets(ctc_spm, &transcript, CTC_BLANK_ID, ctc_frames)
-                            .ok()?;
-                        let logits = ctc_head
+                        let targets = match alignment_targets(ctc_spm, &transcript, CTC_BLANK_ID, ctc_frames)
+                        {
+                            Ok(t) => t,
+                            Err(reason) => {
+                                eprintln!(
+                                    "openasr_nemotron_transcribe stage=ctc_evidence event=targets_failed reason={reason} state_frames={state_frames} text_chars={}",
+                                    transcript.chars().count()
+                                );
+                                return None;
+                            }
+                        };
+                        // The CTC head runs over a STATE-RANGE slice (the
+                        // window's own frames for a guard-tail window), not
+                        // the whole encoder output: every grid the alignment
+                        // consumes must describe the states actually passed,
+                        // or the word windows are measured against a grid
+                        // wider than the audio the text was decoded from (and
+                        // the head's own shape check fails on the mismatch).
+                        // `activity_from_frame` is the 80 ms frame the state
+                        // range starts at, so the Sortformer activity below is
+                        // cut to the same range.
+                        let logits = match ctc_head
                             .logits(states, state_frames, &targets.columns)
-                            .ok()?;
+                        {
+                            Ok(l) => l,
+                            Err(error) => {
+                                eprintln!(
+                                    "openasr_nemotron_transcribe stage=ctc_evidence event=logits_failed reason={error} state_frames={state_frames}"
+                                );
+                                return None;
+                            }
+                        };
                         let _ = ctc_head.release_transient_compute_memory();
                         let emissions: Vec<f32> = logits.iter().map(|&v| bf16_round(v)).collect();
+                        // Windowed speaker/activity grids: the encoder's
+                        // 80 ms `speaker_probs` is speaker-major
+                        // (`[spk * frames + t]`), so its sub-range is a
+                        // strided copy per speaker into the aligner's
+                        // frame-major layout. The 10 ms `speaker_probs10` is
+                        // frame-major (`[t10 * speakers + spk]`, 8 rows of
+                        // 8 speakers per 80 ms frame -- see the ggml shape
+                        // `(n_spk, 8T)` with ne0 = speakers), so the window's
+                        // sub-range is one contiguous slice. A whole-slice
+                        // range passes the prebuilt arrays through unchanged.
+                        // The window's own activity grid is what the
+                        // diarization refinement must see: whole-slice
+                        // activity would place the window's words against
+                        // audio intervals they never sat in (every word
+                        // unmatched -> the failed-anchor gate rejects the
+                        // candidate).
+                        let win_speaker_probs: Vec<f32>;
+                        let speaker_ref: &[f32] = if state_frames == encoder_output.frames
+                            && activity_from_frame == 0
+                        {
+                            &speaker_probs
+                        } else {
+                            win_speaker_probs = (0..(state_frames * ev_speakers))
+                                .map(|i| {
+                                    let t = i / ev_speakers;
+                                    let spk = i % ev_speakers;
+                                    encoder_output.speaker_probs
+                                        [spk * encoder_output.frames + activity_from_frame + t]
+                                })
+                                .collect();
+                            &win_speaker_probs
+                        };
+                        let win_activity10: Vec<f32>;
+                        let activity_ref: &[f32] = if state_frames == encoder_output.frames
+                            && activity_from_frame == 0
+                        {
+                            &encoder_output.speaker_probs10
+                        } else {
+                            let end10 = (activity_from_frame + state_frames)
+                                .min(encoder_output.frames)
+                                * 8;
+                            win_activity10 = encoder_output.speaker_probs10
+                                [activity_from_frame * 8 * ev_speakers..end10 * ev_speakers]
+                                .to_vec();
+                            &win_activity10
+                        };
                         let inputs = AlignmentInputs {
                             log_probs: &emissions,
                             frames: ctc_frames,
-                            speaker_probs: Some(&speaker_probs),
-                            speaker_frames: encoder_output.frames,
+                            speaker_probs: Some(speaker_ref),
+                            speaker_frames: state_frames,
                             speakers: ev_speakers,
-                            activity10: Some(&encoder_output.speaker_probs10),
-                            label_frames: frames.min(8 * encoder_output.frames),
+                            activity10: Some(activity_ref),
+                            // The activity grid counts 10 ms rows (8 per 80 ms
+                            // frame); the reference passes `activity10_frames
+                            // = probs10.size() / n_spk` (ctc_timestamp.cpp).
+                            label_frames: state_frames * 8,
                             label_speakers: ev_speakers,
                             label_seconds: 0.01,
                             duration: f64::from(duration),
                             time_offset,
                         };
-                        let aligned = align_record(&targets, &inputs, &ev_config).ok()?;
+                        let aligned = match align_record(&targets, &inputs, &ev_config) {
+                            Ok(a) => a,
+                            Err(reason) => {
+                                eprintln!(
+                                    "openasr_nemotron_transcribe stage=ctc_evidence event=align_failed reason={reason} state_frames={state_frames} text_chars={}",
+                                    transcript.chars().count()
+                                );
+                                return None;
+                            }
+                        };
                         // The Viterbi score accumulates a term on EVERY frame
                         // (mostly blank), so normalising by label count rewards
                         // short hallucinated texts. Per-frame normalisation keeps
@@ -1475,6 +1568,27 @@ impl NemotronTranscribeGgmlExecutor {
                         };
                         let failed = aligned.failed_streams.len()
                             + aligned.refinement.unmatched_words.max(0) as usize;
+                        if std::env::var("OPENASR_NEMOTRON_GUARD_TAIL_DEBUG").is_ok() {
+                            for w in aligned.words.iter().take(6) {
+                                eprintln!(
+                                    "openasr_nemotron_transcribe stage=ctc_evidence event=word w={:?} start={:.3} end={:.3} col={}",
+                                    w.word, w.start, w.end, w.column
+                                );
+                            }
+                            for seg in aligned.diarization.iter().take(6) {
+                                eprintln!(
+                                    "openasr_nemotron_transcribe stage=ctc_evidence event=seg spk={} start={:.3} end={:.3}",
+                                    seg.speaker, seg.start, seg.end
+                                );
+                            }
+                            eprintln!(
+                                "openasr_nemotron_transcribe stage=ctc_evidence event=detail state_frames={state_frames} offset={time_offset} words={} failed_streams={} unmatched={} diarization_segments={} mean={mean:.3} density={density:.3}",
+                                aligned.words.len(),
+                                aligned.failed_streams.len(),
+                                aligned.refinement.unmatched_words,
+                                aligned.diarization.len(),
+                            );
+                        }
                         Some(NemotronCtcEvidence {
                             mean,
                             density,
@@ -1588,6 +1702,13 @@ impl NemotronTranscribeGgmlExecutor {
                 // later `result = ...` recovery assignments.
                 let raw_text = result.text.trim().to_owned();
                 let mut text = strip_scaffolding_markup(&raw_text, in_decoder_speakers);
+                // Remember whether the PRIMARY decode tripped the guard: the
+                // tail gate below must see the primary's stop reason even when
+                // a later recovery pass (ladder round or empty-output
+                // fallback) replaced `result` with a different stop reason.
+                let primary_stop_was_guard_cut =
+                    result.stop_reason
+                        == crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::DegenerateRepeatGuard;
                 // A clean stop with no output is the model saying "nothing
                 // here" (music, room tone): the fallback prompt would invent
                 // a transcript. Recover only when the decode was cut short or
@@ -1632,6 +1753,7 @@ impl NemotronTranscribeGgmlExecutor {
                         encoder_output.frames,
                         audio_duration_seconds,
                         0.0,
+                        0,
                     );
                     eprintln!(
                         "openasr_nemotron_transcribe stage=temperature_ladder event=ladder_start stop_reason={:?} incumbent={:?}",
@@ -1705,6 +1827,7 @@ impl NemotronTranscribeGgmlExecutor {
                             encoder_output.frames,
                             audio_duration_seconds,
                             0.0,
+                            0,
                         ) else {
                             continue;
                         };
@@ -1791,6 +1914,7 @@ impl NemotronTranscribeGgmlExecutor {
                             encoder_output.frames,
                             audio_duration_seconds,
                             0.0,
+                            0,
                         ) {
                             Some(evidence) => {
                                 let ok = nemotron_recovery_adoptable(evidence, None);
@@ -1828,6 +1952,28 @@ impl NemotronTranscribeGgmlExecutor {
                         }
                     }
                 }
+                // The guard-cut tail gate reads the PRIMARY decode's stop
+                // reason: a later recovery pass (ladder round, empty-output
+                // fallback) that ends clean would otherwise hide the cut --
+                // the fallback's loop tokens are stripped, its result can
+                // carry a clean stop, and the slice's uncovered tail would
+                // then skip the window-ladder rescue entirely (gilbert's
+                // [38,58] slice: primary collapsed into scaffolding markup
+                // and exhausted its budget, the ladder round tripped the
+                // guard but was discarded as truncated, and the gate saw
+                // only the surviving clean-stop result and never ran).
+                // A hard cut whose text strips to empty joins the gate on
+                // either hard-stop reason: nothing was placed, the whole
+                // window is uncovered, and the walk's per-window
+                // CTC-evidence gates are what keep a bed from being
+                // re-decoded into text.
+                let primary_cut = matches!(
+                    result.stop_reason,
+                    crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::DegenerateRepeatGuard
+                        | crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::BudgetExhausted
+                );
+                let guard_cut = primary_stop_was_guard_cut
+                    || (primary_cut && text.is_empty());
 
                 // --- Guard-cut tail continuation (P0 step 1) ---
                 // When the shared driver's degenerate-repeat guard cut the
@@ -1849,11 +1995,12 @@ impl NemotronTranscribeGgmlExecutor {
                 let head_text_for_coverage = text.clone();
                 let mut continuation_words: Vec<crate::api::backend::WordTimestamp> = Vec::new();
                 let mut continuation_text = String::new();
-                if result.stop_reason
-                    == crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::DegenerateRepeatGuard
-                    && !in_decoder_speakers
-                    && word_timestamps
-                {
+                eprintln!(
+                    "openasr_nemotron_transcribe stage=guard_tail event=gate stop_reason={:?} in_decoder_speakers={in_decoder_speakers} word_timestamps={word_timestamps} text_is_empty={}",
+                    result.stop_reason,
+                    text.is_empty()
+                );
+                if guard_cut && !in_decoder_speakers && word_timestamps {
                     let head_words_for_coverage = nemotron_transcript_words(
                         &mut prepared.ctc_head,
                         &prepared.ctc_spm,
@@ -1929,131 +2076,291 @@ impl NemotronTranscribeGgmlExecutor {
                         // The plan's audio-row placeholder must match the
                         // spliced row count, or the prefill embedding has
                         // fewer rows than the prompt token ids expect.
-                        let tail_audio_rows = encoder_output.frames - tail_from;
-                        let tail_projections: Vec<f32> = projections[tail_from * 2688..].to_vec();
-                        let tail_result = decode_pass(
-                            &mut prepared.decoder,
-                            &prepared.embed_table,
-                            &tail_plan,
-                            tail_projections.as_slice(),
-                            &mut decode_scratch,
-                            0.0,
-                            0,
-                            tail_duration,
-                            tail_audio_rows,
-                        )?;
-                        let tail_text =
-                            strip_scaffolding_markup(tail_result.text.trim(), in_decoder_speakers);
-                        if tail_text.is_empty() {
+                        // Window-size ladder: a long uncovered tail can still
+                        // loop into the guard even when spliced without the
+                        // head's frames (gilbert's [38,58] tail is 21 s of
+                        // four fast back-to-back sentences; every full-tail
+                        // pass collapses into the same n-gram cycle before a
+                        // word is placed). The onboarding probes measured the
+                        // same shape decoding cleanly at ~15 s windows, so the
+                        // walk decodes from a moving start in fixed-length
+                        // windows, splicing exactly one ladder step of encoder
+                        // rows per pass (no more: the guard is a function of
+                        // the audio the decoder actually sees), advancing past
+                        // each window's last adopted word, and repeating until
+                        // the remaining tail is below one ladder step. A
+                        // window whose decode comes back empty or fails its
+                        // evidence gate still advances by the full step, so a
+                        // stubborn sub-window can never stall the rest of the
+                        // tail. When the tail fits one step the first window
+                        // IS the whole tail and this is the pre-ladder
+                        // behavior.
+                        let ladder = prompt::NEMOTRON_GUARD_TAIL_LADDER_STEPS;
+                        let mut win_from = tail_from;
+                        // The guard-tail walk runs on the TAIL's own frame
+                        // index: `win_from` counts encoder frames from
+                        // `tail_from`, and every splice/evidence/alignment
+                        // offset adds `tail_from` back to reach slice /
+                        // absolute time. (Slicing `asr_states`/`projections`
+                        // with the tail-relative index would read past the
+                        // tail's end into whatever follows in memory.)
+                        let tail_frame_offset = tail_from;
+                        let tail_frames = encoder_output.frames - tail_from;
+                        // The CTC head's state width (the ASR tap's d_model),
+                        // NOT the decoder's 2688 embedding width: slicing
+                        // `asr_states` with the decoder width would misalign
+                        // every window's state range.
+                        let d_model = CTC_D_MODEL;
+                        while win_from < tail_frames {
+                            let target_rows = tail_frames - win_from;
+                            // The largest ladder step that fits the remaining
+                            // tail: the last window terminates the walk inside
+                            // the slice, and the retry ladder below only
+                            // shrinks from there.
+                            let win_seconds = target_rows as f32 * frame_seconds;
+                            let step_seconds = ladder
+                                .iter()
+                                .copied()
+                                .find(|&step| win_seconds >= step)
+                                .unwrap_or(ladder[ladder.len() - 1]);
+                            let win_rows = ((step_seconds / frame_seconds) as usize)
+                                .min(target_rows)
+                                .max(1);
+                            let abs_from = tail_frame_offset + win_from;
+                            let win_projections: Vec<f32> = projections
+                                [abs_from * 2688..(abs_from + win_rows) * 2688]
+                                .to_vec();
                             eprintln!(
-                                "openasr_nemotron_transcribe stage=guard_tail event=empty_tail stop_reason={:?}",
-                                tail_result.stop_reason
+                                "openasr_nemotron_transcribe stage=guard_tail event=window from_frame={win_from} tail_seconds={win_seconds:.2} step={step_seconds:.1} rows={win_rows}"
                             );
-                        } else if tail_text.split_whitespace().count()
-                            < NEMOTRON_CONTINUATION_MIN_WORDS
-                        {
-                            eprintln!(
-                                "openasr_nemotron_transcribe stage=guard_tail event=rejected reason=too_few_words text={tail_text:?}"
-                            );
-                        } else {
-                            // Tail-restricted evidence: the CTC head scores the
-                            // tail text against ONLY the tail's encoder frames,
-                            // so a hallucination over the head's music bed
-                            // cannot borrow score from frames the tail decode
-                            // never saw. Adoption keeps the calibrated gates
-                            // (word floor, score floor, failed-anchor rule);
-                            // the incumbent margin is meaningless here (the
-                            // head and tail cover disjoint audio).
-                            let d_model =
-                                super::encoder_graph::NEMOTRON_TRANSCRIBE_ASR_CONFIG.d_model;
-                            let tail_frame_count = encoder_output.frames - tail_from;
-                            let tail_time_offset = tail_from as f64 * f64::from(frame_seconds);
-                            let tail_evidence = ctc_evidence(
-                                &mut prepared.ctc_head,
-                                &prepared.ctc_spm,
-                                &tail_text,
-                                &encoder_output.asr_states[tail_from * d_model..],
-                                tail_frame_count,
-                                audio_duration_seconds,
-                                tail_time_offset,
-                            );
-                            let adoptable = match tail_evidence {
-                                Some(evidence) => {
-                                    // The whole-window shape is anchorless when
-                                    // the primary decode placed no word at all
-                                    // (`head_coverage` None): its tail re-decode
-                                    // covers the entire slice. Only that shape
-                                    // opts into the wider diluted-mean ceiling;
-                                    // an anchored cut keeps the strict bar.
-                                    let ok = nemotron_recovery_adoptable_with(
-                                        evidence,
-                                        None,
-                                        head_coverage.is_none(),
-                                    );
-                                    if ok {
-                                        eprintln!(
-                                            "openasr_nemotron_transcribe stage=guard_tail event=accepted_evidence score={:.3} density={:.3} coverage={:.3} words={} failed={} text={tail_text:?}",
-                                            evidence.mean,
-                                            evidence.density,
-                                            evidence.coverage,
-                                            evidence.words,
-                                            evidence.failed
-                                        );
-                                    } else {
-                                        eprintln!(
-                                            "openasr_nemotron_transcribe stage=guard_tail event=rejected_evidence score={:.3} density={:.3} coverage={:.3} words={} failed={} text={tail_text:?}",
-                                            evidence.mean,
-                                            evidence.density,
-                                            evidence.coverage,
-                                            evidence.words,
-                                            evidence.failed
-                                        );
-                                    }
-                                    ok
-                                }
-                                None => false,
-                            };
-                            if adoptable {
-                                // Align the tail text against the tail frames
-                                // and offset the word times into slice time.
-                                // The head text keeps its own whole-slice
-                                // alignment below (the appended text is
-                                // re-aligned there and would double-count the
-                                // tail), so only the tail's own words are kept
-                                // here; the merge after that alignment joins
-                                // them with the head's.
-                                let tail_states = &encoder_output.asr_states[tail_from * d_model..];
-                                let tail_words = nemotron_transcript_words(
+                            let tail_result = decode_pass(
+                                &mut prepared.decoder,
+                                &prepared.embed_table,
+                                &tail_plan,
+                                win_projections.as_slice(),
+                                &mut decode_scratch,
+                                0.0,
+                                0,
+                                (win_rows as f32) * frame_seconds,
+                                win_rows,
+                            )?;
+                            let tail_text =
+                                strip_scaffolding_markup(tail_result.text.trim(), in_decoder_speakers);
+                            if std::env::var("OPENASR_NEMOTRON_GUARD_TAIL_DEBUG").is_ok() {
+                                eprintln!(
+                                    "openasr_nemotron_transcribe stage=guard_tail event=window_raw from_frame={win_from} stop={:?} raw={:?} stripped={:?}",
+                                    tail_result.stop_reason,
+                                    tail_result.text.chars().take(120).collect::<String>(),
+                                    tail_text.chars().take(120).collect::<String>()
+                                );
+                            }
+                            let window_end = win_from + win_rows;
+                            if tail_text.is_empty() {
+                                eprintln!(
+                                    "openasr_nemotron_transcribe stage=guard_tail event=empty_window stop_reason={:?} from_frame={win_from} raw={:?}",
+                                    tail_result.stop_reason,
+                                    tail_result.text.chars().take(60).collect::<String>()
+                                );
+                            } else if tail_text.split_whitespace().count()
+                                < NEMOTRON_CONTINUATION_MIN_WORDS
+                            {
+                                eprintln!(
+                                    "openasr_nemotron_transcribe stage=guard_tail event=rejected reason=too_few_words text={tail_text:?}"
+                                );
+                            } else {
+                                // Window-restricted evidence: the CTC head
+                                // scores the window text against ONLY the
+                                // window's encoder frames, so a hallucination
+                                // over the head's music bed cannot borrow
+                                // score from frames this decode never saw.
+                                // Adoption keeps the calibrated gates (word
+                                // floor, score floor, failed-anchor rule); the
+                                // incumbent margin is meaningless here (the
+                                // head and tail cover disjoint audio).
+                                let win_time_offset =
+                                    (tail_frame_offset + win_from) as f64 * f64::from(frame_seconds);
+                                let tail_evidence = ctc_evidence(
                                     &mut prepared.ctc_head,
                                     &prepared.ctc_spm,
-                                    &speaker_probs,
-                                    encoder_output.frames,
-                                    &encoder_output.speaker_probs10,
                                     &tail_text,
-                                    tail_states,
-                                    tail_frame_count,
-                                    tail_time_offset,
+                                    &encoder_output.asr_states[abs_from * d_model
+                                        ..(abs_from + win_rows) * d_model],
+                                    win_rows,
                                     audio_duration_seconds,
+                                    win_time_offset,
+                                    abs_from,
                                 );
-                                match tail_words {
-                                    Some(tail_words) => {
-                                        // The head's whole-slice alignment
-                                        // below runs on the head text alone;
-                                        // appending the tail text there would
-                                        // make the aligner double-place it, so
-                                        // the tail's own words (aligned here
-                                        // against the tail frames) are merged
-                                        // in after that alignment instead.
-                                        continuation_text = tail_text.clone();
-                                        continuation_words = tail_words;
+                                let adoptable = match tail_evidence {
+                                    Some(evidence) => {
+                                        // The whole-window shape is anchorless
+                                        // when the primary decode placed no
+                                        // word at all (`head_coverage` None):
+                                        // its tail re-decode covers the entire
+                                        // slice. Only that shape opts into the
+                                        // wider diluted-mean ceiling; an
+                                        // anchored cut keeps the strict bar.
+                                        let ok = nemotron_recovery_adoptable_with(
+                                            evidence,
+                                            None,
+                                            head_coverage.is_none(),
+                                        );
+                                        if ok {
+                                            eprintln!(
+                                                "openasr_nemotron_transcribe stage=guard_tail event=accepted_evidence score={:.3} density={:.3} coverage={:.3} words={} failed={} text={tail_text:?}",
+                                                evidence.mean,
+                                                evidence.density,
+                                                evidence.coverage,
+                                                evidence.words,
+                                                evidence.failed
+                                            );
+                                        } else {
+                                            eprintln!(
+                                                "openasr_nemotron_transcribe stage=guard_tail event=rejected_evidence score={:.3} density={:.3} coverage={:.3} words={} failed={} text={tail_text:?}",
+                                                evidence.mean,
+                                                evidence.density,
+                                                evidence.coverage,
+                                                evidence.words,
+                                                evidence.failed
+                                            );
+                                        }
+                                        ok
                                     }
                                     None => {
                                         eprintln!(
-                                            "openasr_nemotron_transcribe stage=guard_tail event=alignment_unavailable status=degraded"
+                                            "openasr_nemotron_transcribe stage=guard_tail event=evidence_unavailable from_frame={win_from} text={tail_text:?}"
                                         );
+                                        false
+                                    }
+                                };
+                                if adoptable {
+                                    // Align the window text against the
+                                    // window's frames and offset the word
+                                    // times into slice time. The head text
+                                    // keeps its own whole-slice alignment
+                                    // below (the appended text is re-aligned
+                                    // there and would double-count the tail),
+                                    // so only the window's own words are kept
+                                    // here; the merge after that alignment
+                                    // joins them with the head's.
+                                    // Windowed speaker/activity grids: the
+                                    // encoder's 80 ms `speaker_probs` is
+                                    // speaker-major, so its sub-range is a
+                                    // strided copy per speaker into the
+                                    // aligner's frame-major layout; the 10 ms
+                                    // `speaker_probs10` is frame-major
+                                    // (`[t10 * speakers + spk]`, 8 rows of 8
+                                    // speakers per 80 ms frame), so the
+                                    // window's sub-range is one contiguous
+                                    // slice (same shape the evidence closure
+                                    // builds for its own alignment). A
+                                    // whole-slice window passes the prebuilt
+                                    // arrays through unchanged.
+                                    let win_speaker_probs: Vec<f32>;
+                                    let speaker_ref: &[f32] = if win_rows == tail_frames
+                                        && tail_frame_offset == 0
+                                    {
+                                        &speaker_probs
+                                    } else {
+                                        let ev_speakers =
+                                            super::encoder_graph::NEMOTRON_TRANSCRIBE_NUM_SPEAKERS;
+                                        win_speaker_probs = (0..(win_rows * ev_speakers))
+                                            .map(|i| {
+                                                let t = i / ev_speakers;
+                                                let spk = i % ev_speakers;
+                                                encoder_output.speaker_probs
+                                                    [spk * encoder_output.frames + abs_from + t]
+                                            })
+                                            .collect();
+                                        &win_speaker_probs
+                                    };
+                                    let win_activity10: Vec<f32>;
+                                    let activity10_ref: &[f32] =
+                                        if win_rows == tail_frames && tail_frame_offset == 0 {
+                                            &encoder_output.speaker_probs10
+                                        } else {
+                                            let ev_speakers =
+                                                super::encoder_graph::NEMOTRON_TRANSCRIBE_NUM_SPEAKERS;
+                                            let end10 = (abs_from + win_rows)
+                                                .min(encoder_output.frames)
+                                                * 8;
+                                            win_activity10 = encoder_output.speaker_probs10
+                                                [abs_from * 8 * ev_speakers..end10 * ev_speakers]
+                                                .to_vec();
+                                            &win_activity10
+                                        };
+                                    let tail_words = nemotron_transcript_words(
+                                        &mut prepared.ctc_head,
+                                        &prepared.ctc_spm,
+                                        speaker_ref,
+                                        encoder_output.frames,
+                                        activity10_ref,
+                                        &tail_text,
+                                        &encoder_output.asr_states[abs_from * d_model
+                                            ..(abs_from + win_rows) * d_model],
+                                        win_rows,
+                                        win_time_offset,
+                                        audio_duration_seconds,
+                                    );
+                                    match tail_words {
+                                        Some(window_words) => {
+                                            // The head's whole-slice alignment
+                                            // below runs on the head text
+                                            // alone; appending the window text
+                                            // there would make the aligner
+                                            // double-place it, so each window's
+                                            // own words (aligned here against
+                                            // its frames) are merged in after
+                                            // that alignment instead.
+                                            if !continuation_text.is_empty() {
+                                                continuation_text.push(' ');
+                                            }
+                                            continuation_text.push_str(&tail_text);
+                                            // The window's words stay as
+                                            // placed; the walk advances by the
+                                            // window's own row count below, so
+                                            // the next window picks up exactly
+                                            // the frames this one did not
+                                            // cover. The aligner may stretch
+                                            // the window's text over frames
+                                            // beyond the window (its emission
+                                            // grid bounds the path, not where
+                                            // the text sits), so advancing past
+                                            // the last placed word instead
+                                            // would skip the remaining tail
+                                            // (gilbert's window 1 placed words
+                                            // to ~58 s of a 15 s window and the
+                                            // walk jumped straight past window
+                                            // 2's audio).
+                                            continuation_words.extend(window_words);
+                                        }
+                                        None => {
+                                            eprintln!(
+                                                "openasr_nemotron_transcribe stage=guard_tail event=alignment_unavailable status=degraded from_frame={win_from}"
+                                            );
+                                        }
                                     }
                                 }
                             }
+                            // Either way the walk moves forward by at least
+                            // the step: an unrecovered window is skipped, not
+                            // retried at a shorter step (the retry shapes --
+                            // ladder rung, fallback prompt, whole-tail pass --
+                            // were all measured on this audio and every one
+                            // collapsed into the same loop; a shorter window
+                            // only re-buys the same pass at a third of the
+                            // audio). The next window picks up the remaining
+                            // tail.
+                            win_from = window_end;
+                        }
+                        // Sort the adopted words once, after the walk
+                        // finished; the merge after the head alignment joins
+                        // them with the head's.
+                        if !continuation_words.is_empty() {
+                            continuation_words.sort_by(|a, b| {
+                                a.start
+                                    .total_cmp(&b.start)
+                                    .then(a.end.total_cmp(&b.end))
+                            });
                         }
                     }
                 }
@@ -2111,7 +2418,10 @@ impl NemotronTranscribeGgmlExecutor {
                         speaker_frames: encoder_output.frames,
                         speakers: super::encoder_graph::NEMOTRON_TRANSCRIBE_NUM_SPEAKERS,
                         activity10: Some(&encoder_output.speaker_probs10),
-                        label_frames: frames.min(8 * encoder_output.frames),
+                        // The activity grid counts 10 ms rows: 8 per 80 ms
+                        // encoder frame (`probs10.size() / n_spk` in the
+                        // reference).
+                        label_frames: 8 * encoder_output.frames,
                         label_speakers: super::encoder_graph::NEMOTRON_TRANSCRIBE_NUM_SPEAKERS,
                         label_seconds: 0.01,
                         duration: f64::from(audio_duration_seconds),
