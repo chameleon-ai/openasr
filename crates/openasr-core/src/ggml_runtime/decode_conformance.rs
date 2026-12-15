@@ -1545,7 +1545,7 @@ fn summarize_lifecycle(
 ) -> Result<DiagnosticLifecycleSummary, GgmlCpuGraphError> {
     // All three plugin providers expose the native observation ABI. Even a
     // backend without executable capture must say so on the actual graph.
-    let native_observation_required = matches!(
+    let _native_observation_required = matches!(
         provider,
         ExecutionProvider::Cuda | ExecutionProvider::Hip | ExecutionProvider::Vulkan
     );
@@ -1657,6 +1657,7 @@ fn summarize_lifecycle(
                     || input_generation_consumed.is_none()
                     || stats.latest_input_generation != *input_generation_consumed
                     || stats.capture_generation != *capture_executable_generation
+                    || (_native_observation_required && stats.capture_supported.is_none())
                     || (stats.capture_supported.is_some()
                         && !stats.capture_before_pending
                         && stats.capture_after_computes.is_empty())
@@ -2650,6 +2651,10 @@ mod tests {
                 capture_enabled: None,
                 executable_present: false,
             },
+            Kind::InputWrite {
+                input_generation: 67,
+                bytes: 16,
+            },
             Kind::ComputeStarted {
                 compute_sequence: 1,
                 prepare_generation: Some(66),
@@ -2677,6 +2682,10 @@ mod tests {
                 bytes: 16,
             },
             // No CaptureStateObserved pair: the emitter has settled.
+            Kind::InputWrite {
+                input_generation: 69,
+                bytes: 16,
+            },
             Kind::ComputeStarted {
                 compute_sequence: 2,
                 prepare_generation: Some(66),
@@ -2709,7 +2718,8 @@ mod tests {
         let lifecycle = settle_once_capture_lifecycle();
         // The summarize pass must accept both computes: the second inherits
         // the first's capture evidence instead of demanding a re-probe.
-        let summary = super::summarize_lifecycle(&lifecycle).expect("settled capture summarizes");
+        let summary = super::summarize_lifecycle(&lifecycle, ExecutionProvider::Hip)
+            .expect("settled capture summarizes");
         let computed: Vec<_> = summary
             .graphs
             .values()
@@ -2752,7 +2762,7 @@ mod tests {
             overflowed: false,
         };
         assert!(
-            super::summarize_lifecycle(&lifecycle).is_err(),
+            super::summarize_lifecycle(&lifecycle, ExecutionProvider::Hip).is_err(),
             "a compute claiming an unrecorded capture generation must be refused"
         );
     }
@@ -2789,7 +2799,8 @@ mod tests {
             events,
             overflowed: false,
         };
-        let summary = super::summarize_lifecycle(&lifecycle).expect("no-capture stream summarizes");
+        let summary = super::summarize_lifecycle(&lifecycle, ExecutionProvider::Cpu)
+            .expect("no-capture stream summarizes");
         let stats = summary
             .graphs
             .values()
@@ -2830,7 +2841,7 @@ mod tests {
         // Move the pair from compute 1 onto compute 2 by swapping the event
         // order: compute 1's start now precedes any observation.
         lifecycle.events.swap(observation_at, observation_at + 1);
-        let summary = super::summarize_lifecycle(&lifecycle);
+        let summary = super::summarize_lifecycle(&lifecycle, ExecutionProvider::Hip);
         assert!(
             summary.is_err(),
             "an unobserved first compute must not be admitted by a later observation"

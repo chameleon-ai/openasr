@@ -1956,6 +1956,22 @@ pub fn ggml_available_devices() -> Vec<GgmlBackendDevice> {
     devices
 }
 
+fn physical_memory_uuid(
+    domains: impl Iterator<Item = ffi::GgmlBackendMemoryDomainIdV1>,
+) -> Option<[u8; 16]> {
+    let mut ids = domains
+        .filter(|domain| {
+            matches!(
+                domain.kind,
+                ffi::GGML_BACKEND_MEMORY_DOMAIN_DEVICE_LOCAL
+                    | ffi::GGML_BACKEND_MEMORY_DOMAIN_UNIFIED
+            )
+        })
+        .map(|domain| domain.physical_device_uuid);
+    let first = ids.next()?;
+    (first != [0; 16] && ids.all(|id| id == first)).then_some(first)
+}
+
 /// Optional backend hardware fact. Stock ggml exposes no PCI vendor probe
 /// (it was a fork-only registry proc); the field stays `None` on every
 /// backend until an upstream-supported probe exists. Consumers must treat

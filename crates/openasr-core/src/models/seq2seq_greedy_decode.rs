@@ -365,6 +365,8 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_with_adapter_v0(
         on_generated_tokens_ref,
     )?;
     Ok(Seq2SeqGreedyDecodeResult {
+        generated_tokens: output.generated_tokens,
+        generated_probabilities: output.generated_probabilities,
         text: normalize_text(output.text),
         stop_reason: output.stop_reason,
         guard_trip_ngram_len: output.guard_trip_ngram_len,
@@ -1000,9 +1002,8 @@ mod tests {
             sequence: vec![7],
             logits_calls: 0,
         };
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::new(),
-        };
+        let token_decoder =
+            |_: &[u32]| -> Result<String, Seq2SeqGreedyDecodeError> { Ok(String::new()) };
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42],
             eot_token_id: 7,
@@ -2018,7 +2019,18 @@ mod tests {
         for (&token, piece) in cycle.iter().zip(pieces) {
             table.insert(token, piece);
         }
-        let token_decoder = SyntheticTokenDecoder { table };
+        let token_decoder = |token_ids: &[u32]| -> Result<String, Seq2SeqGreedyDecodeError> {
+            let mut out = String::new();
+            for token_id in token_ids {
+                let Some(piece) = table.get(token_id) else {
+                    return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
+                        reason: format!("token {token_id} missing from synthetic decoder table"),
+                    });
+                };
+                out.push_str(piece);
+            }
+            Ok(out)
+        };
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42],
             eot_token_id: 7,

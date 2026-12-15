@@ -7,70 +7,6 @@ use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
 };
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct WhisperGreedyDecodeResult {
-    pub generated_tokens: Vec<u32>,
-    /// Per-token softmax probability, parallel to `generated_tokens`.
-    pub generated_probabilities: Vec<f32>,
-    pub text: String,
-    /// How the shared driver ended this decode. Carried out of the wrapper
-    /// so the executor can tell "the model finished" from "we cut it off",
-    /// which is the difference between a transcript that covers its audio and
-    /// one that silently stops partway.
-    pub stop_reason: Seq2SeqGreedyDecodeStopReason,
-    /// Pass-through of the shared driver's guard-trip cycle length: the
-    /// executor's longform carry strips this many tokens off a guard-cut
-    /// stream's tail (the kept loop occurrence) before forwarding it.
-    pub guard_trip_ngram_len: Option<usize>,
-}
-
-#[derive(Debug, Error, Clone, PartialEq)]
-pub(crate) enum WhisperGreedyDecodeError {
-    #[error("whisper greedy decode requires at least one initial prompt token")]
-    EmptyInitialPrompt,
-    #[error("whisper greedy decode requires vocab_size > 0")]
-    EmptyVocab,
-    #[error("whisper greedy decode requires max_generated_tokens > 0")]
-    EmptyMaxGeneratedTokens,
-    #[error("whisper greedy decode step {step_index} produced no logits")]
-    EmptyStepLogits { step_index: usize },
-    #[error(
-        "whisper greedy decode step {step_index} logits width mismatch: got {got}, expected vocab_size={expected}"
-    )]
-    StepLogitsVocabMismatch {
-        step_index: usize,
-        got: usize,
-        expected: usize,
-    },
-    #[error("whisper greedy decode step {step_index} logits contain non-finite values")]
-    NonFiniteStepLogits { step_index: usize },
-    #[error(
-        "whisper greedy decode step {step_index} selected token id {token_id} not in vocab_size={vocab_size}"
-    )]
-    SelectedTokenOutOfVocab {
-        step_index: usize,
-        token_id: u32,
-        vocab_size: usize,
-    },
-    #[error("whisper greedy decode reached max_generated_tokens={max_generated_tokens} before EOT")]
-    EotNotReachedBeforeMaxTokens {
-        max_generated_tokens: usize,
-        /// Parallel to `generated_probabilities`. Preserved (not dropped)
-        /// through the shared-error round trip so a caller can degrade to
-        /// this partial prefix instead of failing the whole decode -- the
-        /// same "no-EOT partial" pattern cohere/moonshine/qwen already use
-        /// (see `ggml_executor::whisper_greedy_decode_output_or_partial`).
-        generated_tokens: Vec<u32>,
-        generated_probabilities: Vec<f32>,
-    },
-    #[error("whisper greedy decode decoder step failed: {reason}")]
-    DecoderStepFailed { reason: String },
-    #[error("whisper greedy decode tokenizer decode failed: {reason}")]
-    TokenizerDecodeFailed { reason: String },
-    #[error("whisper greedy decode canceled by transcription control")]
-    Canceled,
-}
-
 pub(crate) fn run_whisper_greedy_decode_loop(
     config: &BuiltinSeq2SeqDecodePolicyConfigInput,
     token_source: &dyn BuiltinSeq2SeqDecodePolicyTokenSource,
@@ -91,14 +27,7 @@ pub(crate) fn run_whisper_greedy_decode_loop(
         control,
         decode_work_progress,
         unstable_decode_text,
-    )?;
-    Ok(WhisperGreedyDecodeResult {
-        generated_tokens: shared.generated_tokens,
-        generated_probabilities: shared.generated_probabilities,
-        text: shared.text,
-        stop_reason: shared.stop_reason,
-        guard_trip_ngram_len: shared.guard_trip_ngram_len,
-    })
+    )
 }
 
 pub(super) fn greedy_decode_message(error: &Seq2SeqGreedyDecodeError) -> String {

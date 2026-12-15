@@ -61,24 +61,6 @@ const CPU_AND_FULL_DEVICE_EXECUTION: ExecutionCapabilities = ExecutionCapabiliti
         AcceleratedPlacementCapabilities::FULL_DEVICE,
     );
 
-const COHERE_V2_EXECUTION: ExecutionCapabilities = ExecutionCapabilities::new(true)
-    .with_provider(
-        ExecutionProvider::Metal,
-        AcceleratedPlacementCapabilities::FULL_DEVICE,
-    )
-    .with_provider(
-        ExecutionProvider::Cuda,
-        AcceleratedPlacementCapabilities::FULL_DEVICE,
-    )
-    .with_provider(
-        ExecutionProvider::Hip,
-        AcceleratedPlacementCapabilities::FULL_DEVICE,
-    )
-    .with_provider(
-        ExecutionProvider::Vulkan,
-        AcceleratedPlacementCapabilities::FULL_DEVICE,
-    );
-
 const MOONSHINE_EXECUTION_CAPABILITIES: ExecutionCapabilities = ExecutionCapabilities::new(true)
     .with_provider(
         ExecutionProvider::Metal,

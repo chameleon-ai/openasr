@@ -2274,6 +2274,9 @@ impl GgmlGraphLifecycleState {
             && (self.skip_further_native_capture || self.capture_is_settled_unsupported())
     }
 
+    // Kept for the upstream graph-lifecycle contract; the fork's ggml pin has
+    // no one-shot capture probe, so its observation path does not call this.
+    #[allow(dead_code)]
     fn observe_one_shot_capture(
         &mut self,
         observation: super::backend_graph_lifecycle::NativeGraphLifecycleObservation,
@@ -9009,17 +9012,10 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                 addrs.borrow_mut().insert(backend_addr);
             });
         }
-        let lifecycle = self
-            .lifecycle
+        self.lifecycle
             .as_mut()
-            .expect("lifecycle presence checked before native observation");
-        if !self.native_capture_allowed {
-            // SAFETY: this is the same live graph passed to the backend
-            // observer above, before or immediately after synchronous compute.
-            let allowed = unsafe { ggml_graph_capture_allowed(graph.as_ptr()) };
-            return lifecycle.observe_one_shot_capture(observation, phase, allowed);
-        }
-        lifecycle.observe_native_capture(observation, phase)
+            .expect("lifecycle presence checked before native observation")
+            .observe_native_capture(observation, phase)
     }
 
     fn fail_native_graph_lifecycle(
@@ -14187,11 +14183,11 @@ mod tests {
         force_copied_weight_binding, gpu_probe_failed_log_message, gpu_probe_log_message,
         install_abort_callback, install_test_graph_compute_status_override,
         install_test_tensor_readback_status_override, memory_admission_failure,
-        mul_mat_requires_f32_precision_to_preserve_rhs_range,
-        reset_test_compute_gate_attempt_count, reset_test_native_graph_submission_count,
-        reset_test_tensor_readback_count, runtime_gpu_is_available,
-        scheduler_allows_cpu_participants, test_compute_gate_attempt_count,
-        test_native_graph_submission_count, test_tensor_readback_count,
+        mul_mat_requires_f32_precision_to_preserve_range, reset_test_compute_gate_attempt_count,
+        reset_test_native_graph_submission_count, reset_test_tensor_readback_count,
+        runtime_gpu_is_available, scheduler_allows_cpu_participants,
+        test_compute_gate_attempt_count, test_native_graph_submission_count,
+        test_tensor_readback_count,
     };
 
     use super::super::backend_graph_lifecycle::{
@@ -21485,9 +21481,10 @@ mod tests {
 
             install_test_tensor_readback_status_override(ffi::GGML_STATUS_EXECUTION_FAILED);
             super::TEST_TENSOR_READBACK_STATUS_DELAY.with(|delay| delay.set(1));
+            // Stock ggml has no status 2; the fork fails closed as unknown.
             assert!(matches!(
                 g.compute_greedy_block(scores, ids, width, 2),
-                Err(GgmlCpuGraphError::ExecutionFailed)
+                Err(GgmlCpuGraphError::UnknownComputeStatus { status: 2 })
             ));
             assert!(collector.snapshot().events.iter().any(|e| matches!(
                 e.kind,

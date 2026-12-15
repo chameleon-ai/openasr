@@ -458,8 +458,7 @@ mod tests {
     #[test]
     fn materialization_peak_rejects_ggml_type_count_bounds() {
         use crate::ggml_runtime::{
-            GGML_TYPE_COUNT, GGML_TYPE_F8_E4M3, GGML_TYPE_Q2_0, checked_ggml_type,
-            ggml_is_quantized_checked,
+            GGML_TYPE_COUNT, GGML_TYPE_Q2_0, checked_ggml_type, ggml_is_quantized_checked,
         };
         assert!(
             materialization_extra_bytes(GGML_TYPE_COUNT, 10).is_err(),

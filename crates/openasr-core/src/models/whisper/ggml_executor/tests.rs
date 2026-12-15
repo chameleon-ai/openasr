@@ -1263,7 +1263,7 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
     )
     .expect("run prelude seam");
     let smoke_shape = tiny_whisper_encoder_smoke_shape_for_default_fixture();
-    let uncached = match prelude_result {
+    match prelude_result {
         WhisperEncoderPreludeSeamResult::GraphExecuted {
             output_frames,
             output_hidden_size,
@@ -1276,19 +1276,6 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
             assert_encoder_prelude_golden(&output_hidden_f32);
         }
     };
-    assert_eq!(
-        sha256_f32_le(&TINY_WHISPER_PRELUDE),
-        "1249053500204b8b7e4b08b54e42a7d557e3a1d507a51ff709953ef003c2e826"
-    );
-    assert_eq!(uncached.len(), TINY_WHISPER_PRELUDE.len());
-    for (i, (&actual, expected)) in uncached.iter().zip(TINY_WHISPER_PRELUDE).enumerate() {
-        let max_ulps = u32::from(i >= smoke_shape.hidden_size);
-        assert!(
-            actual.to_bits().abs_diff(expected.to_bits()) <= max_ulps,
-            "prelude[{i}] expected {expected}, got {actual} (limit {max_ulps} ULP)"
-        );
-    }
-
     let mut cached_prelude = WhisperEncoderPreludeCachedRuntime::build(
         &encoder_weights,
         &prelude_plan,
@@ -2687,8 +2674,8 @@ fn tail_repeat_alignments(tokens: &[u32]) -> Vec<WhisperGeneratedTokenAlignment>
 fn tail_repeat_decode(
     tokens: Vec<u32>,
     stop_reason: Seq2SeqGreedyDecodeStopReason,
-) -> WhisperGreedyDecodeResult {
-    WhisperGreedyDecodeResult {
+) -> Seq2SeqGreedyDecodeResult {
+    Seq2SeqGreedyDecodeResult {
         generated_probabilities: vec![0.9_f32; tokens.len()],
         generated_tokens: tokens,
         text: String::new(),

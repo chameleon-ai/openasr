@@ -3280,11 +3280,18 @@ fn run_native_transcription_impl(
             // concurrent up to the capacity gate, a carry-active run stays on
             // the byte-identical serial + prompt-carry path in the `else`
             // below unless `OPENASR_SLICE_PIPELINE_WIDTH` overrides.
+            let batching = offline_batching(
+                execution_services,
+                &selected_family,
+                runtime_preflight,
+                &execution_plan,
+            );
             let pipeline_width = effective_slice_pipeline_width(
-                slice_pipeline_requested_width(carry_prompt_mode),
+                slice_pipeline_requested_width(carry_prompt_mode, batching.shared_slice_limit()),
                 &plan.slices,
                 runtime_preflight,
                 &execution_plan,
+                batching,
             );
             // Per-slice neural-VAD hallucination gate, decided once up front so
             // the concurrent and serial paths skip the exact same slices: a slice

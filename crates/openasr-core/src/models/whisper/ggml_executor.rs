@@ -6851,7 +6851,7 @@ fn splice_out_range<T>(v: &mut Vec<T>, start: usize, end: usize) {
 /// degrades to a no-op, so the gate is fail-safe.
 fn whisper_collapse_repeated_decode_tail(
     tokenizer: &WhisperTokenizer,
-    decode: &mut WhisperGreedyDecodeResult,
+    decode: &mut Seq2SeqGreedyDecodeResult,
     token_alignments: &mut Vec<WhisperGeneratedTokenAlignment>,
     word_audio_rms_frames: Option<&[f32]>,
 ) -> Result<bool, WhisperGgmlExecutorError> {
@@ -7113,7 +7113,7 @@ fn whisper_tail_echo_region_unvoiced(
 /// honest no-speech result.
 fn whisper_splice_degenerate_tail_run(
     tokenizer: &WhisperTokenizer,
-    decode: &mut WhisperGreedyDecodeResult,
+    decode: &mut Seq2SeqGreedyDecodeResult,
     token_alignments: &mut Vec<WhisperGeneratedTokenAlignment>,
     words: &mut Vec<crate::WordTimestamp>,
     run_word_ranges: &[(usize, usize)],
@@ -7372,7 +7372,7 @@ fn whisper_tail_echo_removal(
 /// verified copy per round.
 fn whisper_splice_unvoiced_tail_echo(
     tokenizer: &WhisperTokenizer,
-    decode: &mut WhisperGreedyDecodeResult,
+    decode: &mut Seq2SeqGreedyDecodeResult,
     token_alignments: &mut Vec<WhisperGeneratedTokenAlignment>,
     words: &mut Vec<crate::WordTimestamp>,
     run_word_ranges: &[(usize, usize)],
@@ -7622,7 +7622,7 @@ fn whisper_ladder_evidence_span_over(
 fn whisper_ladder_placed_frontier_seconds(
     tokenizer: &WhisperTokenizer,
     candidate: &WhisperDecodeCandidate,
-    result: &WhisperGreedyDecodeResult,
+    result: &Seq2SeqGreedyDecodeResult,
     audio_duration_seconds: f32,
     word_audio_rms_frames: Option<&[f32]>,
 ) -> Option<f32> {
@@ -7654,7 +7654,7 @@ fn whisper_ladder_placed_frontier_seconds(
 fn whisper_ladder_placed_frontier_and_repeat(
     tokenizer: &WhisperTokenizer,
     candidate: &WhisperDecodeCandidate,
-    result: &WhisperGreedyDecodeResult,
+    result: &Seq2SeqGreedyDecodeResult,
     audio_duration_seconds: f32,
     word_audio_rms_frames: Option<&[f32]>,
 ) -> (Option<f32>, Option<((String, String), usize)>) {
@@ -7833,7 +7833,7 @@ fn whisper_token_stream_is_subsequence(kept: &[u32], other: &[u32]) -> bool {
 /// carry-less adoption's subsequence check uses.
 fn whisper_ladder_salvaged_stream(
     tokenizer: &WhisperTokenizer,
-    result: &WhisperGreedyDecodeResult,
+    result: &Seq2SeqGreedyDecodeResult,
 ) -> (Vec<u32>, usize) {
     let stripped: Vec<u32> = result
         .generated_tokens
@@ -8069,7 +8069,7 @@ struct WhisperLadderRound {
     round: usize,
     temperature: f32,
     candidate: WhisperDecodeCandidate,
-    result: WhisperGreedyDecodeResult,
+    result: Seq2SeqGreedyDecodeResult,
     evidence: Option<f32>,
 }
 
@@ -8785,7 +8785,7 @@ fn run_whisper_decode_round(
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<&crate::api::backend::UnstableDecodeTextObserver>,
     reuse_mode: GgmlDecodeReuseMode,
-) -> Result<(WhisperDecodeCandidate, WhisperGreedyDecodeResult), WhisperGgmlExecutorError> {
+) -> Result<(WhisperDecodeCandidate, Seq2SeqGreedyDecodeResult), WhisperGgmlExecutorError> {
     let decoder_persistent_weights = &decoder_persistent_static.cache;
     let decode_loop_span = trace.start_stage("decode_loop");
     let decode_loop_start = Instant::now();
@@ -8836,7 +8836,7 @@ fn run_whisper_decode_round(
     };
     let decode_text_token_ids = |token_ids: &[u32]| {
         tokenizer.decode_text_token_ids(token_ids).map_err(|error| {
-            WhisperGreedyDecodeError::TokenizerDecodeFailed {
+            Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                 reason: error.to_string(),
             }
         })
@@ -8874,7 +8874,7 @@ fn run_whisper_decode_round(
         // call. A cut-short by budget is NOT a repetition loop, so the
         // temperature fallback leaves it to the (separate) budget-salvage
         // handling below and does not ladder it.
-        Err(WhisperGreedyDecodeError::EotNotReachedBeforeMaxTokens {
+        Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
             generated_tokens,
             generated_probabilities,
             max_generated_tokens,
@@ -8896,7 +8896,7 @@ fn run_whisper_decode_round(
                 .map_err(|error| {
                     decorate_decoder_boundary_error(error, prelude_summary, encoder_summary)
                 })?;
-            WhisperGreedyDecodeResult {
+            Seq2SeqGreedyDecodeResult {
                 text,
                 generated_tokens,
                 generated_probabilities,
@@ -9199,7 +9199,7 @@ fn run_whisper_decode_loop(
         // round covers the tail its pre-trip placements reach into -- a
         // guard-cut slice is left to its own tail rescue, and the ladder is
         // its only rescue.
-        let mut guard_cut_stub: Option<(WhisperDecodeCandidate, WhisperGreedyDecodeResult)> =
+        let mut guard_cut_stub: Option<(WhisperDecodeCandidate, Seq2SeqGreedyDecodeResult)> =
             Some((best.0.clone(), best.1.clone()));
         if whisper_ladder_debug_enabled() {
             eprintln!(
@@ -9633,7 +9633,7 @@ fn run_whisper_decode_loop(
             // The last placed word's end, in slice-relative seconds: where
             // this round's transcription of the window stops.
             let placed_frontier = |cand: &WhisperDecodeCandidate,
-                                   result: &WhisperGreedyDecodeResult|
+                                   result: &Seq2SeqGreedyDecodeResult|
              -> Option<f32> {
                 whisper_ladder_placed_frontier_seconds(
                     tokenizer,

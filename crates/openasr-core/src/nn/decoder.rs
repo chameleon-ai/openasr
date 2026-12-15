@@ -3581,8 +3581,16 @@ mod tests {
             None,
             None,
         );
-        let serial0 =
-            compute_single_layer_llm_stack_outputs(1, 1, &token0, &[0], &[0], &[1], None, None);
+        let serial0 = compute_single_layer_llm_stack_outputs::<false>(
+            1,
+            1,
+            &token0,
+            &[0],
+            &[0],
+            &[1],
+            None,
+            None,
+        );
         // Projected K/V carry the full [HEAD_DIM * HEADS = 4] head plane per token.
         let mut seeded_k = vec![0.0_f32; 4 * 3];
         let mut seeded_v = vec![0.0_f32; 4 * 3];

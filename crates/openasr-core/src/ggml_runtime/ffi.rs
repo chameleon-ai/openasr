@@ -129,6 +129,9 @@ pub(crate) const GGML_STATUS_SUCCESS: c_int = 0;
 /// to the typed per-job cancellation path rather than a generic compute
 /// failure. All other non-success values are terminal failures.
 pub(crate) const GGML_STATUS_ABORTED: c_int = 1;
+// Mirrors upstream's `ggml_status` values; injected by conformance tests only.
+#[allow(dead_code)]
+pub(crate) const GGML_STATUS_EXECUTION_FAILED: c_int = 2;
 pub(crate) const GGML_BACKEND_BUFFER_USAGE_ANY: c_int = 0;
 pub(crate) const GGML_BACKEND_BUFFER_USAGE_WEIGHTS: c_int = 1;
 pub(crate) const GGML_BACKEND_BUFFER_USAGE_COMPUTE: c_int = 2;
