@@ -162,6 +162,8 @@ const NEMOTRON_MAX_DILUTED_ADOPT_MEAN: f32 = 2.2;
 /// the partial-coverage signature: anchored to a small voiced slice with
 /// strong emission there. This tier is enabled only for the anchorless
 /// rescue path (no incumbent, whole window), never for ordinary recoveries.
+/// The coverage ceiling applies to the WHOLE diluted tier (both bands), not
+/// just this extension: see `nemotron_recovery_adoptable_with`.
 const NEMOTRON_ANCHORLESS_MAX_DILUTED_ADOPT_MEAN: f32 = 3.0;
 /// A sampled round must beat the incumbent's mean per-label CTC score by this
 /// much to be adopted (scores are log-probs; the elided full-vocab term is a
@@ -210,12 +212,16 @@ const NEMOTRON_SHORT_RECOVERY_MIN_WORDS: usize = 2;
 /// music bed with one vocal burst sits far below it, a speech slice far above.
 const NEMOTRON_CLEAN_STOP_SPEECH_FRACTION: f32 = 0.25;
 
-/// Whether the clean-stop-empty recovery is enabled. Default off:
-/// the historical behavior treats a clean empty stop as "nothing here". Set
-/// `OPENASR_NEMOTRON_CLEAN_STOP_RECOVERY=1` to let a broadly-voiced slice
-/// re-enter the recovery ladder instead of staying empty.
+/// Whether the clean-stop-empty recovery is enabled. Default on (the
+/// speech-fraction gate and the CTC adoption floors are what keep a music
+/// bed empty): the historical behavior treated a clean empty stop as
+/// "nothing here", but the no-voice gate only requires one active frame, so
+/// a broadly-voiced slice that clean-stops empty is a decode collapse (measured
+/// on lobster's sung hook), not silence. Set
+/// `OPENASR_NEMOTRON_NO_CLEAN_STOP_RECOVERY=1` to restore the historical
+/// "nothing here" behavior.
 fn nemotron_clean_stop_recovery_enabled() -> bool {
-    crate::ggml_runtime::env_var_truthy("OPENASR_NEMOTRON_CLEAN_STOP_RECOVERY")
+    !crate::ggml_runtime::env_var_truthy("OPENASR_NEMOTRON_NO_CLEAN_STOP_RECOVERY")
 }
 
 /// Fraction of the slice's 80 ms frames whose max speaker probability exceeds
@@ -352,10 +358,25 @@ fn nemotron_recovery_adoptable_with(
     let concentrated = coverage.is_finite()
         && coverage <= NEMOTRON_MAX_PARTIAL_COVERAGE_FRACTION
         && density >= NEMOTRON_PARTIAL_COVERAGE_MIN_DENSITY;
+    // WHY THE DILUTED TIER CARRIES A COVERAGE CEILING: the tier exists for
+    // the buried-hook shape -- a real recovery anchors to a small voiced
+    // slice of the frames while blank bed frames dilute the mean, so its
+    // words cover a small fraction of the window (measured across every
+    // adopted candidate on ali/ploomet/lobster: coverage 0.024-0.155).
+    // Fluent text aligned across the whole window is the opposite shape:
+    // claire-uvr's task-meta decode over a truth-silent slice scored
+    // coverage 0.374 with a flat density (5.849) -- the mean sat just
+    // below the diluted ceiling (2.189 < 2.2) and the density cleared the
+    // floor, so without the ceiling the tier adopted it. The ceiling is
+    // the same `NEMOTRON_MAX_PARTIAL_COVERAGE_FRACTION` the concentrated
+    // signature uses; a candidate outside it is not a buried recovery.
+    let diluted_shape_ok =
+        coverage.is_finite() && coverage <= NEMOTRON_MAX_PARTIAL_COVERAGE_FRACTION;
     let score_floor_met = mean >= NEMOTRON_MIN_ADOPT_CTC_SCORE
         || (density >= NEMOTRON_MIN_ADOPT_DENSITY
             && density > mean + NEMOTRON_DENSITY_GAIN
             && mean < diluted_ceiling
+            && diluted_shape_ok
             && (!anchorless || mean < NEMOTRON_MAX_DILUTED_ADOPT_MEAN || concentrated));
     // The anchorless rescue's short-phrase floor: on the concentrated
     // partial-coverage signature the genuine text can be a short repeated
@@ -1733,9 +1754,13 @@ impl NemotronTranscribeGgmlExecutor {
                 // A clean empty stop on a *broadly voiced* slice is a
                 // decode failure, not silence -- the no-voice gate only needs
                 // one active frame, so real speech can clean-stop empty when
-                // the decode collapses. Behind the env toggle, such a slice
-                // re-enters the ladder; the CTC evidence gate still decides
-                // adoption, so a music bed (low speech fraction) stays empty.
+                // the decode collapses (measured: lobster's sung hook, slices
+                // [95,115] and [114,134], clean-stop empty over fully voiced
+                // audio while the truth carried the hook). Such a slice
+                // re-enters the ladder by default; the CTC evidence gate still
+                // decides adoption, so a music bed (low speech fraction) stays
+                // empty. `OPENASR_NEMOTRON_NO_CLEAN_STOP_RECOVERY=1` restores
+                // the historical "nothing here" behavior.
                 let clean_stop_empty = result.stop_reason == crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::StopToken
                     && text.is_empty();
                 let speech_fraction = speaker_activity_fraction(
@@ -1753,6 +1778,16 @@ impl NemotronTranscribeGgmlExecutor {
                 let needs_recovery = result.stop_reason.is_truncated()
                     || (!raw_text.is_empty() && text.is_empty())
                     || clean_stop_has_speech;
+
+                // Whether the SURVIVING decode ended on a hard stop. The
+                // empty-transcript fallback's adoption tier reads it (its
+                // comment records why), so it is computed here even though
+                // the guard-cut gate further down also uses it.
+                let primary_cut = matches!(
+                    result.stop_reason,
+                    crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::DegenerateRepeatGuard
+                        | crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::BudgetExhausted
+                );
 
                 // Short CTC-scored recovery ladder. A sampled round replaces
                 // the incumbent only if forced alignment says it fits the
@@ -1933,7 +1968,34 @@ impl NemotronTranscribeGgmlExecutor {
                             0,
                         ) {
                             Some(evidence) => {
-                                let ok = nemotron_recovery_adoptable(evidence, None);
+                                // This block only runs when the incumbent
+                                // text is empty, so the fallback re-decodes
+                                // the ENTIRE slice: the anchorless shape the
+                                // guard-tail rescue uses, gated on the same
+                                // concentrated signature. A genuine short hook
+                                // swallowed by a hard cut ("Tap, tap": mean
+                                // 1.884, density 31.5, coverage 0.06)
+                                // otherwise dies on the ordinary 3-word floor;
+                                // flat task-meta text over a bed (mean 2.455,
+                                // density 9.5, spread over the whole window)
+                                // still fails the concentrated gate.
+                                //
+                                // Hard-cut shapes (guard or budget) join:
+                                // their fallback re-decode of the whole
+                                // window is the same anchorless rescue the
+                                // tail walk runs, and the walk's 10-15 s
+                                // windows measurably collapse the tap-bed
+                                // shape to markup while the whole-window
+                                // fallback prompt decodes it cleanly. A
+                                // clean-stop-empty shape only joins when the
+                                // slice is broadly voiced
+                                // (`clean_stop_has_speech`): that gate is
+                                // what keeps a music bed's invented text out.
+                                let ok = nemotron_recovery_adoptable_with(
+                                    evidence,
+                                    None,
+                                    clean_stop_has_speech || primary_cut,
+                                );
                                 if ok {
                                     eprintln!(
                                         "openasr_nemotron_transcribe stage=decode event=empty_transcript_fallback status=accepted_evidence score={:.3} density={:.3} words={} failed={} text={fallback_text:?}",
@@ -1983,13 +2045,22 @@ impl NemotronTranscribeGgmlExecutor {
                 // window is uncovered, and the walk's per-window
                 // CTC-evidence gates are what keep a bed from being
                 // re-decoded into text.
-                let primary_cut = matches!(
-                    result.stop_reason,
-                    crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::DegenerateRepeatGuard
-                        | crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::BudgetExhausted
-                );
+                // (`primary_cut` itself is computed above, next to
+                // `needs_recovery`, because the empty-transcript fallback's
+                // adoption tier reads it too.)
+                //
+                // The clean-stop-empty shape joins the same gate: a clean
+                // stop that placed no word on a broadly-voiced slice is a
+                // decode collapse (measured: lobster's sung hook, slices
+                // [95,115] and [114,134] -- the whole-window fallback prompt
+                // also collapses there, exactly the geometry the window
+                // ladder below exists for), and the walk's 15/10 s windows
+                // are the untried lever. A music bed stays out: the walk's
+                // per-window CTC-evidence gates are what keep a bed from
+                // being re-decoded into text.
                 let guard_cut = primary_stop_was_guard_cut
-                    || (primary_cut && text.is_empty());
+                    || (primary_cut && text.is_empty())
+                    || clean_stop_has_speech;
 
                 // --- Guard-cut tail continuation (P0 step 1) ---
                 // When the shared driver's degenerate-repeat guard cut the
@@ -2031,20 +2102,6 @@ impl NemotronTranscribeGgmlExecutor {
                     )
                     .unwrap_or_default();
                     let head_coverage = truncated_coverage_seconds(&head_words_for_coverage);
-                    // The scaffolding-loop shape: the guard cut the decode and
-                    // the kept text was ONLY event markup (raw non-empty,
-                    // stripped empty), with no placed word to anchor on. On this
-                    // shape every prompt tried so far -- the served prompt, the
-                    // ladder, the music/noise fallback -- collapses into the same
-                    // `<ev:aside>` cycle (measured on tenma's [494,514] window),
-                    // so the whole-window rescue re-decodes under the explicit
-                    // anti-scaffolding prompt instead. Any other shape keeps the
-                    // fallback prompt. Restricted to the anchorless whole-window
-                    // rescue: an anchored cut's tail re-decode keeps the fallback
-                    // prompt (ali slice 16's genuine "Tap, tap" tail rides that
-                    // path, and the no-markup prompt collapsed it).
-                    let scaffolding_loop_collapse =
-                        !raw_text.is_empty() && text.is_empty() && head_coverage.is_none();
                     let tail_seconds = match head_coverage {
                         Some(covered) => audio_duration_seconds - covered,
                         // No honest anchor (guard cut before any word placed):
@@ -2070,20 +2127,12 @@ impl NemotronTranscribeGgmlExecutor {
                         let tail_duration =
                             audio_duration_seconds - tail_from as f32 * frame_seconds;
                         eprintln!(
-                            "openasr_nemotron_transcribe stage=guard_tail event=fired head_coverage={:?} tail_from_frame={tail_from} tail_seconds={tail_duration:.2} prompt={}",
+                            "openasr_nemotron_transcribe stage=guard_tail event=fired head_coverage={:?} tail_from_frame={tail_from} tail_seconds={tail_duration:.2}",
                             head_coverage,
-                            if scaffolding_loop_collapse {
-                                "no_markup"
-                            } else {
-                                "fallback"
-                            },
-                        );                        let tail_plan = prompt::build_served_prompt(
+                        );
+                        let tail_plan = prompt::build_served_prompt(
                             &prepared.tokenizer,
-                            if scaffolding_loop_collapse {
-                                prompt::NEMOTRON_TRANSCRIBE_NO_MARKUP_PROMPT
-                            } else {
-                                prompt::NEMOTRON_TRANSCRIBE_FALLBACK_PROMPT
-                            },
+                            prompt::NEMOTRON_TRANSCRIBE_FALLBACK_PROMPT,
                             language.as_deref(),
                         )?;
                         // Splice only the tail's encoder rows into the prompt:
@@ -3300,6 +3349,71 @@ mod tests {
                 words: 1,
                 failed: 0,
                 coverage: 0.02,
+            },
+            None,
+            true,
+        ));
+    }
+
+    /// The diluted tier's coverage ceiling: a candidate whose words spread
+    /// over a broad span of frames is not the buried-hook shape the tier
+    /// exists for, even when its mean and density clear the floors. Measured
+    /// on claire-uvr's truth-silent slice [95,115]: the task-meta decode
+    /// "Considering the limited time by the user..." scored mean 2.189
+    /// (just below the 2.2 ceiling), density 5.849 (above the 3.0 floor),
+    /// but coverage 0.374 -- flat text aligned across the window, not a
+    /// small voiced hook. Every genuine diluted recovery measured on
+    /// ali/ploomet/lobster anchors to coverage 0.024-0.155.
+    #[test]
+    fn diluted_tier_coverage_ceiling_rejects_flat_window_spread_text() {
+        // The claire-uvr shape: diluted mean + passing density, but the text
+        // spreads over 37% of the window -> rejected by the coverage ceiling.
+        assert!(!nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 2.189,
+                density: 5.849,
+                words: 19,
+                failed: 1,
+                coverage: 0.374,
+            },
+            None,
+            true,
+        ));
+        // The same evidence anchored to a small slice (the buried-hook
+        // shape) is admitted: the ceiling is about WHERE the text sits.
+        assert!(nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 2.189,
+                density: 5.849,
+                words: 19,
+                failed: 1,
+                coverage: 0.15,
+            },
+            None,
+            true,
+        ));
+        // The ceiling applies on the ordinary (non-anchorless) path too:
+        // a mean just below 2.2 spread over the window stays out.
+        assert!(!nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 2.1,
+                density: 8.0,
+                words: 12,
+                failed: 1,
+                coverage: 0.3,
+            },
+            None,
+            false,
+        ));
+        // A candidate at or above the hard mean floor is judged on its own
+        // and never reaches the diluted tier, ceiling or not.
+        assert!(nemotron_recovery_adoptable_with(
+            NemotronCtcEvidence {
+                mean: 3.2,
+                density: 12.079,
+                words: 15,
+                failed: 5,
+                coverage: 0.265,
             },
             None,
             true,
