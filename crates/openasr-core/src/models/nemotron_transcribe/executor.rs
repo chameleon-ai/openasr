@@ -28,7 +28,9 @@ use super::ctc_align::{
     AlignmentConfig, AlignmentInputs, align_record, alignment_targets, clean_sot_transcript,
     public_words,
 };
-use super::ctc_head::{CTC_BLANK_ID, CTC_D_MODEL, CTC_UPSAMPLING, CTC_VOCAB_SIZE, CtcHeadRuntime, bf16_round};
+use super::ctc_head::{
+    CTC_BLANK_ID, CTC_D_MODEL, CTC_UPSAMPLING, CTC_VOCAB_SIZE, CtcHeadRuntime, bf16_round,
+};
 use super::ctc_spm::CtcSpm;
 use super::decode_executor::NemotronDecodeScratch;
 use super::decode_executor::NemotronTranscribeDecodeSession;
