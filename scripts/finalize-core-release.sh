@@ -62,6 +62,8 @@ git merge-base --is-ancestor "$tag_commit" "$current_commit" \
   || fail "current catalog commit does not descend from ${tag}"
 [ -z "$(git status --porcelain --untracked-files=normal)" ] \
   || fail "the open-core worktree must be clean before finalization"
+git diff --exit-code "$tag_commit" "$current_commit" -- tooling/release-manifest/release_binaries_matrix.json \
+  || fail "release matrix differs from the immutable draft tag"
 release_signer="${repository}/.github/workflows/release-binaries.yml"
 
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/openasr-release-finalize.XXXXXX")"
@@ -122,16 +124,9 @@ for line in (dest / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
     if Path(asset_name).name != asset_name:
         raise SystemExit(f"SHA256SUMS contains an unsafe release basename: {asset_name}")
     subjects.append(asset_name)
-gh_release.download_assets(tag, subjects, dest, repository=repository)
-qualification = []
-for name in gh_release.list_asset_names(tag, repository):
-    if name.endswith(".lock"):
-        continue
-    if name.startswith(f"openasr-{version}-qualification-") or name == (
-        f"openasr-{version}-build-provenance.bundle.json"
-    ):
-        qualification.append(name)
-gh_release.download_assets(tag, qualification, dest, repository=repository)
+gh_release.download_assets(tag, [name for name in subjects if name not in metadata], dest, repository=repository)
+gh_release.download_assets(tag, [f"openasr-{version}-build-provenance.bundle.json"], dest, repository=repository)
+gh_release.download_qualifications(tag, dest, repository=repository, signed=True)
 PY
 
 shopt -s nullglob
@@ -156,7 +151,6 @@ checksums="$workdir/SHA256SUMS"
 # and carry GitHub provenance from the exact peeled release commit. Qualification
 # manifests, detached signatures, and the copied provenance bundle are verified
 # separately below because they are intentionally not self-listed as subjects.
-verified_subjects=0
 while read -r _checksum asset_name || [ -n "${asset_name:-}" ]; do
   asset_name="${asset_name#\*}"
   [ -n "$asset_name" ] || continue
@@ -167,23 +161,33 @@ while read -r _checksum asset_name || [ -n "${asset_name:-}" ]; do
   [ -f "$subject" ] || fail "SHA256SUMS subject is missing from the release: $asset_name"
   python3 tooling/release-manifest/release_asset_verifier.py \
     --asset "$subject" --checksums "$checksums" >/dev/null
-  gh attestation verify "$subject" \
-    --repo "$repository" --signer-workflow "$release_signer" \
-    --source-digest "$tag_commit" --format=json >/dev/null \
-    || fail "release subject attestation failed: $(basename "$subject")"
-  verified_subjects=$((verified_subjects + 1))
 done < <(tr -d '\r' < "$checksums")
-subject_total=$(grep -c . "$checksums" || true)
-if [ "$skip_windows_packs" = "true" ]; then
-  # No Windows subjects exist, so the floor is the release's own subject
-  # list: every listed subject verified, and the list non-empty. (The loop
-  # above already fails closed per subject; this catches a degenerate
-  # near-empty SHA256SUMS the same way the full-release floor does.)
-  [ "$verified_subjects" -eq "$subject_total" ] && [ "$subject_total" -gt 0 ] \
-    || fail "release ${tag} did not verify its complete subject set"
-else
-  [ "$verified_subjects" -gt 21 ] || fail "release ${tag} did not expose a complete attested subject set"
-fi
+# The release was attested in one multi-subject statement. Verify its
+# signature once, then match the complete set and every individual digest.
+qualification_bundle="openasr-$version-build-provenance.bundle.json"
+gh attestation verify "$workdir/catalog.backends.candidate.json" \
+  --repo "$repository" --signer-workflow "$release_signer" \
+  --source-digest "$tag_commit" --predicate-type "https://slsa.dev/provenance/v1" \
+  --deny-self-hosted-runners --bundle "$workdir/$qualification_bundle" \
+  --format json > "$workdir/verified-build.json"
+python3 - "$workdir" "$version" "$repository" "$skip_windows_packs" <<'PY_VERIFY'
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "tooling/release-manifest")
+import gh_release
+import release_completeness
+
+root, version, repository, skip_windows = sys.argv[1:5]
+actual = set(gh_release.list_asset_names(f"v{version}", repository))
+verified = json.loads((root / "verified-build.json").read_bytes())
+# A skip-windows release has no Windows subjects; derive the expectation
+# from the filtered matrix, never from the full one.
+release_completeness.verify_publication_subjects(
+    version, root, verified, actual, skip_windows=skip_windows == "true"
+)
+PY_VERIFY
 
 all_backend_entry_args=()
 for entry in "${backend_entries[@]}"; do
@@ -291,6 +295,7 @@ version = sys.argv[2]
 tag_commit = sys.argv[3]
 sys.path.insert(0, "tooling/release-manifest")
 import qualification_manifest as compiler
+import release_completeness
 
 cells = set()
 for entry_path in sorted(root.glob("backend-pack-*.json")):
@@ -327,11 +332,7 @@ if actual_manifests != expected_manifests or actual_signatures != expected_signa
     )
 
 bundle_name = f"openasr-{version}-build-provenance.bundle.json"
-bundle_path = root / bundle_name
-predicate, subjects = compiler._attestation_subjects(bundle_path)
-if predicate != compiler.ATTESTATION_PREDICATE_TYPE:
-    raise SystemExit("qualification provenance predicate changed")
-referenced = set()
+subjects = release_completeness.verified_subjects(json.loads((root / "verified-build.json").read_bytes()))
 rows = []
 for manifest_name in sorted(expected_manifests):
     value = json.loads((root / manifest_name).read_text(encoding="utf-8"))
@@ -368,7 +369,6 @@ for manifest_name in sorted(expected_manifests):
             raise SystemExit(f"qualification release bytes changed: {file_name}")
         if file_name != bundle_name:
             compiler._require_attested(subjects, path)
-            referenced.add(file_name)
     signature_name = f"{Path(manifest_name).stem}.signature.json"
     rows.append(
         (manifest_name, f"https://dl.openasr.org/core/v{version}/{manifest_name}", signature_name)
@@ -377,10 +377,6 @@ for manifest_name in sorted(expected_manifests):
 (root / "qualification-index.tsv").write_text(
     "".join("\t".join(row) + "\n" for row in rows), encoding="utf-8"
 )
-(root / "qualification-subjects.txt").write_text(
-    "".join(name + "\n" for name in sorted(referenced)), encoding="utf-8"
-)
-(root / "qualification-bundle-name.txt").write_text(bundle_name + "\n", encoding="utf-8")
 PY
 
 while IFS=$'\t' read -r manifest_name manifest_url signature_name; do
@@ -389,18 +385,6 @@ while IFS=$'\t' read -r manifest_name manifest_url signature_name; do
     "$workdir/$manifest_name" --signature "$workdir/$signature_name" \
     --manifest-url "$manifest_url" >/dev/null
 done < "$workdir/qualification-index.tsv"
-qualification_bundle="$(tr -d '\r\n' < "$workdir/qualification-bundle-name.txt")"
-while IFS= read -r asset_name || [ -n "$asset_name" ]; do
-  [ -n "$asset_name" ] || continue
-  gh attestation verify "$workdir/$asset_name" \
-    --repo "$repository" \
-    --signer-workflow "${repository}/.github/workflows/release-binaries.yml" \
-    --source-digest "$tag_commit" \
-    --predicate-type "https://slsa.dev/provenance/v1" \
-    --deny-self-hosted-runners \
-    --bundle "$workdir/$qualification_bundle" \
-    --format json >/dev/null
-done < "$workdir/qualification-subjects.txt"
 
 deploy_metadata="$workdir/deploy-run.json"
 gh run view "$deploy_run_id" --repo "$repository" \
@@ -529,6 +513,7 @@ done
 echo "==> signed catalog exposes ${tag} provider bytes as PublishedInert; publishing release"
 [ "$(gh release view "$tag" --repo "$repository" --json isDraft --jq .isDraft)" = "true" ] \
   || fail "release ${tag} stopped being a draft before publication"
+python3 tooling/release-manifest/release_completeness.py check-locked "$tag" "$repository" "$workdir" "$lock_token" --publishing
 gh release edit "$tag" --repo "$repository" --draft=false --latest
 scripts/qualification-release-lock.sh release "$tag" "$lock_token"
 lock_acquired=false

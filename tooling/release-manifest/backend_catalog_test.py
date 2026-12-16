@@ -271,6 +271,116 @@ class BackendCatalogTest(unittest.TestCase):
             with self.assertRaises(backend_catalog.BackendCatalogError):
                 backend_catalog.compile_entry(args)
 
+    def test_two_shared_builds_produce_twenty_independent_inert_cells(self):
+        import windows_shared_plugin as shared
+
+        rows = json.loads(shared.MATRIX.read_bytes())
+        entries = {}
+        for provider, prefix, count, driver in [
+            ("cuda", "cuda", 6, "12.0.0"),
+            ("hip", "rocm", 14, "7.2.0"),
+        ]:
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as tmp:
+                args = self._compile_fixture(Path(tmp))
+                args.provider = provider
+                args.require_single_target = False
+                args.minimum_driver_api = driver
+                args.plugin = args.plugin.rename(
+                    Path(tmp) / f"openasr-1.2.3-windows-x86_64-{prefix}-shared-plugin.dll"
+                )
+                physical = shared.build_targets(provider, shared.plan(provider, rows))
+                build = json.loads(args.build_manifest.read_bytes())
+                build["providers"] = {provider: True}
+                build["backend_targets"] = {provider: physical}
+                args.build_manifest.write_text(json.dumps(build))
+                cells = backend_catalog.compile_shared_entries(args)
+                self.assertEqual(len(cells), count)
+                self.assertEqual(len({c["id"] for c in cells.values()}), count)
+                self.assertEqual(len({backend_catalog.artifact_fingerprint(c) for c in cells.values()}), count)
+                self.assertEqual({c["files"][0]["filename"] for c in cells.values()}, {args.plugin.name})
+                for name, cell in cells.items():
+                    target, = cell["targets"]
+                    self.assertEqual(name, f"backend-pack-{provider}-{target}.json")
+                    self.assertEqual(cell["activation"], {"state": "published-inert"})
+                    self.assertEqual(cell["min_driver_api"], "12.8.0" if target == "sm_120" else driver)
+                    self.assertTrue(cell["id"].endswith("-" + target))
+                entries.update(cells)
+                for bad in [physical[:-1], physical + ["unreviewed"], [physical[0]]]:
+                    build["backend_targets"][provider] = bad
+                    args.build_manifest.write_text(json.dumps(build))
+                    with self.assertRaises(backend_catalog.BackendCatalogError):
+                        backend_catalog.compile_shared_entries(args)
+        self.assertEqual(len(entries), 20)
+        self.assertEqual(len({c["files"][0]["filename"] for c in entries.values()}), 2)
+
+    def test_release_payloads_probe_six_objects_but_verify_all_21_bindings(self):
+        import release_completeness as release
+        import windows_shared_plugin as shared
+
+        rows = release.load_matrix()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = []
+            for provider, suffix in [
+                ("cuda", "cuda-shared"), ("hip", "rocm-shared"), ("vulkan", "vulkan"),
+            ]:
+                folder = root / provider
+                folder.mkdir()
+                args = self._compile_fixture(folder)
+                args.provider = provider
+                args.require_single_target = False
+                args.base_url = "https://dl.openasr.org/core/v1.2.3"
+                args.mirror_base_url = "https://github.com/chameleon-ai/openasr/releases/download/v1.2.3"
+                args.plugin = args.plugin.rename(root / f"openasr-1.2.3-windows-x86_64-{suffix}-plugin.dll")
+                args.vendor_archive = args.vendor_archive.rename(root / f"openasr-vendor-{provider}.zip")
+                build = json.loads(args.build_manifest.read_bytes())
+                build["host_abi"]["ggml_revision"] = "f" * 40
+                build["providers"] = {provider: True}
+                build["backend_targets"] = {
+                    provider: [] if provider == "vulkan" else shared.build_targets(provider, shared.plan(provider, rows))
+                }
+                args.build_manifest.write_text(json.dumps(build))
+                cells = ({"backend-pack-vulkan-generic.json": backend_catalog.compile_entry(args)}
+                         if provider == "vulkan" else backend_catalog.compile_shared_entries(args))
+                for name, cell in cells.items():
+                    path = root / name
+                    path.write_text(json.dumps(cell))
+                    paths.append(path)
+
+            self.assertEqual(len(paths), 21)
+            candidate = root / "catalog.backends.candidate.json"
+            candidate.write_bytes(backend_catalog.json_bytes({"backends": [json.loads(p.read_bytes()) for p in paths]}))
+            subjects = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.iterdir() if p.is_file()}
+            with self.assertRaisesRegex(ValueError, "catalog.backends.candidate"):
+                release.backend_payload_names("1.2.3", root, {n: d for n, d in subjects.items() if n != candidate.name})
+            names = release.backend_payload_names("1.2.3", root, subjects)
+            self.assertEqual(len(names), 6)
+            with mock.patch.object(backend_catalog, "sha256_size", wraps=backend_catalog.sha256_size) as hash_file:
+                report = backend_catalog.verify_release_assets(paths, root, "1.2.3")
+                self.assertEqual(hash_file.call_count, 6)
+                self.assertEqual(report["verified_bytes"], sum((root / n).stat().st_size for n in names))
+            hints = root / "hints.json"
+            backend_catalog.compile_update_hints(paths, hints)
+            providers = json.loads(hints.read_bytes())["windows-x86_64"]["providers"]
+            self.assertEqual({k: len(v["targets"]) for k, v in providers.items()}, {"cuda": 6, "hip": 14, "vulkan": 1})
+            catalog = root / "catalog.json"
+            catalog.write_text(json.dumps({"backends": release.load_pack_entries(root)}))
+            def head(url):
+                return 200, (root / url.rsplit("/", 1)[1]).stat().st_size
+            self.assertEqual(len(backend_catalog.verify_catalog_mirrors(catalog, "1.2.3", head)["verified_urls"]), 6)
+
+            last = root / "backend-pack-cuda-sm_120.json"
+            entry = json.loads(last.read_bytes())
+            entry["files"][0]["sha256"] = "e" * 64
+            last.write_text(json.dumps(entry))
+            with self.assertRaisesRegex(release.qualification_manifest.QualificationManifestError, "attestation"):
+                release.backend_payload_names("1.2.3", root, subjects)
+            subjects[last.name] = hashlib.sha256(last.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(release.CompletenessError, "conflicting|provenance"):
+                release.backend_payload_names("1.2.3", root, subjects)
+            with self.assertRaisesRegex(backend_catalog.BackendCatalogError, "does not match"):
+                backend_catalog.verify_release_assets(paths, root, "1.2.3")
+
     def test_merge_with_no_entries_carries_existing_backends_forward(self):
         # Skip-windows releases merge nothing new: the candidate keeps
         # advertising the last-known-good backend packs byte-for-byte.

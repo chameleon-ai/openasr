@@ -165,9 +165,14 @@ in Actions after Environment approval.
    refuses any other HEAD), run
    `scripts/sign-and-verify-qualification-manifests.sh vX.Y.Z` locally with
    the production catalog signing seed. It signs the 21 inert exact-cell
-   qualification manifests, uploads only the detached
-   `openasr-X.Y.Z-qualification-<cell>.signature.json` assets to the draft,
-   and re-verifies the published pairs. The finalizer refuses to publish
+   qualification manifests. Starting with 0.2.2, GitHub carries a single
+   `openasr-X.Y.Z-windows-qualification-index.json` and its detached
+   `.signature.json` index. The signer uploads only the latter, downloads
+   both, and verifies every original signed pair. From 0.2.3, the attested
+   `catalog.backends.candidate.json` also carries the 21 backend descriptions.
+   Use `gh_release.py download-packs` to materialize them locally. Keep the
+   separate descriptions on 0.2.2 because its tagged workflow reads them
+   directly. The finalizer refuses to publish
    without the full signature set. If an aborted run leaves
    `openasr-X.Y.Z-qualification-mutation.lock` on the draft and no other
    signer is running, delete that asset before retrying.

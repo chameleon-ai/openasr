@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-11-19T11:11:45+00:00",
+  "generated_at": "2026-12-16T12:00:00+00:00",
   "catalog_url": "https://catalog.openasr.org/v1/catalog.json",
   "models": [
     {
@@ -141,8 +141,6 @@
       ],
       "language_mode": "detect_implicit",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "sort_weight": 920,
       "recommended": true,
       "prose_locales": {
@@ -156,7 +154,9 @@
           ]
         }
       },
-      "upstream_release_date": "2026-01-28"
+      "upstream_release_date": "2026-01-28",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "parakeet-tdt-0.6b-v3",
@@ -267,8 +267,6 @@
       ],
       "language_mode": "fixed_multilingual",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "sort_weight": 915,
       "recommended": true,
       "prose_locales": {
@@ -283,7 +281,9 @@
         }
       },
       "upstream_release_date": "2025-08-14",
-      "min_core_version": "0.1.9"
+      "min_core_version": "0.1.9",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "firered-aed-l-v2",
@@ -397,8 +397,6 @@
       ],
       "language_mode": "fixed_multilingual",
       "emits_punctuation": false,
-      "speaker_source": "external",
-      "word_timestamp_source": "forced_aligner",
       "sort_weight": 912,
       "recommended": true,
       "prose_locales": {
@@ -414,7 +412,9 @@
         }
       },
       "upstream_release_date": "2026-02-12",
-      "min_core_version": "0.1.9"
+      "min_core_version": "0.1.9",
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner"
     },
     {
       "id": "xasr-zh-en",
@@ -489,8 +489,6 @@
       ],
       "language_mode": "fixed_multilingual",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "sort_weight": 910,
       "recommended": true,
       "prose_locales": {
@@ -504,7 +502,9 @@
           ]
         }
       },
-      "upstream_release_date": "2026-05-18"
+      "upstream_release_date": "2026-05-18",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "dolphin-cn-dialect-small",
@@ -609,8 +609,6 @@
       "language_mode": "specify_only",
       "language_default": "zh",
       "emits_punctuation": false,
-      "speaker_source": "external",
-      "word_timestamp_source": "forced_aligner",
       "sort_weight": 905,
       "recommended": true,
       "prose_locales": {
@@ -626,7 +624,9 @@
         }
       },
       "upstream_release_date": "2026-05-13",
-      "min_core_version": "0.1.3"
+      "min_core_version": "0.1.3",
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner"
     },
     {
       "id": "qwen3-asr-0.6b",
@@ -766,8 +766,6 @@
       ],
       "language_mode": "detect_implicit",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "sort_weight": 900,
       "recommended": true,
       "prose_locales": {
@@ -781,7 +779,9 @@
           ]
         }
       },
-      "upstream_release_date": "2026-01-28"
+      "upstream_release_date": "2026-01-28",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "sensevoice-small",
@@ -860,8 +860,6 @@
       ],
       "language_mode": "detect_and_specify",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "forced_aligner",
       "sort_weight": 900,
       "prose_locales": {
         "zh-CN": {
@@ -876,7 +874,9 @@
         }
       },
       "upstream_release_date": "2024-07-04",
-      "min_core_version": "0.1.5"
+      "min_core_version": "0.1.5",
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner"
     },
     {
       "id": "firered2-llm",
@@ -935,8 +935,6 @@
         }
       ],
       "language_mode": "fixed_multilingual",
-      "speaker_source": "external",
-      "word_timestamp_source": "forced_aligner",
       "sort_weight": 890,
       "prose_locales": {
         "zh-CN": {
@@ -951,7 +949,9 @@
         }
       },
       "upstream_release_date": "2026-02-12",
-      "min_core_version": "0.1.17"
+      "min_core_version": "0.1.17",
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner"
     },
     {
       "id": "mimo-v2.5-asr",
@@ -1012,8 +1012,6 @@
         }
       ],
       "language_mode": "fixed_multilingual",
-      "speaker_source": "external",
-      "word_timestamp_source": "forced_aligner",
       "sort_weight": 888,
       "prose_locales": {
         "zh-CN": {
@@ -1028,7 +1026,9 @@
           ]
         }
       },
-      "min_core_version": "0.1.17"
+      "min_core_version": "0.1.17",
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner"
     },
     {
       "id": "nemotron-3.5-transcribe-30b-a4b",
@@ -1489,7 +1489,6 @@
       ],
       "language_mode": "detect_implicit",
       "speaker_source": "native",
-      "word_timestamp_source": "forced_aligner",
       "prose_locales": {
         "zh-CN": {
           "tagline": "0.9B \u53c2\u6570\uff0c\u4e00\u6b21\u89e3\u7801\u540c\u65f6\u5b8c\u6210\u8f6c\u5199\u548c\u5f55\u97f3\u5185\u8bf4\u8bdd\u4eba\u5206\u79bb",
@@ -1503,7 +1502,8 @@
         }
       },
       "upstream_release_date": "2026-07-09",
-      "min_core_version": "0.1.24"
+      "min_core_version": "0.1.24",
+      "word_timestamp_source": "forced_aligner"
     },
     {
       "id": "dolphin-base",
@@ -1615,8 +1615,6 @@
       "language_mode": "specify_only",
       "language_default": "zh",
       "emits_punctuation": false,
-      "speaker_source": "external",
-      "word_timestamp_source": "forced_aligner",
       "prose_locales": {
         "zh-CN": {
           "tagline": "\u8986\u76d6 40 \u79cd\u8bed\u8a00\u7684\u591a\u8bed\u79cd\u8bed\u97f3\u8bc6\u522b\uff0c\u5165\u95e8\u6863 \u2014 \u4ec5 140M \u53c2\u6570\uff0c\u5c0f\u5de7\u7701\u8d44\u6e90",
@@ -1630,7 +1628,9 @@
         }
       },
       "upstream_release_date": "2026-05-13",
-      "min_core_version": "0.1.9"
+      "min_core_version": "0.1.9",
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner"
     },
     {
       "id": "dolphin-cn-dialect-base",
@@ -1732,8 +1732,6 @@
       "language_mode": "specify_only",
       "language_default": "zh",
       "emits_punctuation": false,
-      "speaker_source": "external",
-      "word_timestamp_source": "forced_aligner",
       "prose_locales": {
         "zh-CN": {
           "tagline": "\u4e2d\u6587\u591a\u65b9\u8a00\u8bed\u97f3\u8bc6\u522b\uff0c\u5165\u95e8\u6863 \u2014 \u4ec5 140M \u53c2\u6570\uff0c\u8986\u76d6\u56db\u5ddd\u8bdd\u53ca 22 \u79cd\u5730\u65b9\u65b9\u8a00",
@@ -1747,7 +1745,9 @@
         }
       },
       "upstream_release_date": "2026-05-13",
-      "min_core_version": "0.1.8"
+      "min_core_version": "0.1.8",
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner"
     },
     {
       "id": "dolphin-small",
@@ -1877,8 +1877,6 @@
       "language_mode": "specify_only",
       "language_default": "zh",
       "emits_punctuation": false,
-      "speaker_source": "external",
-      "word_timestamp_source": "forced_aligner",
       "prose_locales": {
         "zh-CN": {
           "tagline": "\u8986\u76d6 40 \u79cd\u8bed\u8a00\u7684\u591a\u8bed\u79cd\u8bed\u97f3\u8bc6\u522b \u2014 \u6db5\u76d6\u5357\u4e9a\u3001\u4e1c\u5357\u4e9a\u3001\u4e2d\u4e9a\u8bed\u8a00\u4e0e\u4e2d\u6587\u65b9\u8a00",
@@ -1892,7 +1890,9 @@
         }
       },
       "upstream_release_date": "2026-05-13",
-      "min_core_version": "0.1.9"
+      "min_core_version": "0.1.9",
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner"
     },
     {
       "id": "cohere-transcribe-03-2026",
@@ -1980,8 +1980,6 @@
       "language_mode": "specify_only",
       "language_default": "en",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "prose_locales": {
         "zh-CN": {
           "tagline": "\u4e13\u4e3a\u8bed\u97f3\u8f6c\u6587\u5b57\u6253\u9020\u7684 2B \u53c2\u6570\u6a21\u578b\uff0c\u652f\u6301 14 \u79cd\u8bed\u8a00",
@@ -1993,7 +1991,9 @@
           ]
         }
       },
-      "upstream_release_date": "2026-03-24"
+      "upstream_release_date": "2026-03-24",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "redimnet2-b6-cn",
@@ -2331,7 +2331,6 @@
       ],
       "language_mode": "fixed_multilingual",
       "speaker_source": "external",
-      "word_timestamp_source": "forced_aligner",
       "prose_locales": {
         "zh-CN": {
           "tagline": "\u5c0f\u4f53\u79ef\u53cc\u8bed\u8bed\u97f3\u8bc6\u522b\u2014\u2014\u666e\u901a\u8bdd\u548c\u82f1\u6587\uff0c\u7ea6 0.8B \u7684 SAN-M + Qwen3 \u7ec4\u5408",
@@ -2344,7 +2343,8 @@
         }
       },
       "upstream_release_date": "2025-12-01",
-      "min_core_version": "0.1.27"
+      "min_core_version": "0.1.27",
+      "word_timestamp_source": "forced_aligner"
     },
     {
       "id": "granite-speech-4.1-2b",
@@ -2439,8 +2439,6 @@
       ],
       "language_mode": "detect_implicit",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "forced_aligner",
       "prose_locales": {
         "zh-CN": {
           "tagline": "IBM Granite Speech 4.1\u2014\u20142B \u591a\u8bed\u8a00\u8bed\u97f3\u8bc6\u522b\uff0c\u82f1\u6587\u7cbe\u5ea6\u7a81\u51fa",
@@ -2453,7 +2451,9 @@
         }
       },
       "upstream_release_date": "2025-05-01",
-      "min_core_version": "0.1.27"
+      "min_core_version": "0.1.27",
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner"
     },
     {
       "id": "moonshine-tiny",
@@ -2528,8 +2528,6 @@
       "language_mode": "fixed_monolingual",
       "language_default": "en",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "prose_locales": {
         "zh-CN": {
           "tagline": "\u8d85\u8f7b\u91cf 27M \u53c2\u6570\u82f1\u8bed\u8bed\u97f3\u8bc6\u522b\uff0c\u4e13\u4e3a\u5b9e\u65f6\u672c\u5730\u8f6c\u5199\u6253\u9020",
@@ -2542,7 +2540,9 @@
           ]
         }
       },
-      "upstream_release_date": "2024-10-30"
+      "upstream_release_date": "2024-10-30",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "whisper-large-v3-turbo",
@@ -2729,8 +2729,6 @@
       ],
       "language_mode": "detect_and_specify",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "prose_locales": {
         "zh-CN": {
           "tagline": "Whisper large-v3 \u7684\u63d0\u901f\u7cbe\u7b80\u7248\uff0c\u591a\u8bed\u8a00\u8bc6\u522b\u98de\u5feb",
@@ -2742,7 +2740,9 @@
           ]
         }
       },
-      "upstream_release_date": "2024-10-01"
+      "upstream_release_date": "2024-10-01",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "whisper-large-v3",
@@ -2926,8 +2926,6 @@
       ],
       "language_mode": "detect_and_specify",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "prose_locales": {
         "zh-CN": {
           "tagline": "OpenAI \u51c6\u786e\u7387\u6700\u9ad8\u7684 Whisper\uff0cv3 \u5b8c\u6574\u7248",
@@ -2939,7 +2937,9 @@
           ]
         }
       },
-      "upstream_release_date": "2023-11-06"
+      "upstream_release_date": "2023-11-06",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "pyannote-segmentation-3.0",
@@ -3194,8 +3194,6 @@
       ],
       "language_mode": "detect_and_specify",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "prose_locales": {
         "zh-CN": {
           "tagline": "\u5c0f\u5de7\u7684\u591a\u8bed\u8a00 Whisper\uff0c\u6bd4 tiny \u66f4\u51c6\u4e00\u6863",
@@ -3207,7 +3205,9 @@
           ]
         }
       },
-      "upstream_release_date": "2022-09-21"
+      "upstream_release_date": "2022-09-21",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "whisper-base.en",
@@ -3295,8 +3295,6 @@
       "language_mode": "fixed_monolingual",
       "language_default": "en",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "prose_locales": {
         "zh-CN": {
           "tagline": "\u5c0f\u5de7\u7684\u7eaf\u82f1\u8bed Whisper\uff0c\u8f6c\u5199\u82f1\u8bed\u53c8\u5feb\u53c8\u597d",
@@ -3308,7 +3306,9 @@
           ]
         }
       },
-      "upstream_release_date": "2022-09-21"
+      "upstream_release_date": "2022-09-21",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "whisper-medium",
@@ -3492,8 +3492,6 @@
       ],
       "language_mode": "detect_and_specify",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "prose_locales": {
         "zh-CN": {
           "tagline": "\u9ad8\u7cbe\u5ea6\u591a\u8bed\u8a00 Whisper\uff0c769M \u53c2\u6570\u517c\u987e\u51c6\u786e\u548c\u4f53\u79ef",
@@ -3505,7 +3503,9 @@
           ]
         }
       },
-      "upstream_release_date": "2022-09-21"
+      "upstream_release_date": "2022-09-21",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "whisper-medium.en",
@@ -3593,8 +3593,6 @@
       "language_mode": "fixed_monolingual",
       "language_default": "en",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "prose_locales": {
         "zh-CN": {
           "tagline": "\u7eaf\u82f1\u8bed\u9ad8\u7cbe\u5ea6 Whisper\uff0c769M \u53c2\u6570\u6070\u5230\u597d\u5904",
@@ -3606,7 +3604,9 @@
           ]
         }
       },
-      "upstream_release_date": "2022-09-21"
+      "upstream_release_date": "2022-09-21",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "whisper-small",
@@ -3790,8 +3790,6 @@
       ],
       "language_mode": "detect_and_specify",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "prose_locales": {
         "zh-CN": {
           "tagline": "\u5c0f\u5de7\u591a\u8bed\u8a00 Whisper\uff0c\u672c\u5730\u8f6c\u5199\u7684\u5747\u8861\u4e4b\u9009",
@@ -3803,7 +3801,9 @@
           ]
         }
       },
-      "upstream_release_date": "2022-09-21"
+      "upstream_release_date": "2022-09-21",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "whisper-small.en",
@@ -3891,8 +3891,6 @@
       "language_mode": "fixed_monolingual",
       "language_default": "en",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "prose_locales": {
         "zh-CN": {
           "tagline": "\u5747\u8861\u597d\u7528\u7684\u7eaf\u82f1\u8bed Whisper\uff0c\u9002\u5408\u672c\u5730\u7cbe\u51c6\u8f6c\u5199",
@@ -3904,7 +3902,9 @@
           ]
         }
       },
-      "upstream_release_date": "2022-09-21"
+      "upstream_release_date": "2022-09-21",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "whisper-tiny",
@@ -4088,8 +4088,6 @@
       ],
       "language_mode": "detect_and_specify",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "prose_locales": {
         "zh-CN": {
           "tagline": "Whisper \u7cfb\u5217\u6700\u5c0f\u7684\u591a\u8bed\u8a00\u7248\uff0c\u672c\u5730\u8f6c\u5199\u6700\u8f7b\u5feb",
@@ -4101,7 +4099,9 @@
           ]
         }
       },
-      "upstream_release_date": "2022-09-21"
+      "upstream_release_date": "2022-09-21",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "whisper-tiny.en",
@@ -4189,8 +4189,6 @@
       "language_mode": "fixed_monolingual",
       "language_default": "en",
       "emits_punctuation": true,
-      "speaker_source": "external",
-      "word_timestamp_source": "native",
       "prose_locales": {
         "zh-CN": {
           "tagline": "Whisper \u7cfb\u5217\u6700\u5c0f\u7684\u7eaf\u82f1\u8bed\u7248\uff0c\u82f1\u8bed\u8f6c\u5199\u98de\u5feb",
@@ -4202,7 +4200,9 @@
           ]
         }
       },
-      "upstream_release_date": "2022-09-21"
+      "upstream_release_date": "2022-09-21",
+      "speaker_source": "external",
+      "word_timestamp_source": "native"
     },
     {
       "id": "diarizen-large-s80-v2",
@@ -6014,6 +6014,354 @@
           "role": "archive",
           "extract_subdir": "vendor",
           "extracted_tree_sha256": "3794b1dfe8d3886e3a8dbffd9379259009a65e1a5108bbd1e0a868c2cd22eece"
+        }
+      ]
+    },
+    {
+      "id": "cuda-windows-x86_64-cafb1f0ea8d4-sm_120",
+      "vendor": "cuda",
+      "version": "0.2.2",
+      "display_name": "OpenASR CUDA backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "sm_120"
+      ],
+      "min_driver_api": "12.8.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0e3ba2c8f5c4709842df7e4c3a5b912675ecb2283ddfd8187a1af87095f9fa",
+          "size_bytes": 118289160,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-cuda-runtime-b6076960c919.zip"
+            }
+          ],
+          "sha256": "b6076960c919c6b31adc7e194c38406529cb1759525f45196039bb43c67c2520",
+          "size_bytes": 567519248,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "da52825e4315fab3627b54c9f92a2a9da0384c72f3209d65da80daab2758cbcc"
+        }
+      ]
+    },
+    {
+      "id": "cuda-windows-x86_64-cafb1f0ea8d4-sm_75",
+      "vendor": "cuda",
+      "version": "0.2.2",
+      "display_name": "OpenASR CUDA backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "sm_75"
+      ],
+      "min_driver_api": "12.0.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0e3ba2c8f5c4709842df7e4c3a5b912675ecb2283ddfd8187a1af87095f9fa",
+          "size_bytes": 118289160,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-cuda-runtime-b6076960c919.zip"
+            }
+          ],
+          "sha256": "b6076960c919c6b31adc7e194c38406529cb1759525f45196039bb43c67c2520",
+          "size_bytes": 567519248,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "da52825e4315fab3627b54c9f92a2a9da0384c72f3209d65da80daab2758cbcc"
+        }
+      ]
+    },
+    {
+      "id": "cuda-windows-x86_64-cafb1f0ea8d4-sm_80",
+      "vendor": "cuda",
+      "version": "0.2.2",
+      "display_name": "OpenASR CUDA backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "sm_80"
+      ],
+      "min_driver_api": "12.0.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0e3ba2c8f5c4709842df7e4c3a5b912675ecb2283ddfd8187a1af87095f9fa",
+          "size_bytes": 118289160,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-cuda-runtime-b6076960c919.zip"
+            }
+          ],
+          "sha256": "b6076960c919c6b31adc7e194c38406529cb1759525f45196039bb43c67c2520",
+          "size_bytes": 567519248,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "da52825e4315fab3627b54c9f92a2a9da0384c72f3209d65da80daab2758cbcc"
+        }
+      ]
+    },
+    {
+      "id": "cuda-windows-x86_64-cafb1f0ea8d4-sm_86",
+      "vendor": "cuda",
+      "version": "0.2.2",
+      "display_name": "OpenASR CUDA backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "sm_86"
+      ],
+      "min_driver_api": "12.0.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0e3ba2c8f5c4709842df7e4c3a5b912675ecb2283ddfd8187a1af87095f9fa",
+          "size_bytes": 118289160,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-cuda-runtime-b6076960c919.zip"
+            }
+          ],
+          "sha256": "b6076960c919c6b31adc7e194c38406529cb1759525f45196039bb43c67c2520",
+          "size_bytes": 567519248,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "da52825e4315fab3627b54c9f92a2a9da0384c72f3209d65da80daab2758cbcc"
+        }
+      ]
+    },
+    {
+      "id": "cuda-windows-x86_64-cafb1f0ea8d4-sm_89",
+      "vendor": "cuda",
+      "version": "0.2.2",
+      "display_name": "OpenASR CUDA backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "sm_89"
+      ],
+      "min_driver_api": "12.0.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0e3ba2c8f5c4709842df7e4c3a5b912675ecb2283ddfd8187a1af87095f9fa",
+          "size_bytes": 118289160,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-cuda-runtime-b6076960c919.zip"
+            }
+          ],
+          "sha256": "b6076960c919c6b31adc7e194c38406529cb1759525f45196039bb43c67c2520",
+          "size_bytes": 567519248,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "da52825e4315fab3627b54c9f92a2a9da0384c72f3209d65da80daab2758cbcc"
+        }
+      ]
+    },
+    {
+      "id": "cuda-windows-x86_64-cafb1f0ea8d4-sm_90",
+      "vendor": "cuda",
+      "version": "0.2.2",
+      "display_name": "OpenASR CUDA backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "sm_90"
+      ],
+      "min_driver_api": "12.0.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-cuda-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0e3ba2c8f5c4709842df7e4c3a5b912675ecb2283ddfd8187a1af87095f9fa",
+          "size_bytes": 118289160,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-cuda-runtime-b6076960c919.zip"
+            }
+          ],
+          "sha256": "b6076960c919c6b31adc7e194c38406529cb1759525f45196039bb43c67c2520",
+          "size_bytes": 567519248,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "da52825e4315fab3627b54c9f92a2a9da0384c72f3209d65da80daab2758cbcc"
         }
       ]
     },
@@ -10078,6 +10426,818 @@
       ]
     },
     {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1030",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1030"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1031",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1031"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1032",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1032"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1035",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1035"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1100",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1100"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1101",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1101"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1102",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1102"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1103",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1103"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1150",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1150"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1151",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1151"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1152",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1152"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1153",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1153"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1200",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1200"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-cafb1f0ea8d4-gfx1201",
+      "vendor": "hip",
+      "version": "0.2.2",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1201"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-rocm-shared-plugin.dll"
+            }
+          ],
+          "sha256": "3a0666b4b870488fb57675189b3d799641de29a841130614f0493509c5f2fb34",
+          "size_bytes": 47229704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
       "id": "vulkan-windows-x86_64-005a65ec86be-generic",
       "vendor": "vulkan",
       "version": "0.1.37",
@@ -10291,6 +11451,62 @@
             {
               "source": "github",
               "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-vulkan-loader-85db5c49f739.zip"
+            }
+          ],
+          "sha256": "85db5c49f739d6523ef236a04bb59daa0cc447b49a717c212dcece521dbd5697",
+          "size_bytes": 460325,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "3952e09fdaee96cd4a01494b3983df8739805cdc8c564cd12f5ca033ba83bd41"
+        }
+      ]
+    },
+    {
+      "id": "vulkan-windows-x86_64-cafb1f0ea8d4-generic",
+      "vendor": "vulkan",
+      "version": "0.2.2",
+      "display_name": "OpenASR VULKAN backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [],
+      "min_driver_api": null,
+      "min_cli_version": "0.2.2",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "cafb1f0ea8d438caa0b5b3843e29139b8aace032767caf4cae09701aaeea853d",
+        "ggml_backend_api_version": 4,
+        "ggml_headers_sha256": "063c556f0261b0d581c089a0e856cf8ff57b56aec34e416b61df770df8414d1f",
+        "ggml_revision": "a7ddcaa1b551fdfc5e5602196a6f85c252944736",
+        "openasr_extension_sha256": "b0d6f863671177d4e40ef24e957ed51fd220b5f6f28236a26c4afeebeb0c81e4",
+        "openasr_ffi_sha256": "947fe608dd1a3baf43cb5da1423f7005c779c78f69875d3d14cfe6a77342857b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.2-windows-x86_64-vulkan-generic-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-0.2.2-windows-x86_64-vulkan-generic-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-0.2.2-windows-x86_64-vulkan-generic-plugin.dll"
+            }
+          ],
+          "sha256": "d845234871de0e078f399d9bffcbd08c8fbd4bf7f8c92b0f66f9a44dcbb6bff3",
+          "size_bytes": 41648904,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-vulkan-loader-85db5c49f739.zip",
+          "url": "https://dl.openasr.org/core/v0.2.2/openasr-vendor-vulkan-loader-85db5c49f739.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/chameleon-ai/openasr/releases/download/v0.2.2/openasr-vendor-vulkan-loader-85db5c49f739.zip"
             }
           ],
           "sha256": "85db5c49f739d6523ef236a04bb59daa0cc447b49a717c212dcece521dbd5697",

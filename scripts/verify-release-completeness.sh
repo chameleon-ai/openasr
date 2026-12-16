@@ -29,18 +29,28 @@ trap cleanup EXIT
 
 gh release view "$tag" --repo "$repository" --json assets \
   --jq '.assets[].name' | sort > "$actual_file"
-# A release carries all 21 Windows backend packs or none (skip-windows):
-# derive the expectation from the release's own asset list so a half-built
-# matrix can never compare clean. Anything in between fails both branches
-# (full-name download below errors on the first missing pack).
-if grep -q '^backend-pack-.*\.json$' "$actual_file"; then
+# A release carries all 21 Windows backend packs or none (skip-windows).
+# From Core 0.2.3 those descriptions travel inside the attested candidate
+# catalog, so a full release has no backend-pack assets either; the Windows
+# neutral host archive distinguishes it from a genuinely Windows-free draft.
+if grep -q '^backend-pack-.*\.json$' "$actual_file" || \
+   grep -q 'windows-x86_64-neutral\.zip$' "$actual_file"; then
   pack_args=()
 else
   pack_args=(--skip-windows)
 fi
-python3 tooling/release-manifest/gh_release.py download-packs "$tag" "$pack_dir" --repo "$repository" "${pack_args[@]}"
+if grep -q '^backend-pack-.*\.json$' "$actual_file"; then
+  python3 tooling/release-manifest/gh_release.py download-packs "$tag" "$pack_dir" --repo "$repository" "${pack_args[@]}"
+fi
 python3 tooling/release-manifest/release_completeness.py compare \
   --version "$version" \
   --pack-dir "$pack_dir" \
   --actual-file "$actual_file" \
   "${pack_args[@]}"
+
+qualification_args=()
+if [ "${REQUIRE_QUALIFICATION_SIGNATURES:-false}" = true ] || grep -q -- '-qualification-index.signature.json$' "$actual_file"; then
+  qualification_args+=(--signed)
+fi
+python3 tooling/release-manifest/gh_release.py download-qualifications "$tag" "$pack_dir" \
+  --repo "$repository" "${qualification_args[@]}"

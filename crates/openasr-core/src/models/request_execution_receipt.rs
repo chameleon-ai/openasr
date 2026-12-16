@@ -269,6 +269,7 @@ struct ReceiptState {
     trace_process_id: Option<u32>,
     capture_full_logits: bool,
     full_logits_steps: Vec<FullLogitsStep>,
+    dolphin_attention: Vec<FullLogitsStep>,
     full_logits_elements: usize,
     next_decode_step_index: usize,
     trace_overflowed: bool,
@@ -295,6 +296,7 @@ struct ReceiptAttemptCheckpoint {
     top_k_margins: BTreeMap<usize, f32>,
     logits_hashes: BTreeMap<usize, String>,
     full_logits_steps: Vec<FullLogitsStep>,
+    dolphin_attention: Vec<FullLogitsStep>,
     full_logits_elements: usize,
     next_decode_step_index: usize,
     active_decode_step: Option<ActiveDecodeStep>,
@@ -315,6 +317,7 @@ impl ReceiptState {
             top_k_margins: std::mem::take(&mut self.top_k_margins),
             logits_hashes: std::mem::take(&mut self.logits_hashes),
             full_logits_steps: std::mem::take(&mut self.full_logits_steps),
+            dolphin_attention: std::mem::take(&mut self.dolphin_attention),
             full_logits_elements: std::mem::take(&mut self.full_logits_elements),
             next_decode_step_index: std::mem::take(&mut self.next_decode_step_index),
             active_decode_step: self.active_decode_step.take(),
@@ -334,6 +337,7 @@ impl ReceiptState {
         self.top_k_margins = checkpoint.top_k_margins;
         self.logits_hashes = checkpoint.logits_hashes;
         self.full_logits_steps = checkpoint.full_logits_steps;
+        self.dolphin_attention = checkpoint.dolphin_attention;
         self.full_logits_elements = checkpoint.full_logits_elements;
         self.next_decode_step_index = checkpoint.next_decode_step_index;
         self.active_decode_step = checkpoint.active_decode_step;
@@ -659,6 +663,10 @@ impl NativeExecutionReceiptCollector {
         self.enable_full_graph_trace();
     }
 
+    pub(crate) fn captures_full_graph_trace(&self) -> bool {
+        self.graph_lifecycle.full_compute_trace_enabled()
+    }
+
     pub(crate) fn captures_full_logits(&self) -> bool {
         let state = self
             .state
@@ -763,20 +771,15 @@ impl NativeExecutionReceiptCollector {
         Self::begin_decode_step_locked(&mut state, step_index, compute);
     }
 
-    /// Start the next request-global selection step. Dedicated decoders such
-    /// as streaming RNN-T may enter the shared loop once per encoder chunk, so
-    /// a caller-local `0..` counter is not a stable request identity.
-    pub(crate) fn begin_next_decode_step(
+    /// Transducers select the last tied token, including blanks. Use the
+    /// request-wide step index even when the decoder restarts on each chunk.
+    pub(crate) fn commit_transducer_step(
         &self,
-        compute: Option<GgmlSelectionEvidenceRef>,
-    ) -> usize {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let step_index = state.next_decode_step_index;
-        Self::begin_decode_step_locked(&mut state, step_index, compute);
-        step_index
+        compute: GgmlSelectionEvidenceRef,
+        token_id: u32,
+        logits: &[f32],
+    ) {
+        self.commit_step_with_tie_order(Some(compute), token_id, false, logits, true);
     }
 
     /// Bind one token under a single lock so concurrent longform slices cannot
@@ -788,6 +791,17 @@ impl NativeExecutionReceiptCollector {
         token_id: u32,
         is_eot: bool,
         logits: &[f32],
+    ) {
+        self.commit_step_with_tie_order(compute, token_id, is_eot, logits, false);
+    }
+
+    fn commit_step_with_tie_order(
+        &self,
+        compute: Option<GgmlSelectionEvidenceRef>,
+        token_id: u32,
+        is_eot: bool,
+        logits: &[f32],
+        last_maximum: bool,
     ) {
         let capture_full_logits = self.captures_full_logits();
         // SHA-256 of a full vocab row is a debug-artifact cost. Production
@@ -847,7 +861,12 @@ impl NativeExecutionReceiptCollector {
             step_index
         };
         if self.graph_lifecycle.full_compute_trace_enabled() && !logits.is_empty() {
-            self.trace_top_k_event(step_index, compute, &trace_top_k(logits, false), margin);
+            self.trace_top_k_event(
+                step_index,
+                compute,
+                &trace_top_k(logits, last_maximum),
+                margin,
+            );
         }
         self.trace_token_event(step_index, compute, token_id, is_eot);
     }
@@ -966,19 +985,11 @@ impl NativeExecutionReceiptCollector {
     }
 
     pub fn record_top_k(&self, step_index: usize, logits: &[f32]) {
-        self.record_top_k_with_tie_order(step_index, logits, false);
-    }
-
-    pub(crate) fn record_top_k_last_max(&self, step_index: usize, logits: &[f32]) {
-        self.record_top_k_with_tie_order(step_index, logits, true);
-    }
-
-    fn record_top_k_with_tie_order(&self, step_index: usize, logits: &[f32], last_maximum: bool) {
         let capture_full_logits = self.captures_full_logits();
         let top = self
             .graph_lifecycle
             .full_compute_trace_enabled()
-            .then(|| trace_top_k(logits, last_maximum));
+            .then(|| trace_top_k(logits, false));
         let margin = match &top {
             Some(top) => top
                 .first()
@@ -1072,6 +1083,68 @@ impl NativeExecutionReceiptCollector {
                 "compute": compute,
             })
             .to_string(),
+        );
+    }
+
+    /// A second, independent output partition for a teacher-forced n-best.
+    /// Never counts as token steps or contributes to frame-wise margins.
+    pub(super) fn record_dolphin_attention(
+        &self,
+        outputs: &[Vec<f32>],
+        vocab: usize,
+        evidence: Option<&[GgmlSelectionEvidenceRef]>,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(evidence) = evidence else {
+            state.trace_binding_invalid = true;
+            return;
+        };
+        if !state.capture_full_logits
+            || !state.dolphin_attention.is_empty()
+            || evidence.is_empty()
+            || !(1..=GPU_FULL_LOGITS_MAX_VOCAB).contains(&vocab)
+            || outputs
+                .iter()
+                .any(|o| o.is_empty() || !o.len().is_multiple_of(vocab))
+        {
+            state.trace_binding_invalid = true;
+            return;
+        }
+        // Bound the second matrix separately from the CTC partition.
+        if evidence.len() > GPU_CORRECTNESS_TRACE_MAX_STEPS
+            || evidence.len() > MAX_FULL_LOGITS_ELEMENTS / vocab
+        {
+            state.trace_overflowed = true;
+            return;
+        }
+        let rows = outputs.iter().flat_map(|o| o.chunks_exact(vocab));
+        if rows.clone().count() != evidence.len() {
+            state.trace_binding_invalid = true;
+            return;
+        }
+        for (step_index, (&compute, values)) in evidence.iter().zip(rows).enumerate() {
+            if values.iter().any(|v| !v.is_finite()) {
+                state.trace_binding_invalid = true;
+                return;
+            }
+            state.dolphin_attention.push(FullLogitsStep {
+                step_index,
+                compute,
+                values: values.to_vec(),
+            });
+        }
+    }
+
+    pub(super) fn record_dolphin_beam(
+        &self,
+        proof: &super::dolphin::joint_decode::DolphinBeamProof<'_>,
+    ) {
+        self.record_trace_event(
+            serde_json::to_string(proof)
+                .expect("beam proof contains only numeric data and strings"),
         );
     }
 
@@ -1171,9 +1244,10 @@ impl NativeExecutionReceiptCollector {
                     .backend_driver_version
                     .as_deref()
                     .unwrap_or("unqualified");
-                let mut artifact_lines = Vec::with_capacity(state.full_logits_steps.len() + 1);
-                artifact_lines.push(
-                    serde_json::to_string(&FullLogitsHeader {
+                let mut bytes = Vec::new();
+                serde_json::to_writer(
+                    &mut bytes,
+                    &FullLogitsHeader {
                         schema: GPU_FULL_LOGITS_TRACE_SCHEMA,
                         event: "header",
                         run_id: trace_run_id,
@@ -1199,21 +1273,31 @@ impl NativeExecutionReceiptCollector {
                         dtype: "f32",
                         encoding: "json_numbers",
                         step_count: state.full_logits_steps.len(),
-                    })
-                    .expect("full logits header serialization is infallible"),
-                );
-                artifact_lines.extend(state.full_logits_steps.iter().map(|step| {
-                    serde_json::to_string(&FullLogitsArtifactStep {
-                        schema: GPU_FULL_LOGITS_TRACE_SCHEMA,
-                        event: "logits",
-                        step_index: step.step_index,
-                        compute: step.compute,
-                        vocab_size: step.values.len(),
-                        values: &step.values,
-                    })
-                    .expect("finite full logits serialization is infallible")
-                }));
-                Some(format!("{}\n", artifact_lines.join("\n")))
+                    },
+                )
+                .expect("full logits header serialization is infallible");
+                bytes.push(b'\n');
+                for (event, rows) in [
+                    ("logits", &state.full_logits_steps),
+                    ("dolphin_attention_logits_v1", &state.dolphin_attention),
+                ] {
+                    for step in rows {
+                        serde_json::to_writer(
+                            &mut bytes,
+                            &FullLogitsArtifactStep {
+                                schema: GPU_FULL_LOGITS_TRACE_SCHEMA,
+                                event,
+                                step_index: step.step_index,
+                                compute: step.compute,
+                                vocab_size: step.values.len(),
+                                values: &step.values,
+                            },
+                        )
+                        .expect("finite full logits serialization is infallible");
+                        bytes.push(b'\n');
+                    }
+                }
+                Some(String::from_utf8(bytes).expect("serde_json emits UTF-8"))
             })
         } else {
             None
@@ -1279,10 +1363,15 @@ fn trace_top_k(logits: &[f32], last_maximum: bool) -> Vec<(usize, f32)> {
         if !logit.is_finite() {
             continue;
         }
-        // The full-logits oracle treats both signs of zero as equal.
-        let insert_at = top
-            .iter()
-            .position(|&(_, existing)| logit > existing || (last_maximum && logit == existing));
+        // The transducer host oracles use max_by(f32::total_cmp), including
+        // +0 above -0. First-max decoders treat both signs as numeric ties.
+        let insert_at = top.iter().position(|&(_, existing)| {
+            if last_maximum {
+                logit.total_cmp(&existing).is_ge()
+            } else {
+                logit > existing
+            }
+        });
         if let Some(insert_at) = insert_at {
             top.insert(insert_at, (token_id, logit));
         } else if top.len() < MAX_TRACE_TOP_K {
@@ -1922,9 +2011,11 @@ mod tests {
     }
 
     #[test]
-    fn trace_rank_treats_signed_zeros_as_ties_without_rewriting_scores() {
+    fn trace_rank_preserves_signed_zeros_and_each_oracles_tie_order() {
         for row in [[-0.0_f32, 0.0], [0.0, -0.0]] {
-            for (last_max, expected) in [(false, [0, 1]), (true, [1, 0])] {
+            // First-max compares numerically; transducers use f32::total_cmp.
+            let positive = usize::from(row[0].is_sign_negative());
+            for (last_max, expected) in [(false, [0, 1]), (true, [positive, 1 - positive])] {
                 let ranked = trace_top_k(&row, last_max);
                 let scores = ranked
                     .iter()
@@ -1982,10 +2073,7 @@ mod tests {
         let compute = GgmlSelectionEvidenceRef::from_parts_for_test(1, 2, 3, 4);
         let logits = [1.0, 3.0, 3.0];
         if last_max {
-            receipt.begin_decode_step(0, Some(compute));
-            receipt.record_top_k_last_max(0, &logits);
-            receipt.record_token(0, order[0], false);
-            receipt.finish_decode_step(0);
+            receipt.commit_transducer_step(compute, order[0], &logits);
         } else {
             receipt.commit_decode_step(Some(compute), order[0], false, &logits);
         }
@@ -2024,16 +2112,25 @@ mod tests {
 
     #[test]
     fn record_top_k_skips_sha256_and_json_until_full_logits_trace() {
+        let compute = GgmlSelectionEvidenceRef::from_parts_for_test(1, 2, 3, 4);
+        let logits = [3.0, 7.0, 7.0, 1.0];
+        assert_opt_in_logits(|receipt| {
+            receipt.begin_decode_step(0, Some(compute));
+            receipt.record_top_k(0, &logits);
+            receipt.record_token(0, 1, false);
+            receipt.finish_decode_step(0);
+        });
+        assert_opt_in_logits(|receipt| receipt.commit_transducer_step(compute, 2, &logits));
+    }
+
+    fn assert_opt_in_logits(commit: impl Fn(&NativeExecutionReceiptCollector)) {
         let receipt = NativeExecutionReceiptCollector::new();
         assert!(
             !receipt.captures_full_logits(),
             "bench-receipt default must not retain full logits on the decode hot path"
         );
         receipt.begin_candidate_attempt();
-        receipt.begin_decode_step(0, None);
-        receipt.record_top_k_last_max(0, &[3.0, 7.0, 7.0, 1.0]);
-        receipt.record_token(0, 2, false);
-        receipt.finish_decode_step(0);
+        commit(&receipt);
         receipt.finish_candidate_attempt(true);
         let snapshot = receipt.snapshot();
         assert!(
@@ -2051,10 +2148,7 @@ mod tests {
         traced.enable_full_logits_trace();
         assert!(traced.captures_full_logits());
         traced.begin_candidate_attempt();
-        traced.begin_decode_step(0, None);
-        traced.record_top_k_last_max(0, &[3.0, 7.0, 7.0, 1.0]);
-        traced.record_token(0, 2, false);
-        traced.finish_decode_step(0);
+        commit(&traced);
         traced.finish_candidate_attempt(true);
         let traced_snapshot = traced.snapshot();
         assert!(traced_snapshot.trace.jsonl.contains("\"event\":\"top_k\""));

@@ -184,7 +184,13 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         script = """
             set -euo pipefail
             gh() { [ "$EXISTING" != missing ] || return 1; echo "$EXISTING"; }
-            git() { [ "$1" = merge-base ] && [ "$ANCESTOR" = yes ]; }
+            git() {
+                case "$1" in
+                    merge-base) [ "$ANCESTOR" != no ] ;;
+                    diff) [ "$ANCESTOR" != matrix-drift ] && [ "$6" = tooling/release-manifest/release_binaries_matrix.json ] ;;
+                    *) return 1 ;;
+                esac
+            }
             tag=v1.2.3
             tag_commit=abc
             GITHUB_SHA=abc
@@ -200,7 +206,7 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
             ("other", "true", "yes", ""),
             *((stage, state, ancestor, "")
               for stage in ("sync-cdn", "publish")
-              for state, ancestor in [("missing", "yes"), ("false", "yes"), ("true", "no")]),
+              for state, ancestor in [("missing", "yes"), ("false", "yes"), ("true", "no"), ("true", "matrix-drift")]),
         ]:
             with self.subTest(stage=stage, existing=existing, ancestor=ancestor), tempfile.TemporaryDirectory() as tmp:
                 output = Path(tmp) / "out"
@@ -339,7 +345,11 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         self.assertIn("qualification-release-lock.sh release", finalize)
         self.assertIn("qualification-index.tsv", finalize)
         self.assertIn("__openasr-verify-qualification-manifest", finalize)
-        self.assertIn("qualification-subjects.txt", finalize)
+        self.assertIn("release_completeness.verify_publication_subjects", finalize)
+        self.assertIn("release_completeness.verified_subjects", finalize)
+        self.assertIn('--bundle "$workdir/$qualification_bundle"', finalize)
+        self.assertIn('--deny-self-hosted-runners', finalize)
+        self.assertEqual(finalize.count("gh attestation verify"), 1)
         self.assertIn("gh attestation verify", finalize)
         self.assertIn("git/tags/${remote_tag_object}", finalize)
         self.assertIn("done < <(tr -d '\\r' < \"$checksums\")", finalize)

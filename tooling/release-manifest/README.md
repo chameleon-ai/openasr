@@ -27,9 +27,42 @@ different identities and must not be substituted for one another.
 successful attestation attempt to the stable release asset
 `openasr-<version>-build-provenance.bundle.json`, then emits collision-free
 `openasr-<version>-qualification-<exact-cell>.json` files. These files and the
-bundle are publication metadata only: they are not appended to the already
-attested subject set, contain no activation mode, and never enter the ordinary
-backend catalog.
+bundle are publication metadata only. They follow the attested build, contain
+no activation mode, and never enter the ordinary backend catalog.
+
+From Core 0.2.2, the release carries two Windows qualification indexes. Each
+cell keeps its original canonical bytes, signed URL and detached signature.
+To recover all pairs into an empty directory for inspection, run
+
+```bash
+python3 tooling/release-manifest/gh_release.py download-qualifications \
+  vX.Y.Z "$empty_directory" --repo QuintinShaw/openasr --signed
+```
+
+The 0.2.2 tag produced individual pairs before this transport change. Keep
+its original backend packs and checksums for the tagged Windows workflow.
+To recover a draft index from verified backups, use `release_metadata.py`
+with `manifests` then `signatures`, passing the backup directory and bare
+version to each. Use tooling on protected main with the same release matrix.
+Hold the draft mutation lock during replacement and verify every restored
+pair with the tagged verifier before and after upload. Repacking requires no
+private key. If signing again is necessary, restore the individual layout
+under the lock first, then run the original signer at the exact tag. Existing
+public releases retain their original layout.
+
+From 0.2.3, the build still attests every exact backend description. The
+downloadable `catalog.backends.candidate.json` contains all of them, so the
+release omits the separate `backend-pack-*.json` files. `SHA256SUMS` lists
+physical build downloads only. The finalizer verifies the signed statement
+against the tagged build and checks every physical and reconstructed digest.
+To inspect the resulting entries, use an empty local directory.
+
+```bash
+python3 tooling/release-manifest/gh_release.py download-packs \
+  vX.Y.Z "$empty_directory" --repo QuintinShaw/openasr
+```
+
+This command unpacks metadata only. It grants no device activation.
 
 The workflow never receives the production Ed25519 seed. While the GitHub
 release is still a draft, a maintainer checks out its exact tag and runs the one
@@ -161,7 +194,13 @@ After reviewing and committing the catalog epoch produced by the activation or
 revocation script, deployment still requires a separate manual dispatch:
 
 - `.github/workflows/activate-backend-catalog.yml` requires
-  `activate:<backend_id>` and the complete qualification run-id set.
+  `activate:<backend_id>` and the complete qualification run-id set for the
+  requested target **and every already qualified or activated target of the
+  same release**. The selection step matches existing catalog hardware
+  evidence hashes; the gate re-verifies each selected hardware audit and
+  attestation, and replays all activated targets' correctness receipts and
+  traces against the same source matrix. Missing, expired, or mismatched
+  evidence stops the transition; it does not exempt existing targets.
 - `.github/workflows/revoke-backend-catalog.yml` requires
   `revoke:<backend_id>`.
 

@@ -139,10 +139,7 @@ pub(crate) struct BenchSuiteCommandOptions<'a> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct BatchRunContext<'a> {
-    pub(crate) preference:
-        Option<std::sync::Arc<openasr_core::device::execution_policy::FileExecutionPreference>>,
     pub(crate) punctuate: bool,
-    pub(crate) output_dir: &'a Path,
     pub(crate) formats: &'a [ResponseFormat],
     pub(crate) model_id: &'a str,
     pub(crate) model_pack_path: Option<PathBuf>,
@@ -259,6 +256,8 @@ pub(crate) struct LanguageTaskCliOptions {
 pub(crate) enum SkillTopic {
     /// File, batch, alignment, capture, and model management examples.
     Workflows,
+    /// Batch scheduling, device calibration and Windows GPU installation.
+    Devices,
     /// Local HTTP endpoints and request/response formats.
     Http,
 }
@@ -315,7 +314,7 @@ pub(crate) enum Command {
         /// Acknowledge the model license when the catalog requires it.
         #[arg(long)]
         accept_license: bool,
-        /// Use an already downloaded local pack for restricted-license flows.
+        /// Verify and install a local pack. Required when OPENASR_OFFLINE=1.
         #[arg(long)]
         from: Option<PathBuf>,
     },
@@ -348,6 +347,17 @@ pub(crate) enum Command {
     ModelPack {
         #[command(subcommand)]
         command: ModelPackCommand,
+    },
+    /// Manage optional GPU plugins on Windows x64
+    Backend {
+        #[command(subcommand)]
+        command: BackendCommand,
+        /// Print a single JSON record
+        #[arg(long, global = true)]
+        json: bool,
+        /// Use local catalog and cached files only
+        #[arg(long, global = true)]
+        offline: bool,
     },
     /// Internal machine protocol for optional GPU backend packs.
     #[command(name = "__openasr-backend-plugin", hide = true)]
@@ -546,8 +556,9 @@ pub(crate) enum Command {
         /// family has no concrete adapter binding strategy.
         #[arg(long)]
         adapter: Option<PathBuf>,
-        /// Write output to a file (single input) or a directory (multiple
-        /// inputs / a directory input). Defaults to stdout for a single input.
+        /// Write to a file for one input and one format (default: stdout).
+        /// With multiple formats, this is a directory (default: beside the input).
+        /// Multiple inputs or a directory input require an output directory.
         #[arg(long, short = 'o')]
         output: Option<PathBuf>,
         /// With multiple inputs, keep going on per-file errors and report them
@@ -801,10 +812,37 @@ pub(crate) enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+pub(crate) enum BackendCommand {
+    /// Show host support and the saved selection, without loading the plugin
+    Status,
+    /// Check target, activation eligibility and missing bytes. Does not install files
+    Plan {
+        #[arg(value_parser = ["cuda", "hip", "vulkan"])]
+        provider: String,
+        /// Update the signed catalog from the configured source before planning
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Accept exactly one current plan. Keeps the existing selection unless --enable is set
+    Install {
+        #[arg(value_parser = ["cuda", "hip", "vulkan"])]
+        provider: String,
+        /// Identifier returned by `openasr backend plan` after reviewing the download
+        #[arg(long)]
+        plan_id: String,
+        /// Verify the plugin and select it for subsequent CLI processes
+        #[arg(long)]
+        enable: bool,
+    },
+    /// Clear the saved CLI selection without removing any installed files
+    Disable,
+}
+
+#[derive(Debug, Subcommand)]
 pub(crate) enum BackendPluginCommand {
     /// Print the neutral-host ABI and current activation selector.
     Status,
-    /// Report conservative download sizes for all target packs of a provider.
+    /// Check local GPU eligibility and required bytes without downloading.
     DescribeProvider {
         #[arg(value_parser = ["cuda", "hip", "vulkan"])]
         provider: String,
@@ -814,6 +852,9 @@ pub(crate) enum BackendPluginCommand {
     PrepareProvider {
         #[arg(value_parser = ["cuda", "hip", "vulkan"])]
         provider: String,
+        /// Require the exact plan returned by describe-provider.
+        #[arg(long)]
+        plan_id: Option<String>,
     },
     /// Download and fully verify a signed-catalog pack without activating it.
     Install { backend_id: String },

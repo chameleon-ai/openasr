@@ -1,7 +1,7 @@
 use super::*;
 use openasr_core::NativeAsrModelAdapter;
 use openasr_core::TranscriptionTask;
-use openasr_core::{batch_output_path, render_transcription};
+use openasr_core::{BatchOutputDirectory, batch_output_path, render_transcription};
 
 /// One native backend and one package proof owned by a multi-input command.
 /// Its proof cache is deliberately command-scoped: it is not a process cache
@@ -12,13 +12,21 @@ struct NativeBatchDispatch {
 }
 
 /// Expands transcribe inputs: a directory is scanned for supported audio/video
-/// files; a plain file passes through. Returns the flat file list plus the count
-/// of directory entries skipped as unsupported.
-pub(super) fn expand_transcribe_inputs(inputs: &[PathBuf]) -> Result<(Vec<PathBuf>, usize)> {
+/// files. Decide output mode in the same pass, including one-file folders.
+pub(super) fn expand_transcribe_inputs(inputs: &[PathBuf]) -> Result<(Vec<PathBuf>, usize, bool)> {
+    let mut per_file_output = inputs.len() > 1;
     let mut files = Vec::new();
     let mut skipped = 0;
     for input in inputs {
-        if input.is_dir() {
+        if input == Path::new("-") && inputs.len() != 1 {
+            return Err(consent::CliExit::new(
+                consent::ExitCode::InputError,
+                "stdin input '-' must be the only input.".to_string(),
+            )
+            .into());
+        }
+        if input != Path::new("-") && input.is_dir() {
+            per_file_output = true;
             let discovered = discover_batch_inputs(input)?;
             skipped += discovered.skipped_count;
             files.extend(discovered.files.into_iter().map(|item| item.input_path));
@@ -26,7 +34,106 @@ pub(super) fn expand_transcribe_inputs(inputs: &[PathBuf]) -> Result<(Vec<PathBu
             files.push(input.clone());
         }
     }
-    Ok((files, skipped))
+    Ok((files, skipped, per_file_output))
+}
+
+/// Check the same flat destinations used by write_rendered_formats before
+/// asking to install a model. Distinct inputs may have identical file names.
+pub(super) fn check_batch_destinations(
+    files: &[PathBuf],
+    formats: &[ResponseFormat],
+    output: &Path,
+) -> Result<Option<BatchOutputDirectory>> {
+    let conflict = |name: &Path, a: &Path, b: &Path| {
+        consent::CliExit::new(
+            consent::ExitCode::InputError,
+            format!(
+                "Batch output collision: {} and {} would both write {}. Rename one input or use separate output directories.",
+                a.display(),
+                b.display(),
+                output.join(name).display()
+            ),
+        )
+    };
+    let mut names = std::collections::HashMap::with_capacity(files.len());
+    for (index, input) in files.iter().enumerate() {
+        for format in formats {
+            let name = batch_output_path("", input, *format);
+            let prior = names.entry(name).or_insert(index);
+            if *prior != index {
+                return Err(conflict(
+                    &batch_output_path("", input, *format),
+                    &files[*prior],
+                    input,
+                )
+                .into());
+            }
+        }
+    }
+
+    let directory = if output.try_exists()? {
+        ensure_batch_output_dir(output)?;
+        let directory =
+            BatchOutputDirectory::open(output).context("Could not open batch output directory")?;
+        check_existing_batch_outputs(files, &directory, names.keys())?;
+        Some(directory)
+    } else {
+        None
+    };
+
+    // Before model consent a missing directory stays absent. Probe the
+    // nearest existing ancestor and repeat on the created directory later.
+    let mut folded = std::collections::HashSet::new();
+    if names.len() > 1
+        && !names.keys().all(|p| {
+            let name = p.as_os_str();
+            name.as_encoded_bytes().is_ascii() && folded.insert(name.to_ascii_lowercase())
+        })
+    {
+        let ancestor;
+        let probe = if let Some(dir) = &directory {
+            dir
+        } else {
+            let absolute = std::path::absolute(output)?;
+            let parent = absolute
+                .ancestors()
+                .skip(1)
+                .find(|p| p.is_dir())
+                .context("Could not find the parent of the batch output directory")?;
+            ancestor = BatchOutputDirectory::open(parent)?;
+            &ancestor
+        };
+        if let Some(name) = probe
+            .name_collision(names.keys())
+            .context("Could not check batch output names")?
+        {
+            return Err(consent::CliExit::new(
+                consent::ExitCode::InputError,
+                format!(
+                    "Batch output collision at {}. Rename one input or use separate output directories.",
+                    output.join(name).display()
+                ),
+            ).into());
+        }
+    }
+    Ok(directory)
+}
+
+fn check_existing_batch_outputs<'a>(
+    files: &'a [PathBuf],
+    directory: &BatchOutputDirectory,
+    names: impl Iterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    let reason = match directory.conflicting_input(files, names) {
+        Ok(None) => return Ok(()),
+        Ok(Some(file)) => format!("would replace input {}", file.display()),
+        Err(error) => format!("could not be checked safely ({error})"),
+    };
+    Err(consent::CliExit::new(
+        consent::ExitCode::InputError,
+        format!("Batch output {reason}. Choose a fresh output directory."),
+    )
+    .into())
 }
 
 /// Transcribes multiple inputs into `output_dir`, one transcript file per input,
@@ -36,27 +143,25 @@ pub(super) fn transcribe_many(
     native_execution_services: &Arc<NativeExecutionServices>,
     prepared_run: &PreparedBackendRun,
     files: &[PathBuf],
-    output_dir: &Path,
+    output_dir: &BatchOutputDirectory,
     skipped: usize,
     options: &TranscribeCommandOptions<'_>,
     voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference,
 ) -> Result<()> {
-    ensure_batch_output_dir(output_dir)?;
     let longform = if prepared_run.backend_kind == BackendKind::Native {
         native_longform_options_override_from_cli(&options.longform)?
     } else {
         None
     };
+    let plan = crate::recommend_cli::file_plan(
+        native_execution_services,
+        prepared_run,
+        options,
+        files.len(),
+        None,
+    );
     let context = BatchRunContext {
-        preference: crate::recommend_cli::preference(
-            native_execution_services,
-            prepared_run,
-            options,
-            files.len(),
-            None,
-        ),
         punctuate: options.punctuate,
-        output_dir,
         formats: options.formats,
         model_id: &prepared_run.model_source.model_id,
         model_pack_path: prepared_run.model_source.model_pack_path.clone(),
@@ -82,7 +187,9 @@ pub(super) fn transcribe_many(
     let mut outputs = Vec::new();
     let mut failures = Vec::new();
     let mut publish = |file: &Path, result: Result<openasr_core::Transcription>| -> Result<()> {
-        match result.and_then(|transcription| write_batch_item(&transcription, file, &context)) {
+        match result.and_then(|transcription| {
+            write_batch_item(&transcription, file, context.formats, output_dir)
+        }) {
             Ok(output) => outputs.push(output),
             Err(error) if options.continue_on_error => failures.push(BatchFailure {
                 input_path: file.to_owned(),
@@ -98,25 +205,23 @@ pub(super) fn transcribe_many(
         }
         Ok(())
     };
-    let width = if native_batch_dispatch.is_some()
+    let eligible = native_batch_dispatch.is_some()
         && !context.diarize
         && context.longform.is_none()
         && !context
             .formats
             .iter()
-            .any(|f| matches!(f, ResponseFormat::Srt | ResponseFormat::Vtt))
-    {
-        let calibrated = context
-            .preference
-            .as_ref()
-            .and_then(|hint| hint.automatic_jobs);
-        usize::from(options.jobs.or(calibrated).unwrap_or(1))
-            .clamp(1, openasr_core::NativeBackendBatch::MAX_FILES)
-    } else {
-        1
-    };
+            .any(|f| matches!(f, ResponseFormat::Srt | ResponseFormat::Vtt));
     let mut remaining = files;
     while !remaining.is_empty() {
+        let preference = plan.as_ref().and_then(|p| p.for_files(remaining.len()));
+        let width = if eligible {
+            let calibrated = preference.as_ref().and_then(|hint| hint.automatic_jobs);
+            usize::from(options.jobs.or(calibrated).unwrap_or(1))
+                .clamp(1, openasr_core::NativeBackendBatch::MAX_FILES)
+        } else {
+            1
+        };
         // Hold the prepared audio and any backing temporary files through
         // the final write. Stop prefetch at a long clip or preparation error.
         let mut ready = Vec::with_capacity(width);
@@ -141,10 +246,10 @@ pub(super) fn transcribe_many(
             }
         }
         let (window, tail) = remaining.split_at(ready.len());
-        let inputs = window
-            .iter()
-            .zip(&ready)
-            .map(|(file, prepared)| batch_item_transcription_request(file, &context, prepared));
+        let inputs = window.iter().zip(&ready).map(|(file, prepared)| {
+            batch_item_transcription_request(file, &context, prepared)
+                .with_file_preference(preference.clone())
+        });
         match context.backend_kind {
             BackendKind::Native => {
                 let native = native_batch_dispatch
@@ -191,7 +296,7 @@ pub(super) fn transcribe_many(
     };
     let summary = BatchSummary {
         input_dir,
-        output_dir: output_dir.to_path_buf(),
+        output_dir: output_dir.path().to_path_buf(),
         format: options
             .formats
             .first()
@@ -236,21 +341,21 @@ fn prepare_batch_item(
 fn write_batch_item(
     transcription: &openasr_core::Transcription,
     input_path: &Path,
-    context: &BatchRunContext<'_>,
+    formats: &[ResponseFormat],
+    output: &BatchOutputDirectory,
 ) -> Result<BatchOutput> {
     let written = write_rendered_formats(
         transcription,
-        context.formats,
+        formats,
         input_path,
-        Some(context.output_dir),
-        true,
+        TranscriptOutput::Batch(output),
     )?;
     Ok(BatchOutput {
         input_path: input_path.to_path_buf(),
         output_path: written
             .into_iter()
             .next()
-            .unwrap_or_else(|| context.output_dir.to_path_buf()),
+            .unwrap_or_else(|| output.path().to_path_buf()),
     })
 }
 
@@ -268,7 +373,6 @@ fn batch_item_transcription_request(
         // or several explicit files) -- same command/source as the
         // single-input path in `main.rs`, just batched.
         .with_source(openasr_core::RequestSource::CliTranscribe)
-        .with_file_preference(context.preference.clone())
         .with_model_pack_path(context.model_pack_path.clone())
         .with_language(context.language.clone())
         .with_task(context.task)
@@ -302,10 +406,10 @@ fn batch_item_transcription_request(
 pub(super) fn ensure_batch_output_dir(output_dir: &Path) -> Result<()> {
     match fs::metadata(output_dir) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => bail!(
-            "Batch output path is not a directory: {}\nPlease provide a directory path for batch transcript files.",
-            output_dir.display()
-        ),
+        Ok(_) => Err(consent::CliExit::new(
+            consent::ExitCode::InputError,
+            format!("Batch output path is not a directory: {}\nPlease provide a directory path for batch transcript files.", output_dir.display()),
+        ).into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(output_dir).map_err(|error| {
                 anyhow::anyhow!(
@@ -470,7 +574,7 @@ pub(super) fn resolve_model_source_for_backend(
     // Installed binaries may run outside a checkout with no catalog override.
     // Keep signed quant aliases available offline, just as show/language
     // metadata does. This fallback performs no network request.
-    let catalog = Some(native_catalog_or_embedded(catalog, &home)?);
+    let catalog = native_catalog_or_embedded(catalog, &home)?;
 
     // Native: an explicit --model-pack is the advanced escape hatch; otherwise
     // resolve an installed pack by model id. This path NEVER pulls -- the CLI
@@ -480,53 +584,56 @@ pub(super) fn resolve_model_source_for_backend(
         (Some(path), _) => validate_local_native_model_pack_path(path)
             .map_err(|error| anyhow!("Native model-pack path rejected: {error}"))?,
         (None, Some(model_ref)) => {
-            let selection = resolve_launch_pack_selection(&home, model_ref, catalog.as_ref())?
+            let selection = resolve_launch_pack_selection(&home, model_ref, Some(&catalog))?
                 .ok_or_else(|| native_pack_not_installed(model_ref))?;
             return Ok(ResolvedModelSource {
                 model_id: selection.runtime_model_id,
                 model_pack_path: Some(selection.pack.path),
             });
         }
-        (None, None) => resolve_installed_native_pack(None, config, catalog.as_ref())?,
+        (None, None) => resolve_installed_native_pack(None, config, Some(&catalog))?,
     };
+    native_source_at_path(command_label, &home, model_pack_root, model, &catalog)
+}
+
+/// Bind the requested identity to this path before the native adapter checks
+/// the actual pack. A bare name selects a family, never a recommended quant
+/// in place of the installed one. A pinned tag remains a hard constraint.
+fn native_source_at_path(
+    command_label: &str,
+    home: &Path,
+    model_pack_root: PathBuf,
+    model: Option<&str>,
+    catalog: &openasr_core::ModelCatalog,
+) -> Result<ResolvedModelSource> {
     let model_id = if let Some(model_ref) = model {
-        let normalized_model_ref = model_ref.trim();
-        let requested = parse_model_ref(normalized_model_ref).map_err(|error| {
-            anyhow::anyhow!(
+        let normalized = model_ref.trim();
+        let requested = parse_model_ref(normalized).map_err(|error| {
+            anyhow!(
                 "Model '{model_ref}' is not a valid model id for native GGUF local-source {command_label}: {error}"
             )
         })?;
-        if requested.tag.is_none()
-            && let Some(pack) = resolve_explicit_installed_pack(
-                &home,
-                &model_pack_root,
-                normalized_model_ref,
-                catalog.as_ref(),
-            )
-        {
-            return Ok(ResolvedModelSource {
-                model_id: format!(
-                    "{}:{}",
-                    pack.model_id,
-                    openasr_core::canonical_quant_tag(&pack.quant),
-                ),
-                model_pack_path: Some(model_pack_root),
-            });
-        }
-
-        // Resolve catalog aliases (e.g. `qwen:q8`) to the canonical runtime id so
-        // the alias-blind native matcher accepts the request. The reported
-        // identity still derives from pack metadata downstream.
-        let cards = runtime_registry(catalog.as_ref()).context("Could not load model registry")?;
-        match resolve_runtime_model_ref(&cards, catalog.as_ref(), normalized_model_ref) {
-            // An explicit pack can be independent of installation records. A
-            // catalog recommendation resolves its family alias, not its quant.
-            Ok(resolved) if requested.tag.is_none() => resolved.model_id,
-            Ok(resolved) => resolved.runtime_model_id,
-            Err(error) if runtime_resolution_unknown_model(&error) => {
-                normalized_model_ref.to_owned()
+        let cards = runtime_registry(Some(catalog)).context("Could not load model registry")?;
+        match resolve_runtime_model_ref(&cards, Some(catalog), normalized) {
+            Ok(resolved) if requested.tag.is_none() => {
+                match resolve_explicit_installed_pack(
+                    home,
+                    &model_pack_root,
+                    normalized,
+                    Some(catalog),
+                ) {
+                    Some(pack) if pack.model_id == resolved.model_id => format!(
+                        "{}:{}",
+                        pack.model_id,
+                        openasr_core::canonical_quant_tag(&pack.quant),
+                    ),
+                    // An explicit pack can be independent of installation records.
+                    _ => resolved.model_id,
+                }
             }
-            Err(error) => return Err(anyhow::anyhow!(error)),
+            Ok(resolved) => resolved.runtime_model_id,
+            Err(error) if runtime_resolution_unknown_model(&error) => normalized.to_owned(),
+            Err(error) => return Err(anyhow!(error)),
         }
     } else {
         NATIVE_RUNTIME_MODEL_ID_AUTO.to_string()
@@ -714,46 +821,22 @@ pub(super) fn resolve_serve_model_source(
             false,
         );
     }
-    let catalog = load_cli_model_catalog(&openasr_home()?)?;
-    let model_pack_root = match model_pack {
+    let home = openasr_home()?;
+    let catalog = native_catalog_or_embedded(load_cli_model_catalog(&home)?, &home)?;
+    let path = match model_pack {
         Some(path) => Some(
             validate_local_native_model_pack_path(path)
                 .map_err(|error| anyhow!("Native model-pack path rejected: {error}"))?,
         ),
-        None => resolve_installed_native_pack_opt(model, config, catalog.as_ref())?,
+        None => resolve_installed_native_pack_opt(model, config, Some(&catalog))?,
     };
-    let model_id = match &model_pack_root {
-        Some(_) => {
-            if let Some(model_ref) = model {
-                let normalized_model_ref = model_ref.trim();
-                parse_model_ref(normalized_model_ref).map_err(|error| {
-                    anyhow!(
-                        "Model '{model_ref}' is not a valid model id for native GGUF local-source serve: {error}"
-                    )
-                })?;
-                let cards =
-                    runtime_registry(catalog.as_ref()).context("Could not load model registry")?;
-                match resolve_runtime_model_ref(&cards, catalog.as_ref(), normalized_model_ref) {
-                    Ok(resolved) => resolved.runtime_model_id,
-                    Err(error) if runtime_resolution_unknown_model(&error) => {
-                        normalized_model_ref.to_owned()
-                    }
-                    Err(error) => return Err(anyhow::anyhow!(error)),
-                }
-            } else {
-                NATIVE_RUNTIME_MODEL_ID_AUTO.to_string()
-            }
-        }
-        // No pack resolved: keep the requested model id (or the auto sentinel)
-        // around so the health/status payload can report which model, if any,
-        // was asked for.
-        None => model
-            .map(str::to_owned)
-            .unwrap_or_else(|| NATIVE_RUNTIME_MODEL_ID_AUTO.to_string()),
-    };
+    if let Some(path) = path {
+        return native_source_at_path("serve", &home, path, model, &catalog);
+    }
+    // A server may start unbound. Preserve the request for diagnostics.
     Ok(ResolvedModelSource {
-        model_id,
-        model_pack_path: model_pack_root,
+        model_id: model.unwrap_or(NATIVE_RUNTIME_MODEL_ID_AUTO).to_owned(),
+        model_pack_path: None,
     })
 }
 
@@ -1375,7 +1458,7 @@ pub(super) fn ensure_cli_diarization_packs_installed(
     if consent.offline {
         return Err(crate::consent::CliExit::new(
             crate::consent::ExitCode::ModelNotInstalled,
-            "Speaker diarization capability packs are not installed and OpenASR is offline.\nRun: openasr pull redimnet2-b6 && openasr pull pyannote-segmentation-3.0",
+            "Speaker diarization capability packs are not installed and OpenASR is offline.\nRun: openasr pull redimnet2-b6-cn && openasr pull pyannote-segmentation-3.0",
         )
         .into());
     }
@@ -1701,6 +1784,11 @@ pub(super) fn print_audio_preparation_notes(prepared: &PreparedAudioInput) {
     }
 }
 
+pub(super) enum TranscriptOutput<'a> {
+    Single(Option<&'a Path>),
+    Batch(&'a BatchOutputDirectory),
+}
+
 /// Renders `transcription` in every requested format and writes the output(s),
 /// returning the paths written (empty when printed to stdout):
 /// - one format, no `--output`, single input -> stdout;
@@ -1711,12 +1799,13 @@ pub(super) fn write_rendered_formats(
     transcription: &openasr_core::Transcription,
     formats: &[ResponseFormat],
     input: &Path,
-    output: Option<&Path>,
-    force_dir: bool,
+    output: TranscriptOutput<'_>,
 ) -> Result<Vec<PathBuf>> {
     warn_about_truncated_decodes(transcription);
     warn_about_degraded_timeline(transcription);
-    if formats.len() <= 1 && !force_dir {
+    if let TranscriptOutput::Single(output) = output
+        && formats.len() <= 1
+    {
         let format = formats.first().copied().unwrap_or(ResponseFormat::Text);
         let rendered = render_transcription(transcription, format)
             .context("Could not render transcription output")?;
@@ -1733,21 +1822,24 @@ pub(super) fn write_rendered_formats(
     }
 
     let dir = match output {
-        Some(dir) => {
+        TranscriptOutput::Batch(dir) => dir.path(),
+        TranscriptOutput::Single(Some(dir)) => {
             ensure_batch_output_dir(dir)?;
-            dir.to_path_buf()
+            dir
         }
-        None => input
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from(".")),
+        TranscriptOutput::Single(None) => input.parent().unwrap_or_else(|| Path::new(".")),
     };
     let mut written = Vec::with_capacity(formats.len());
     for format in formats {
         let rendered = render_transcription(transcription, *format)
             .context("Could not render transcription output")?;
-        let path = batch_output_path(&dir, input, *format);
-        write_rendered_output_atomic(&rendered, &path)?;
+        let path = batch_output_path(dir, input, *format);
+        if let TranscriptOutput::Batch(dir) = output {
+            dir.atomic_write_text(&path, &rendered)
+                .map_err(rendered_output_error)?;
+        } else {
+            write_rendered_output_atomic(&rendered, &path)?;
+        }
         written.push(path);
     }
     Ok(written)
@@ -1820,12 +1912,14 @@ pub(super) fn write_rendered_output(rendered: &str, output: Option<&Path>) -> Re
 }
 
 pub(super) fn write_rendered_output_atomic(rendered: &str, output: &Path) -> Result<()> {
-    atomic_write_text(output, rendered).map_err(|error| {
-        if let Some(warning) = error.cleanup_warning() {
-            eprintln!("{warning}");
-        }
-        anyhow::anyhow!("{error}")
-    })
+    atomic_write_text(output, rendered).map_err(rendered_output_error)
+}
+
+fn rendered_output_error(error: openasr_core::OutputWriteError) -> anyhow::Error {
+    if let Some(warning) = error.cleanup_warning() {
+        eprintln!("{warning}");
+    }
+    anyhow::anyhow!("{error}")
 }
 
 pub(super) fn align_plain_transcript_command(
@@ -1868,7 +1962,7 @@ pub(super) fn align_plain_transcript_command(
 
     let execution_target = parse_align_execution_target(options.execution_target)?;
     let audio_pathbuf = options.audio.to_path_buf();
-    let stdin_audio = crate::maybe_read_stdin_to_temp(std::slice::from_ref(&audio_pathbuf))?;
+    let stdin_audio = crate::maybe_read_stdin_to_temp(&audio_pathbuf)?;
     let audio_path = match &stdin_audio {
         Some(temp) => temp.path().to_path_buf(),
         None => audio_pathbuf,
@@ -1925,8 +2019,7 @@ pub(super) fn align_plain_transcript_command(
         &transcription,
         options.formats,
         &audio_path,
-        options.output,
-        false,
+        TranscriptOutput::Single(options.output),
     )?;
     Ok(())
 }
@@ -1991,6 +2084,55 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, OnceLock};
     use tower::ServiceExt;
 
+    #[cfg(unix)]
+    #[test]
+    fn batch_preflight_does_not_inspect_a_swapped_directory() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let held = root.path().join("held");
+        let other = root.path().join("other");
+        let out = root.path().join("out");
+        fs::create_dir(&held).unwrap();
+        fs::create_dir(&other).unwrap();
+        let name = PathBuf::from("clip.wav.txt");
+        let audio = held.join(&name);
+        fs::write(&audio, b"recording").unwrap();
+        let input = root.path().join("second.wav");
+        symlink(&audio, &input).unwrap();
+        symlink(&held, &out).unwrap();
+        let directory = BatchOutputDirectory::open(&out).unwrap();
+        fs::remove_file(&out).unwrap();
+        symlink(&other, &out).unwrap();
+        let result = check_existing_batch_outputs(&[input], &directory, [&name].into_iter());
+        fs::remove_file(&out).unwrap();
+        symlink(&held, &out).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(&audio).unwrap(), b"recording");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_write_rejects_a_link_inserted_after_preflight() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("clip.wav");
+        fs::write(&input, b"keep audio").unwrap();
+        let formats = [ResponseFormat::Text];
+        let batch = check_batch_destinations(std::slice::from_ref(&input), &formats, dir.path())
+            .unwrap()
+            .unwrap();
+        let target = batch_output_path(dir.path(), &input, formats[0]);
+        std::os::unix::fs::symlink(&input, &target).unwrap();
+        let result =
+            transcribe_with_mock_backend(TranscriptionRequest::new(input.clone(), "whisper-tiny"))
+                .unwrap();
+        assert!(
+            write_rendered_formats(&result, &formats, &input, TranscriptOutput::Batch(&batch))
+                .is_err()
+        );
+        assert_eq!(fs::read(input).unwrap(), b"keep audio");
+        assert!(target.is_symlink());
+    }
+
     #[test]
     fn installed_binary_resolves_quant_aliases_without_a_checkout_catalog() {
         let home = tempfile::tempdir().unwrap();
@@ -2031,11 +2173,8 @@ mod tests {
     #[test]
     fn batch_item_transcription_request_labels_source_as_cli_transcribe() {
         let prepared = sample_prepared_audio();
-        let output_dir = PathBuf::from("/tmp/openasr-test-output");
         let context = BatchRunContext {
-            preference: None,
             punctuate: false,
-            output_dir: &output_dir,
             formats: &[ResponseFormat::Text],
             model_id: "whisper-small",
             model_pack_path: None,
@@ -2062,12 +2201,9 @@ mod tests {
     #[test]
     fn batch_item_transcription_request_sets_subtitle_export_for_srt_vtt() {
         let prepared = sample_prepared_audio();
-        let output_dir = PathBuf::from("/tmp/openasr-test-output");
         for format in [ResponseFormat::Srt, ResponseFormat::Vtt] {
             let context = BatchRunContext {
-                preference: None,
                 punctuate: true,
-                output_dir: &output_dir,
                 formats: &[format],
                 model_id: "whisper-small",
                 model_pack_path: None,
@@ -2254,6 +2390,17 @@ mod tests {
             .expect("installed native model source must resolve");
 
             assert_eq!(source.model_id, expected_model_id);
+
+            let served = resolve_serve_model_source(
+                Some(model_ref),
+                BackendKind::Native,
+                model_pack,
+                false,
+                &OpenAsrConfig::default(),
+            )
+            .expect("serve and transcription must agree on the installed quant");
+            assert_eq!(served.model_id, source.model_id);
+            assert_eq!(served.model_pack_path, source.model_pack_path);
             assert_eq!(source.model_pack_path, Some(pack.path));
         });
     }
@@ -2299,6 +2446,46 @@ mod tests {
     #[test]
     fn native_explicit_quant_alias_preserves_requested_quant() {
         assert_native_installed_quant_resolution("moonshine-tiny:q8", true, "moonshine-tiny:q8_0");
+    }
+
+    #[test]
+    fn serve_without_checkout_preserves_non_default_quant_aliases() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = native_catalog_or_embedded(None, home.path()).unwrap();
+        let path = home.path().join("installed-pack");
+        for model in [
+            "cohere-transcribe-2.0-nano:q4",
+            "cohere-transcribe-2.0-nano:q4_k",
+        ] {
+            let source =
+                native_source_at_path("serve", home.path(), path.clone(), Some(model), &catalog)
+                    .unwrap();
+            assert_eq!(source.model_id, "cohere-transcribe-2.0-nano:q4_k");
+            assert_eq!(source.model_pack_path.as_ref(), Some(&path));
+        }
+    }
+
+    #[test]
+    fn serve_missing_explicit_quant_does_not_bind_another_installed_quant() {
+        with_env_lock(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let _home = EnvVarRestore::set_os("OPENASR_HOME", temp.path());
+            let _models_dir = EnvVarRestore::remove("OPENASR_MODELS_DIR");
+            let _catalog_file = EnvVarRestore::remove("OPENASR_CATALOG_FILE");
+            let _catalog_identity = EnvVarRestore::remove("OPENASR_CATALOG_IDENTITY");
+            let _catalog_url = EnvVarRestore::remove("OPENASR_CATALOG_URL");
+            install_fp16_quant_label_fixture(temp.path());
+            let source = resolve_serve_model_source(
+                Some("moonshine-tiny:q8"),
+                BackendKind::Native,
+                None,
+                false,
+                &OpenAsrConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(source.model_id, "moonshine-tiny:q8");
+            assert!(source.model_pack_path.is_none());
+        });
     }
 
     #[test]
@@ -2735,7 +2922,7 @@ mod tests {
             .expect("offline capability failure must preserve the stable CLI exit contract");
         assert_eq!(exit.code, crate::consent::ExitCode::ModelNotInstalled);
         assert!(exit.message.contains("OpenASR is offline"));
-        assert!(exit.message.contains("redimnet2-b6"));
+        assert!(exit.message.contains("openasr pull redimnet2-b6-cn"));
         assert!(exit.message.contains("pyannote-segmentation-3.0"));
     }
 

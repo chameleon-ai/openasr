@@ -33,6 +33,15 @@ on:
         required: false
         type: boolean
         default: false
+      stage:
+        description: "Build a private draft, stage its public CDN payloads, or finalize a signed release"
+        type: choice
+        required: true
+        default: draft
+        options:
+          - draft
+          - sync-cdn
+          - publish
 
 # tag annotation is read-only (git fetch); write scope is for creating the
 # release and calling release-binaries.yml (contents: write).
@@ -137,6 +146,10 @@ jobs:
               }
               git merge-base --is-ancestor "$tag_commit" "${GITHUB_SHA}" || {
                 echo "::error::workflow commit does not descend from release tag ${tag}" >&2
+                exit 1
+              }
+              git diff --exit-code "$tag_commit" "${GITHUB_SHA}" -- tooling/release-manifest/release_binaries_matrix.json || {
+                echo "::error::release matrix differs from the immutable draft tag" >&2
                 exit 1
               }
               echo "release ${tag} is a draft -- requested ${STAGE}"
@@ -260,6 +273,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Assert the draft still has the complete attested subject set
+        env:
+          REQUIRE_QUALIFICATION_SIGNATURES: ${{ needs.resolve.outputs.should_finalize }}
         run: scripts/verify-release-completeness.sh "${{ needs.resolve.outputs.tag }}" "${{ github.repository }}"
 
   prepublication-family:
@@ -358,6 +373,7 @@ jobs:
       - uses: ./.github/actions/free-disk-space
         with:
           tool-cache: true
+          min-free-gib: "26"
       - name: Install Linux audio build dependencies
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: dtolnay/rust-toolchain@1.100.1

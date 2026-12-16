@@ -69,16 +69,17 @@ def list_assets(tag: str, repository: str | None = None) -> list[dict[str, Any]]
     assets = payload.get("assets")
     if not isinstance(assets, list):
         raise DownloadError(f"release {tag} asset list is missing")
-    return [asset for asset in assets if isinstance(asset, dict)]
+    names = set()
+    for asset in assets:
+        name = asset.get("name") if isinstance(asset, dict) else None
+        if not isinstance(name, str) or _safe_name(name) in names:
+            raise DownloadError(f"invalid or duplicate asset in release {tag}")
+        names.add(name)
+    return assets
 
 
 def list_asset_names(tag: str, repository: str | None = None) -> list[str]:
-    names: list[str] = []
-    for asset in list_assets(tag, repository):
-        name = asset.get("name")
-        if isinstance(name, str) and Path(name).name == name and name not in {".", ".."}:
-            names.append(name)
-    return names
+    return [asset["name"] for asset in list_assets(tag, repository)]
 
 
 def _asset_api_url(tag: str, name: str, repository: str | None) -> str:
@@ -192,7 +193,17 @@ def download_assets(
     *,
     repository: str | None = None,
 ) -> None:
+    import release_metadata as metadata
+
     catalog = {asset.get("name"): asset for asset in list_assets(tag, repository)}
+    requested = {_safe_name(n) for n in names if n.startswith("backend-pack-")}
+    version = tag.removeprefix("v")
+    if requested and metadata.indexed_packs(version):
+        if not tag.startswith("v") or any(str(n).startswith("backend-pack-") for n in catalog):
+            raise DownloadError("invalid or mixed Windows backend pack layout")
+        names = [n for n in names if n not in requested] + [metadata.CANDIDATE]
+    else:
+        requested.clear()
     token = _auth_token()
     pending: dict[str, str] = {}
     for name in dict.fromkeys(names):
@@ -212,6 +223,45 @@ def download_assets(
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(fetch, pending))
+
+    if requested:
+        packs = metadata.pack_bytes(Path(dest_dir) / metadata.CANDIDATE, version)
+        if not requested <= packs.keys():
+            raise DownloadError("requested backend pack is outside the tagged target set")
+        for name in sorted(requested):
+            path = Path(dest_dir) / name
+            if path.is_symlink():
+                raise DownloadError(f"refusing symlink for {name}")
+            if path.exists():
+                if path.read_bytes() != packs[name]:
+                    raise DownloadError(f"conflicting release metadata for {name}")
+            else:
+                with path.open("xb") as output:
+                    output.write(packs[name])
+
+
+def download_qualifications(tag: str, dest: Path, *, repository: str, signed: bool) -> None:
+    """Only the build index exists before the separate production signing step."""
+    import release_metadata as metadata
+
+    version = tag.removeprefix("v")
+    if tag != f"v{version}" or _safe_name(tag) != tag:
+        raise ValueError("invalid qualification tag")
+    available = list_asset_names(tag, repository)
+    cells = [name for name in available
+             if name.startswith(f"openasr-{version}-qualification-") and name.endswith(".json")]
+    if not metadata.indexed_qualifications(version):
+        # Older tags publish each member directly. Keep their exact set visible
+        # to the existing signer/finalizer checks, including unexpected cells.
+        download_assets(tag, cells, dest, repository=repository)
+        return
+    if cells:
+        raise DownloadError("draft mixes qualification indexes with individual cells")
+    kinds = [False, True] if signed else [False]
+    names = [metadata.index_name(version, kind) for kind in kinds]
+    download_assets(tag, names, dest, repository=repository)
+    for kind in kinds:
+        metadata.unpack_index(dest, version, kind)
 
 
 def _dispatch(argv: list[str]) -> None:
@@ -239,7 +289,16 @@ def _dispatch(argv: list[str]) -> None:
         "release carries no Windows legs).",
     )
 
+    qualifications = subparsers.add_parser("download-qualifications")
+    qualifications.add_argument("tag")
+    qualifications.add_argument("dest", type=Path)
+    qualifications.add_argument("--repo", required=True)
+    qualifications.add_argument("--signed", action="store_true")
+
     args = parser.parse_args(argv)
+    if args.command == "download-qualifications":
+        download_qualifications(args.tag, args.dest, repository=args.repo, signed=args.signed)
+        return
     if args.command == "download":
         download_assets(args.tag, args.names, args.dest, repository=args.repo)
         return

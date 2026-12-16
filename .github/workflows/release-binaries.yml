@@ -1702,6 +1702,7 @@ jobs:
               --mirror-base-url "$mirror_base_url" \
               --out "$out"
           done
+          python3 tooling/release-manifest/release_metadata.py stage dist "$version"
 
       - name: Upload inert backend qualification assets
         if: inputs.only_target == ''
@@ -1710,7 +1711,7 @@ jobs:
           name: backend-qualification-assets
           path: |
             dist/openasr-*-build-provenance.bundle.json
-            dist/openasr-*-qualification-*.json
+            dist/openasr-*-windows-qualification-index.json
           if-no-files-found: error
 
       - name: Upload SHA256SUMS
@@ -1770,7 +1771,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "release: ${{ steps.tag.outputs.tag }}"
-          find staging -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.dll' -o -name 'backend-pack-*.json' -o -name 'backend-plugin-hints.json' -o -name 'catalog.backends.candidate.json' -o -name 'openasr-*-build-provenance.bundle.json' -o -name 'openasr-*-qualification-*.json' -o -name '*.sha256' -o -name 'SHA256SUMS' \) -print | sort
+          find staging -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.dll' -o -name 'backend-plugin-hints.json' -o -name 'catalog.backends.candidate.json' -o -name 'openasr-*-build-provenance.bundle.json' -o -name 'openasr-*-windows-qualification-index.json' -o -name '*.sha256' -o -name 'SHA256SUMS' \) -print | sort
 
       - name: Upload assets to release
         env:
@@ -1814,7 +1815,7 @@ jobs:
           # nullglob drops unmatched globs but keeps literal paths, so prune
           # missing optionals (skip-windows ships no backend-plugin-hints.json).
           shopt -s nullglob
-          assets=(staging/*.tar.gz staging/*.zip staging/*.dll staging/backend-pack-*.json staging/backend-plugin-hints.json staging/catalog.backends.candidate.json staging/openasr-*-build-provenance.bundle.json staging/openasr-*-qualification-*.json staging/*.sha256 staging/SHA256SUMS)
+          assets=(staging/*.tar.gz staging/*.zip staging/*.dll staging/backend-plugin-hints.json staging/catalog.backends.candidate.json staging/openasr-*-build-provenance.bundle.json staging/openasr-*-windows-qualification-index.json staging/*.sha256 staging/SHA256SUMS)
           pruned_assets=()
           for asset in ${assets[@]+"${assets[@]}"}; do
             [ -e "$asset" ] && pruned_assets+=("$asset")

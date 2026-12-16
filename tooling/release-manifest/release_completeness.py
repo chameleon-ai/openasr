@@ -19,7 +19,9 @@ from typing import Any
 
 from select_release_matrix import without_windows_rows
 
+import gh_release
 import qualification_manifest
+import release_metadata as metadata
 
 MATRIX_PATH = Path(__file__).resolve().parent / "release_binaries_matrix.json"
 LOCK_ASSET_SUFFIX = "-qualification-mutation.lock"
@@ -93,6 +95,48 @@ def _payload_filenames(entry: dict[str, Any], source: str) -> list[str]:
     return names
 
 
+def verified_subjects(verified: object) -> dict[str, str]:
+    """Read the statement authenticated by gh, never an unsigned bundle payload."""
+    if not isinstance(verified, list) or len(verified) != 1:
+        raise CompletenessError("expected exactly one verified build statement")
+    _, subjects = qualification_manifest.statement_subjects(verified[0]["verificationResult"]["statement"])
+    return subjects
+
+
+def verify_publication_subjects(
+    version: str, root: Path, verified: object, actual: set[str], *, skip_windows: bool = False
+) -> None:
+    """Bind the physical downloads and logical backend packs to one release build.
+
+    ``skip_windows`` derives the expectation from the Windows-free matrix so a
+    fork release without Azure signing is held to the same fail-closed set.
+    """
+    matrix = load_matrix()
+    if skip_windows:
+        matrix = without_windows_rows(matrix)
+    entries = load_pack_entries(root)
+    missing, extra, _ = compare_assets(
+        version=version, actual=actual, matrix=matrix, pack_entries=entries
+    )
+    if missing or extra:
+        raise CompletenessError(f"incomplete release: missing={missing}, extra={extra}")
+    downloads = required_assets(version, matrix, entries)
+    downloads.update(optional_experimental_archives(version, matrix) & actual)
+    downloads -= {"SHA256SUMS", f"openasr-{version}-build-provenance.bundle.json"}
+    downloads -= ({metadata.index_name(version)} if metadata.indexed_qualifications(version)
+                  else {qualification_manifest.manifest_asset_name(version, *qualification_manifest.artifact_cell(e))
+                        for e in entries})
+    names = [line.split(maxsplit=1)[-1].lstrip("*")
+             for line in (root / "SHA256SUMS").read_text(encoding="utf-8").splitlines() if line.strip()]
+    if len(names) != len(downloads) or set(names) != downloads:
+        raise CompletenessError("SHA256SUMS must name each physical build asset exactly once")
+    subjects = verified_subjects(verified)
+    if subjects.keys() != downloads | set(backend_pack_names(matrix)):
+        raise CompletenessError("attested subject set differs from the release build")
+    for name in subjects:
+        qualification_manifest._require_attested(subjects, root / name)
+
+
 def verified_backend_payloads(version: str, pack_dir: Path, expected_commit: str | None = None) -> list[str]:
     """Verify one signed multi-subject statement, then bind every entry and payload."""
     tag = f"v{version}"
@@ -117,16 +161,14 @@ def verified_backend_payloads(version: str, pack_dir: Path, expected_commit: str
         "--predicate-type", qualification_manifest.ATTESTATION_PREDICATE_TYPE,
         "--bundle", str(pack_dir / bundle), "--format", "json",
     ]))
-    if not isinstance(verified, list) or len(verified) != 1:
-        raise CompletenessError("expected exactly one verified build statement")
-    # Use the verified CLI output, never the unsigned input bundle as authority.
-    _, subjects = qualification_manifest.statement_subjects(verified[0]["verificationResult"]["statement"])
-    return backend_payload_names(version, pack_dir, subjects)
+    return backend_payload_names(version, pack_dir, verified_subjects(verified))
 
 
 def backend_payload_names(version: str, pack_dir: Path, subjects: dict[str, str]) -> list[str]:
     """Validate the full target set and resolve each immutable payload once."""
     names: dict[str, tuple[Any, Any]] = {}
+    if metadata.indexed_packs(version):
+        qualification_manifest._require_attested(subjects, pack_dir / metadata.CANDIDATE)
     for pack in backend_pack_names(load_matrix()):
         qualification_manifest._require_attested(subjects, pack_dir / pack)
         entry = json.loads((pack_dir / pack).read_text(encoding="utf-8"))
@@ -155,7 +197,10 @@ def required_from_backend_packs(version: str, entries: list[dict[str, Any]]) -> 
     for entry in entries:
         source = str(entry.get("id") or "backend-pack")
         provider, target = qualification_manifest.artifact_cell(entry)
-        names.add(f"openasr-{version}-qualification-{provider}-{target}.json")
+        if metadata.indexed_qualifications(version):
+            names.add(metadata.index_name(version))
+        else:
+            names.add(qualification_manifest.manifest_asset_name(version, provider, target))
         names.update(_payload_filenames(entry, source))
     return names
 
@@ -168,6 +213,8 @@ def optional_qualification_signatures(version: str, entries: list[dict[str, Any]
     them; finalize-core-release.sh separately requires the full set before
     publication.
     """
+    if metadata.indexed_qualifications(version):
+        return {metadata.index_name(version, signatures=True)}
     names: set[str] = set()
     for entry in entries:
         provider, target = qualification_manifest.artifact_cell(entry)
@@ -182,7 +229,8 @@ def required_assets(
 ) -> set[str]:
     names = required_cli_archives(version, matrix)
     pack_names = backend_pack_names(matrix)
-    names.update(pack_names)
+    if not metadata.indexed_packs(version):
+        names.update(pack_names)
     names.update(required_from_backend_packs(version, pack_entries))
     # The update-hints file needs a real host ABI + provider set to describe,
     # so a release with no backend packs (skip-windows) emits none and the
@@ -228,6 +276,34 @@ def compare_assets(
     return missing, extra, lock
 
 
+def check_locked_layout(
+    tag: str, repository: str, root: Path, token: Path, *, publishing: bool
+) -> None:
+    """Check the remote layout again under the caller's lock, immediately before mutation."""
+    version = tag.removeprefix("v")
+    assets = gh_release.list_assets(tag, repository)
+    remote = {row["name"]: row for row in assets}
+    entries = load_pack_entries(root)
+    missing, extra, lock = compare_assets(
+        version=version, actual=set(remote), matrix=load_matrix(), pack_entries=entries
+    )
+    if len(remote) != len(assets) or missing or extra or not lock:
+        raise CompletenessError(f"unexpected locked draft layout: missing={missing}, extra={extra}, lock={lock}")
+    signatures = optional_qualification_signatures(version, entries)
+    if publishing and not signatures <= remote.keys():
+        raise CompletenessError("draft is missing qualification signatures")
+    for name, record in remote.items():
+        if not publishing and name in signatures:
+            continue  # The signer is about to replace just the detached signatures.
+        path = token if name == lock else root / name
+        if not publishing and name != lock and not path.exists():
+            # The signer only fetches backend entries, qualification inputs and the bundle.
+            continue
+        digest, size = qualification_manifest._sha256_size(path)
+        if record.get("digest") != f"sha256:{digest}" or record.get("size") != size:
+            raise CompletenessError(f"locked draft changed: {name}")
+
+
 def _emit_lines(values: list[str]) -> None:
     for value in values:
         sys.stdout.write(f"{value}\n")
@@ -256,8 +332,18 @@ def main() -> int:
     compare.add_argument("--pack-dir", type=Path, required=True)
     compare.add_argument("--actual-file", type=Path, required=True)
 
+    locked = sub.add_parser("check-locked")
+    locked.add_argument("tag")
+    locked.add_argument("repository")
+    locked.add_argument("root", type=Path)
+    locked.add_argument("token", type=Path)
+    locked.add_argument("--publishing", action="store_true")
+
     args = parser.parse_args()
     try:
+        if args.command == "check-locked":
+            check_locked_layout(args.tag, args.repository, args.root, args.token, publishing=args.publishing)
+            return 0
         if args.command == "pack-names":
             matrix = load_matrix(args.matrix)
             if args.skip_windows:
