@@ -456,6 +456,12 @@ fn nemotron_transcript_words(
     // against that window's frames). The alignment grid must describe the
     // states actually passed, or the word windows are measured against a
     // grid wider than the audio the text was decoded from.
+    // `align_record` derives the CTC frame stride as `duration / frames`;
+    // `duration` is the whole slice's seconds, so a window must scale it to
+    // the window's own frame range or every word lands stretched by
+    // slice_seconds / window_seconds (the slice/window frame ratio). A
+    // whole-slice call has `state_frames == enc_frames` and is unchanged.
+    let align_duration = f64::from(duration) * state_frames as f64 / enc_frames.max(1) as f64;
     let inputs = AlignmentInputs {
         log_probs: &emissions,
         frames: ctc_frames,
@@ -468,7 +474,7 @@ fn nemotron_transcript_words(
         label_frames: (state_frames * 8).min(8 * enc_frames),
         label_speakers: speakers,
         label_seconds: 0.01,
-        duration: f64::from(duration),
+        duration: align_duration,
         time_offset,
     };
     let aligned = align_record(&targets, &inputs, &config).ok()?;
@@ -1512,6 +1518,14 @@ impl NemotronTranscribeGgmlExecutor {
                                 .to_vec();
                             &win_activity10
                         };
+                        // `align_record` derives the CTC frame stride as
+                        // `duration / frames`: `duration` is the whole slice's
+                        // seconds, so a windowed state range (any range other
+                        // than the full slice) must scale it to the range's
+                        // own frames, or every word anchor lands stretched by
+                        // slice_seconds / window_seconds.
+                        let align_duration = f64::from(duration) * state_frames as f64
+                            / encoder_output.frames.max(1) as f64;
                         let inputs = AlignmentInputs {
                             log_probs: &emissions,
                             frames: ctc_frames,
@@ -1525,7 +1539,7 @@ impl NemotronTranscribeGgmlExecutor {
                             label_frames: state_frames * 8,
                             label_speakers: ev_speakers,
                             label_seconds: 0.01,
-                            duration: f64::from(duration),
+                            duration: align_duration,
                             time_offset,
                         };
                         let aligned = match align_record(&targets, &inputs, &ev_config) {
