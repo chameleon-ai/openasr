@@ -281,6 +281,14 @@ const SEAM_REREAD_HEAD_MAX_WIDTH_RATIO: f32 = 0.5;
 /// the slot's reading owns the audio; a near-tie keeps both copies.
 const SEAM_TRUST_FLIP_HEAD_MARGIN: f32 = 0.3;
 
+/// Minimum time-domain overlap between the committed A-side fragment and the
+/// B-side head for the trust-flip rule. A seam re-read puts both windows on
+/// the SAME audio; two genuinely consecutive words only touch at the seam.
+/// Short function words ("a", "is") straddle the cut by only a few tens of
+/// milliseconds, so a fixed past-cut margin cannot be the discriminator --
+/// overlap of the committed word's own window can.
+const SEAM_A_SIDE_MIN_OVERLAP_SECONDS: f32 = 0.03;
+
 /// Minimum normalized-unit length for cross-token similarity (below): short
 /// function words collide constantly by edit distance ("a"/"I", "to"/"too",
 /// "an"/"and"), so only content-length units participate. The acoustic vet
@@ -1597,11 +1605,21 @@ fn seam_a_side_trust_flip_should_drop(
     {
         return false;
     }
-    // The head heard the straddling audio whole: it starts before the cut
-    // and continues past it.
-    if !(head.start < previous_end
-        && head.end - previous_end > SEGMENT_STITCH_SEAM_CLAMP_TOLERANCE_SECONDS)
-    {
+    // The head re-read the committed word's audio, not merely nearby audio:
+    // it starts before the cut AND its window reaches the committed word's
+    // end (the part the cut clamped). A fixed past-cut margin used to be the
+    // gate here, but a short function word whose whole window sits within a
+    // few hundredths of a second of the boundary ("a" at 152.878–153.038 for
+    // "ap-" ending at 152.97, seam 153.0; "is" at 228.797–229.036 for "does"
+    // ending at 229.0) still heard the straddling audio -- it just has little
+    // duration on the far side. Requiring coverage of the committed end plus
+    // a real overlap of the two windows keeps genuinely consecutive words
+    // (which only touch at the seam) out of this rule.
+    if head.start >= previous_end || head.end < committed.end {
+        return false;
+    }
+    let overlap = (head.end.min(committed.end) - head.start.max(committed.start)).max(0.0);
+    if overlap < SEAM_A_SIDE_MIN_OVERLAP_SECONDS {
         return false;
     }
     if normalize_words(&committed.word) == normalize_words(&head.word)
@@ -7293,6 +7311,33 @@ mod tests {
             ("teeth.", 27.869999, 28.039999, 0.511),
             ("between", 27.918, 28.341, 0.96),
             28.05
+        ));
+    }
+
+    #[test]
+    fn a_side_terms_drops_bibi_ap_fragment_for_a() {
+        // bibi seam 153.0: "ap-" [152.901-152.970] @0.125 is the A-side cut
+        // fragment; "a" [152.878-153.038] @0.999 is the B-side whole reading
+        // of the same slot (truth "a"). The head reaches only 0.038 s past the
+        // cut, so the old fixed past-cut margin rejected it; its window does
+        // cover the fragment and overlap it for the fragment's full width.
+        assert!(a_side_terms(
+            ("ap-", 152.901, 152.970, 0.125),
+            ("a", 152.878, 153.038, 0.999),
+            153.0
+        ));
+    }
+
+    #[test]
+    fn a_side_terms_drops_rye_does_for_is() {
+        // rye seam 229.0: "does" [228.681-229.0] @0.492 vs "is"
+        // [228.797-229.036] @0.977; truth is "is". The head's 0.036 s past-cut
+        // reach is below the old margin, but it overlaps 0.203 s of the
+        // committed window and is the certain reading.
+        assert!(a_side_terms(
+            ("does", 228.681, 229.0, 0.492),
+            ("is", 228.797, 229.036, 0.977),
+            229.0
         ));
     }
 
