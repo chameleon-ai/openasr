@@ -179,8 +179,11 @@ in Actions after Environment approval.
 3. Run `scripts/prepare-windows-backend-catalog-release.sh vX.Y.Z` locally
    with the same seed. It downloads the plugin and vendor payloads from the
    draft release, verifies all 21 exact entries and their live release
-   mirrors, merges every entry as `PublishedInert`, bumps the epoch, and
-   signs the full/public catalogs. It consumes no hardware or
+   mirrors, merges the exact release entries, bumps the epoch, and signs
+   the full/public catalogs. Through 0.2.2 the initial state is
+   `published-inert`; from 0.2.3 it is `local-trial`, which authorizes only
+   explicit local self-testing. Both states require independent evidence
+   for official activation. It consumes no hardware or
    token-correctness receipt. Review, commit, and push the five catalog/epoch
    files.
 4. Dispatch `Release core` again. Stage 2 re-verifies the draft's complete
@@ -192,15 +195,19 @@ in Actions after Environment approval.
    catalog deployment and GitHub publication. The job rechecks the draft,
    tag commit and current main before calling the sole deployment
    entrypoint, `.github/workflows/deploy-catalog.yml`, with
-   `activation_transition: published-inert`. The deploy job checks the signed
-   catalog, release-mirror payloads, and released-binary compatibility before
-   writing it. `finalize-notes` then rewrites Install & Verify from the real
-   asset list.
+   `activation_transition: ${{ needs.resolve.outputs.catalog_transition }}`
+   (`initial-publication` from 0.2.3, `published-inert` for earlier releases).
+   The deploy job checks the signed catalog, release-mirror payloads, and
+   released-binary compatibility before writing it. It compares the candidate
+   with both currently served signed catalog pairs to preserve historical
+   backend lookup and revocation. Changing a released pack or adding a target
+   on a shipped ABI requires a new ABI. `finalize-notes` then rewrites Install
+   & Verify from the real asset list.
 5. Approve the `publish-release` job in the Actions UI (same `core-release`
    Environment). It runs `scripts/finalize-core-release.sh` with
    `OPENASR_DEPLOY_CATALOG_RUN_ID` set to this orchestrator run. The
    reusable deploy workflow shares that run id, so the finalizer looks up
-   the "Deploy PublishedInert candidate catalog" job on this run, binds the
+   the initial catalog deployment job on this run, binds the
    exact tag, source commit, catalog SHA, signature SHA, release subjects,
    and live catalog bytes (retrying the no-credential catalog plane for up
    to 10 minutes), then removes the GitHub draft flag.

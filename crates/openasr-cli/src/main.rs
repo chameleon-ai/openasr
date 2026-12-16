@@ -50,6 +50,8 @@ mod pull_cli;
 mod qualification_cli;
 mod real_family_cli;
 mod recommend_cli;
+#[cfg(windows)]
+mod windows_job;
 
 use catalog_cli::*;
 use cli_args::*;
@@ -236,6 +238,11 @@ impl Drop for VramReport {
 }
 
 async fn run() -> Result<()> {
+    if let Some(result) = openasr_core::backend_distribution::maybe_run_local_check_child(
+        native_segment_cli::configure_native_cpu_inference_threads,
+    ) {
+        return result.map_err(anyhow::Error::from_boxed);
+    }
     let _vram_report = VramReport::start_if_requested();
     let command = match Cli::parse().command {
         Command::Skill { topic } => {
@@ -349,6 +356,13 @@ async fn run() -> Result<()> {
             .context("GPU backend worker task failed")?;
         }
         Command::BackendPlugin { command } => {
+            if matches!(
+                command,
+                cli_args::BackendPluginCommand::DescribeProvider { .. }
+                    | cli_args::BackendPluginCommand::PrepareProvider { .. }
+            ) {
+                migrate_model_store_once();
+            }
             // Backend-pack installation uses the blocking catalog/download
             // client by design: the same implementation is shared with the
             // synchronous Desktop machine protocol and owns its short-lived
@@ -1760,13 +1774,30 @@ mod tests {
                 args.extend(["--plan-id", id.as_str()]);
             }
             let Command::BackendPlugin {
-                command: BackendPluginCommand::PrepareProvider { provider, plan_id },
+                command:
+                    BackendPluginCommand::PrepareProvider {
+                        provider, plan_id, ..
+                    },
             } = parse_cli(args).unwrap().command
             else {
                 panic!("expected prepare-provider");
             };
             assert_eq!(provider, "cuda");
             assert_eq!(plan_id, plan);
+        }
+    }
+
+    #[test]
+    fn host_startup_does_not_request_driver_discovery() {
+        for recommend in [false, true] {
+            let mut args = vec!["openasr", "__openasr-backend-plugin", "status"];
+            if recommend {
+                args.push("--recommend");
+            }
+            let cli = parse_cli(args).unwrap();
+            assert!(matches!(cli.command, Command::BackendPlugin {
+                    command: BackendPluginCommand::Status { recommend: value }
+                } if value == recommend));
         }
     }
 

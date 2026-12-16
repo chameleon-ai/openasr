@@ -851,6 +851,8 @@ impl Default for CatalogBackendActivation {
 pub enum CatalogBackendActivationState {
     #[default]
     PublishedInert,
+    /// Explicit signed permission for a local test, never an official activation.
+    LocalTrial,
     Qualified,
     Activated,
     Revoked,
@@ -1676,6 +1678,48 @@ struct LocalCatalogFileLoad {
     /// [`catalog_security::enforce_boot_catalog_epoch_for_verified`]. `None`
     /// means fully current.
     degraded_reason: Option<String>,
+}
+
+/// Model browsing may tolerate an older bundled catalog. Executable trial
+/// plugins require current, production-signed bytes even on offline startup.
+pub(crate) fn verify_trial_catalog(
+    home: &Path,
+    expected: &ModelCatalog,
+) -> Result<String, CatalogError> {
+    let (local, warning) = resolve_local_catalog_env_override();
+    if let Some(message) = warning {
+        return Err(CatalogError::InvalidCatalog(message));
+    }
+    let (path, source) = match local {
+        Some(local) => (local.path, local.identity),
+        None => (
+            default_catalog_cache_path(home),
+            std::env::var("OPENASR_CATALOG_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_CATALOG_URL.into()),
+        ),
+    };
+    if !source.starts_with("https://") {
+        return Err(CatalogError::InvalidCatalog(
+            "local GPU checks require an HTTPS catalog identity".into(),
+        ));
+    }
+    let load = read_and_verify_local_catalog_file(&path, &source, home)?;
+    // The fork rotated its production key to v2; v1 stays trusted for
+    // previously issued signatures, so both count as production here.
+    let production_signed = load.verified.key_id == catalog_security::CATALOG_SIGNATURE_KEY_ID
+        || load.verified.key_id == catalog_security::CATALOG_SIGNATURE_KEY_ID_V2;
+    if load.degraded_reason.is_some()
+        || !production_signed
+        || load.catalog.models.iter().any(|m| !m.public)
+        || &load.catalog != expected
+    {
+        return Err(CatalogError::InvalidCatalog(
+            "local GPU checks require the current production catalog".into(),
+        ));
+    }
+    Ok(load.verified.catalog_sha256)
 }
 
 fn read_and_verify_local_catalog_file(
@@ -3466,10 +3510,11 @@ fn validate_catalog_backend_activation(backend: &CatalogBackend) -> Result<(), C
     let qualifiers_complete = qualified_target.is_some() && qualified_driver.is_some();
     let qualifiers_absent = qualified_target.is_none() && qualified_driver.is_none();
     match backend.activation.state {
-        CatalogBackendActivationState::PublishedInert => {
+        CatalogBackendActivationState::PublishedInert
+        | CatalogBackendActivationState::LocalTrial => {
             if present != 0 || !qualifiers_absent {
                 return Err(CatalogError::InvalidCatalog(format!(
-                    "backend '{}' is published-inert but carries qualification bindings",
+                    "backend '{}' is published-inert or local-trial but carries qualification bindings",
                     backend.id
                 )));
             }
