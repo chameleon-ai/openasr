@@ -374,9 +374,21 @@ pub(crate) const NEMOTRON_TRANSCRIBE_DECODE_POLICY_COMPONENT:
     // extra-step budget caps the wasted compute. 24 cycles (double the default
     // 12) with a 256-step budget covers a sung hook the speaker stops at 13-24
     // repeats while a runaway clause loop can never spin more than 256 steps
-    // past the default trip point. The 1- and 2-cycle tiers are untouched.
+    // past the default trip point.
+    //
+    // The 1- and 2-token tiers are relaxed for the same family for the same
+    // reason, with the same budget: this family's measured suite drops are
+    // single-token sung hooks and two-token hook cycles the default bounds
+    // (8 and 6 cycles) cut (bibi's 9x "yeah" backchannel run tripped the
+    // single-token tier at 8 and orphaned the verse behind it; flip's "flip"
+    // x16 is the 1-token shape). 24/16 cycles stay inside the family's
+    // observed genuine-hook range; an unbounded loop still trips at the
+    // relaxed bound with a byte-identical transcript, and the shared 256-step
+    // budget caps the wasted compute across all relaxed tiers.
     seq2seq_repeat_guard_relaxation: Some(Seq2SeqRepeatGuardRelaxation {
         max_consecutive_repeats: 24,
+        max_single_token_repeats: Some(24),
+        max_two_token_repeats: Some(16),
         max_extra_steps: 256,
     }),
 };

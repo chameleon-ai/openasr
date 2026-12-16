@@ -77,36 +77,47 @@ pub(crate) fn default_max_consecutive_ngram_repeats(ngram_len: usize) -> usize {
     }
 }
 
-/// A family-declared relaxation of the 3+ token repeat tier, carried on the
-/// decode-policy descriptor and consumed by the shared driver (never a
-/// hand-rolled loop; the driver stays the one implementation).
+/// A family-declared relaxation of the shared driver's repeat-guard tiers,
+/// carried on the decode-policy descriptor and consumed by the shared driver
+/// (never a hand-rolled loop; the driver stays the one implementation).
 ///
-/// WHY A TIER EXISTS AND WHY IT IS BOUNDED: the default 3+ bound (12 cycles)
-/// is deliberately tight for a *blanket* rule because every decode pays for a
-/// trip, but a family whose audio is song-hook / spoken-repetition heavy can
-/// lose whole slices to a guard cut on a BOUNDED run: a sung hook the speaker
-/// stops at 13-24 cycles is not a degenerate loop, and the cut abandons every
-/// second of audio past the trip (the suite's measured recall loss on ali /
-/// lobster / tenma-shaped clips). The guard's own truncation invariant makes
-/// the risk asymmetric: on an UNBOUNDED loop the emitted transcript is
-/// byte-identical at any bound (the trip only arrives `ngram_len * delta`
-/// steps later), so the only real cost of a higher bound is wasted compute on
-/// true loops. `max_extra_steps` caps exactly that: once a single decode has
-/// spent that many steps inside the relaxed bound, the default bound resumes
-/// for the rest of the decode, so a runaway clause loop can never spin more
-/// than `max_extra_steps` steps past the default trip point.
+/// WHY A TIER EXISTS AND WHY IT IS BOUNDED: the default bounds (1 token: 8
+/// cycles, 2 tokens: 6, 3+ tokens: 12) are deliberately tight for a *blanket*
+/// rule because every decode pays for a trip, but a family whose audio is
+/// song-hook / spoken-repetition heavy can lose whole slices to a guard cut on
+/// a BOUNDED run: a sung hook the speaker stops at 13-24 cycles is not a
+/// degenerate loop, and the cut abandons every second of audio past the trip
+/// (the suite's measured recall loss on ali / lobster / tenma-shaped clips).
+/// The guard's own truncation invariant makes the risk asymmetric: on an
+/// UNBOUNDED loop the emitted transcript is byte-identical at any bound (the
+/// trip only arrives `ngram_len * delta` steps later), so the only real cost
+/// of a higher bound is wasted compute on true loops. `max_extra_steps` caps
+/// exactly that: once a single decode has spent that many steps inside the
+/// relaxed bound, the default bound resumes for the rest of the decode, so a
+/// runaway loop can never spin more than `max_extra_steps` steps past the
+/// default trip point.
 ///
-/// The relaxation applies ONLY to the 3+ tier. Single-token stutters and
-/// two-token cycles keep their room untouched: those bounds exist for
-/// Mandarin backchannel ("对对对" at three cycles must survive), and widening
-/// them is a different decision this tier does not make.
+/// Each tier relaxes independently and only upward: a `None` field keeps the
+/// default bound for that tier. The 1- and 2-token tiers exist for Mandarin
+/// backchannel ("对对对" at three cycles must survive), so a declaring family
+/// widens them deliberately (nemotron does, for single-token sung hooks and
+/// two-token hook cycles -- the tiers the suite's `flip` / `bibi`-shaped cuts
+/// trip) and every other family keeps them untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Seq2SeqRepeatGuardRelaxation {
     /// Consecutive cycles the 3+ tier tolerates while the extra-step budget
     /// lasts (must exceed [`MAX_CONSECUTIVE_NGRAM_REPEATS`] to relax anything).
     pub max_consecutive_repeats: usize,
-    /// Decoder steps one decode may spend inside the relaxed bound before the
-    /// default bound resumes (see the struct doc for why this caps the cost).
+    /// Consecutive cycles the single-token tier tolerates while the extra-step
+    /// budget lasts (must exceed the default single-token bound to relax
+    /// anything). `None` keeps the default.
+    pub max_single_token_repeats: Option<usize>,
+    /// Consecutive cycles the two-token tier tolerates while the extra-step
+    /// budget lasts (must exceed the default two-token bound to relax
+    /// anything). `None` keeps the default.
+    pub max_two_token_repeats: Option<usize>,
+    /// Decoder steps one decode may spend inside any relaxed bound before the
+    /// default bounds resume (see the struct doc for why this caps the cost).
     pub max_extra_steps: usize,
 }
 
@@ -447,11 +458,12 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
     let score_tokens = step_executor.needs_token_probabilities();
     let mut stop_reason: Option<Seq2SeqGreedyDecodeStopReason> = None;
     let mut guard_trip_ngram_len: Option<usize> = None;
-    // Budget-tracked state for a family-declared 3+ repeat-tier relaxation
+    // Budget-tracked state for a family-declared repeat-guard relaxation
     // (see [`Seq2SeqRepeatGuardRelaxation`]): the first step whose trailing
-    // 3+ cycle sits past the default bound opens the relaxed window, and the
-    // window's length is the number of extra steps spent inside it. Once the
-    // budget is spent the default bound resumes for the rest of the decode.
+    // cycle sits past ANY relaxed tier's default bound opens the relaxed
+    // window, and the window's length is the number of extra steps spent
+    // inside it. Once the budget is spent the default bounds resume for the
+    // rest of the decode.
     let relaxation = config.repeat_guard_relaxation;
     let mut relaxed_window_start: Option<usize> = None;
 
@@ -523,33 +535,76 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
         // so the log below fires only on a real field loop.
         //
         // A family-declared relaxation (see [`Seq2SeqRepeatGuardRelaxation`])
-        // widens ONLY the 3+ tier while its extra-step budget lasts: on an
+        // widens the declared tiers while its extra-step budget lasts: on an
         // unbounded loop the trip only arrives later with a byte-identical
-        // transcript, and once the budget is spent the default bound resumes,
+        // transcript, and once the budget is spent the default bounds resume,
         // so the relaxation can never let a runaway loop run away. The window
-        // opens at the first step whose trailing 3+ cycle sits past the
-        // default bound (where the relaxed bound is the only thing that can
-        // still trip); the window's length is the number of extra steps spent
-        // inside it.
+        // opens at the first step whose generated tail holds enough tokens
+        // for any relaxed tier to sit past its default bound (there the
+        // relaxed bound is the only thing that can still trip); the window's
+        // length is the number of extra steps spent inside it.
         let default_three_plus = default_max_consecutive_ngram_repeats(3);
         let relaxed_three_plus = relaxation
             .filter(|r| r.max_consecutive_repeats > default_three_plus)
             .map(|r| r.max_consecutive_repeats);
+        let relaxed_single = relaxation
+            .and_then(|r| r.max_single_token_repeats)
+            .filter(|&relaxed| relaxed > default_max_consecutive_ngram_repeats(1));
+        let relaxed_two = relaxation
+            .and_then(|r| r.max_two_token_repeats)
+            .filter(|&relaxed| relaxed > default_max_consecutive_ngram_repeats(2));
+        // Per-tier open points: each tier's relaxed bound takes over at its
+        // own tier_length * default_bound -- the generated length at which
+        // the DEFAULT bound would first trip and only the relaxed bound can
+        // still keep a bounded run alive. Opening any later would let the
+        // default bound cut the run before the relaxation gets a say.
+        let single_open_at =
+            relaxed_single.map(|_| default_max_consecutive_ngram_repeats(1).saturating_mul(1));
+        let two_open_at =
+            relaxed_two.map(|_| default_max_consecutive_ngram_repeats(2).saturating_mul(2));
+        let three_plus_open_at = relaxed_three_plus.map(|_| default_three_plus.saturating_mul(3));
+        let mut single_bound = default_max_consecutive_ngram_repeats(1);
+        let mut two_bound = default_max_consecutive_ngram_repeats(2);
         let mut three_plus_bound = default_three_plus;
-        if let (Some(relaxed), Some(max_extra)) =
-            (relaxed_three_plus, relaxation.map(|r| r.max_extra_steps))
-            && generated.len() >= 3 * default_three_plus
-        {
-            let start = *relaxed_window_start.get_or_insert(generated.len());
-            let extra_steps_spent = generated.len().saturating_sub(start);
-            if extra_steps_spent < max_extra {
-                three_plus_bound = relaxed;
+        if let Some(max_extra) = relaxation.map(|r| r.max_extra_steps) {
+            // One shared budget window across all relaxed tiers: it opens at
+            // the earliest per-tier open point and its length is the number
+            // of extra steps spent inside it. Once the budget is spent the
+            // default bounds resume for the rest of the decode.
+            let open_at = [single_open_at, two_open_at, three_plus_open_at]
+                .into_iter()
+                .flatten()
+                .min();
+            if let Some(open_at) = open_at
+                && generated.len() >= open_at
+            {
+                let start = *relaxed_window_start.get_or_insert(generated.len());
+                let extra_steps_spent = generated.len().saturating_sub(start);
+                if extra_steps_spent < max_extra {
+                    if let (Some(relaxed), Some(open_at)) = (relaxed_single, single_open_at)
+                        && generated.len() >= open_at
+                    {
+                        single_bound = relaxed;
+                    }
+                    if let (Some(relaxed), Some(open_at)) = (relaxed_two, two_open_at)
+                        && generated.len() >= open_at
+                    {
+                        two_bound = relaxed;
+                    }
+                    if let (Some(relaxed), Some(open_at)) = (relaxed_three_plus, three_plus_open_at)
+                        && generated.len() >= open_at
+                    {
+                        three_plus_bound = relaxed;
+                    }
+                }
             }
         }
         if let Some(loop_hit) = detect_degenerate_ngram_repeat(
             &generated,
             MAX_REPEAT_NGRAM,
             |ngram_len| match ngram_len {
+                1 => single_bound,
+                2 => two_bound,
                 3.. => three_plus_bound,
                 _ => default_max_consecutive_ngram_repeats(ngram_len),
             },
@@ -2207,6 +2262,8 @@ mod tests {
             phrase_biases: Vec::new(),
             repeat_guard_relaxation: Some(Seq2SeqRepeatGuardRelaxation {
                 max_consecutive_repeats: 24,
+                max_single_token_repeats: None,
+                max_two_token_repeats: None,
                 max_extra_steps: 256,
             }),
         };
@@ -2270,6 +2327,8 @@ mod tests {
             phrase_biases: Vec::new(),
             repeat_guard_relaxation: Some(Seq2SeqRepeatGuardRelaxation {
                 max_consecutive_repeats: 24,
+                max_single_token_repeats: None,
+                max_two_token_repeats: None,
                 max_extra_steps: max_extra,
             }),
         };

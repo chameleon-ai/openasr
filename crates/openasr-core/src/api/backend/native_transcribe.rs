@@ -3690,6 +3690,10 @@ fn run_native_transcription_impl(
                     // `midspan_refill_abandoned_end`). A guard-cut slice is
                     // left to its own tail rescue: a hard truncation and a
                     // clean stop are mutually exclusive.
+                    let next_window_start = plan
+                        .slices
+                        .get(slice.index + 1)
+                        .map(|next| next.start_sample);
                     let mut midspan_refill_commit_end: Option<usize> = None;
                     if !decode_truncated
                         && let Some(spans) = vad_speech_spans
@@ -3701,9 +3705,7 @@ fn run_native_transcription_impl(
                             spans,
                             word_end,
                             plan.sample_rate_hz,
-                            plan.slices
-                                .get(slice.index + 1)
-                                .map(|next| next.start_sample),
+                            next_window_start,
                         )
                         && let Some(tail) = midspan_refill_slice(
                             &slice,
@@ -3713,6 +3715,7 @@ fn run_native_transcription_impl(
                             plan.slices.len(),
                             plan.slices.len() + recovery_tails_spawned,
                             slice.index + 1 == plan.slices.len(),
+                            next_window_start,
                         )
                     {
                         recovery_tails_spawned += 1;
@@ -4421,8 +4424,9 @@ const MIDSPAN_REFILL_REREAD_ONSET_JITTER_SECONDS: f32 = 0.05;
 /// to assign the tail (planner indices are `0..planned_slice_count`, so a
 /// tail-of-tail -- which would chain re-decodes -- is refused by the origin
 /// check below); `final_slice` marks a last-planned-slice target, for which
-/// the span-end refusal below does not apply because no successor window
-/// owns the continuation.
+/// the successor cap below does not apply because no successor window owns
+/// the continuation; `next_window_start_sample` is the start of the next
+/// planned window, which caps an interior refill's claim (see below).
 fn midspan_refill_slice(
     parent: &AudioSlice,
     abandoned_end_sample: usize,
@@ -4431,28 +4435,43 @@ fn midspan_refill_slice(
     planned_slice_count: usize,
     index: usize,
     final_slice: bool,
+    next_window_start_sample: Option<usize>,
 ) -> Option<AudioSlice> {
     if parent.index >= planned_slice_count {
         return None;
     }
-    // A span that continues to or past the parent window's end is not
-    // abandoned: the next planned window starts inside the standard overlap
-    // before this end and its own decode -- fed by the same carry this slice
-    // leaves behind -- owns the continuation. A refill capped at the window
-    // end would only stake its committed claim on audio the next window also
-    // decodes, where the seam de-dupers start treating legitimate
-    // continuations as re-reads of the refill. The last planned slice's
-    // recovered end (see `midspan_refill_abandoned_end`) has no such
-    // successor window, so the refusal is voided for it.
-    if !final_slice && abandoned_end_sample >= parent.end_sample {
-        return None;
-    }
+    // An interior span the abandoned-end computation returns can run past the
+    // parent window's end: the island filter admits a VAD span that begins
+    // before the next window starts yet ends past this window's end, because
+    // the next window reaches back only to its own start and the span's head
+    // is decoded by nobody (see `midspan_refill_abandoned_end`). The old
+    // flat refusal of every such span is replaced by the cap below: the
+    // refill claims only up to the successor window's start, so the shared
+    // tail past it still belongs to the successor and the seam de-dups the
+    // overlap. The last planned slice has no successor window, so its
+    // recovered end (see `midspan_refill_abandoned_end`) is never capped.
     let rate = f64::from(sample_rate_hz);
     let uncovered = (abandoned_end_sample as f64) - (word_end_sample as f64);
     if uncovered < f64::from(MIDSPAN_REFILL_MIN_UNCOVERED_SECONDS) * rate {
         return None;
     }
-    let tail_end = abandoned_end_sample.min(parent.end_sample);
+    let mut tail_end = abandoned_end_sample;
+    if !final_slice && abandoned_end_sample >= parent.end_sample {
+        // The abandoned tail runs past the parent window's end -- only the
+        // past-the-end island shape the abandoned-end filter admits can
+        // produce this. Never stake a claim past the successor window's
+        // start: the shared tail belongs to it (its overlap re-reads the
+        // same audio and the seam de-dups). A tail that ends inside the
+        // parent window is untouched by this cap.
+        if let Some(next_start) = next_window_start_sample {
+            tail_end = tail_end.min(next_start);
+        }
+    }
+    if tail_end <= word_end_sample {
+        // The cap left nothing to recover (the successor window's start sits
+        // at or before the last placed word): there is no abandoned tail.
+        return None;
+    }
     let tail_start = (word_end_sample as f64 - f64::from(MIDSPAN_REFILL_OVERLAP_SECONDS) * rate)
         .max(parent.start_sample as f64) as usize;
     Some(AudioSlice {
@@ -4493,12 +4512,16 @@ struct AbandonedTail {
 /// by this slice's carry, re-decodes the continuation -- but only as far back
 /// as its own start. A clean stop therefore abandons (a) the shallow leftover
 /// of the VAD span the last word sat in, and (b) any later VAD island: discrete
-/// speech that begins before the next window starts yet ends before this window
-/// closes, so neither this slice's decode nor the next window reaches back to
-/// it. Recovering that island is the point of the extension; a span that runs
-/// to or past this window's end is never an island, because the next window
-/// decodes it over the same carry, and staking a committed claim here only
-/// collides with the successor at the seam. Neither is an island that starts
+/// speech that begins before the next window starts, so the next window cannot
+/// decode its head. Whether the island ends inside or past this window does
+/// not change that: a span running past this window's end is the same orphan
+/// from the other side, because the next window reaches back only to its own
+/// start and the span's head is decoded by nobody. Recovering such an island
+/// is the point of the extension; the refill claim then caps at the successor's
+/// start (see `midspan_refill_slice`), so the shared tail past it still belongs
+/// to the successor and the seam de-dups the overlap. A span that begins at or
+/// after the next window's start is never an island (the next window decodes
+/// it over the same carry). Neither is an island that starts
 /// within [`MIDSPAN_REFILL_ISLAND_MIN_GAP_SECONDS`] of the last word: that
 /// near region is the last word's own re-attestation, and extending into it
 /// buys a stacked duplicate rather than recovered speech. Nor is one shorter
@@ -4536,13 +4559,23 @@ fn midspan_refill_abandoned_end(
     if slice.index + 1 != planned_slice_count {
         // Interior slice. Start from the carrier span's leftover and extend
         // onto the later islands no window reaches: speech that begins before
-        // the next window starts, so the next window cannot decode it, but ends
-        // strictly before this window closes, so it is not a span the next
-        // window will take over over this slice's carry. Only when the nearest
-        // such island sits at least the minimum gap past the last word is the
-        // tail abandoned speech: a closer one is the last word's own region
-        // re-attested, and the re-decode would echo it back as a duplicate.
+        // the next window starts, so the next window cannot decode it. A span
+        // that ends strictly before this window closes is the ordinary island;
+        // a span that runs PAST this window's end is the same orphan from the
+        // other side -- the next window's overlap reaches back only to its own
+        // start, so the span's head (the part before the next window begins)
+        // is decoded by nobody (the nimi shape: a clean stop at 236.58 in
+        // [228,248) left the 241.23-247.42 phrase inside the VAD island
+        // [241.33,249.91] undecoded, because the island ran 1.9 s past the
+        // window end and the old filter rejected it as "the next window's").
+        // The refill window caps at the next window's start, so the shared
+        // tail still belongs to the successor and the seam de-dups it. Only
+        // when the nearest such island sits at least the minimum gap past the
+        // last word is the tail abandoned speech: a closer one is the last
+        // word's own region re-attested, and the re-decode would echo it back
+        // as a duplicate.
         let next_start = next_window_start_sample.unwrap_or(slice.end_sample);
+        let island_claim_limit = next_start.min(slice.end_sample);
         let rate = f64::from(sample_rate_hz);
         let min_gap = (f64::from(MIDSPAN_REFILL_ISLAND_MIN_GAP_SECONDS) * rate) as usize;
         let min_island = (f64::from(MIDSPAN_REFILL_ISLAND_MIN_SECONDS) * rate) as usize;
@@ -4550,9 +4583,8 @@ fn midspan_refill_abandoned_end(
         let mut island_end: Option<usize> = None;
         for span in spans.iter().filter(|s| {
             s.start_sample > word_end_sample
-                && s.end_sample < slice.end_sample
                 && s.start_sample < slice.content_end_sample
-                && s.start_sample < next_start
+                && s.start_sample < island_claim_limit
                 && s.end_sample - s.start_sample >= min_island
         }) {
             let gap = span.start_sample - word_end_sample;
@@ -7195,7 +7227,7 @@ mod guard_tail_tests {
         let parent = slice(221.0, 227.4);
         let word_end = (221.0 * RATE as f32 + 5.5 * RATE as f32) as usize;
         let span_end = (221.0 * RATE as f32 + 5.9 * RATE as f32) as usize;
-        let tail = midspan_refill_slice(&parent, span_end, word_end, RATE, 4, 4, false)
+        let tail = midspan_refill_slice(&parent, span_end, word_end, RATE, 4, 4, false, None)
             .expect("a clean stop inside a carried span must spawn a refill");
         // The tail starts 0.5 s before the last word and ends where the
         // abandoned span ends.
@@ -7215,31 +7247,72 @@ mod guard_tail_tests {
         let word_end = (221.0 * RATE as f32 + 5.8 * RATE as f32) as usize;
         let span_end = (221.0 * RATE as f32 + 5.9 * RATE as f32) as usize;
         assert!(
-            midspan_refill_slice(&parent, span_end, word_end, RATE, 4, 4, false).is_none(),
+            midspan_refill_slice(&parent, span_end, word_end, RATE, 4, 4, false, None).is_none(),
             "a leftover below the minimum uncovered span is jitter, not abandonment"
         );
     }
 
     #[test]
-    fn midspan_refill_rejects_a_span_running_to_the_window_end() {
-        // A span that reaches the parent window's end (or continues past it)
-        // belongs to the next window: its decode, fed by the same carry,
-        // owns the continuation. A refill here would only stake a committed
-        // claim over audio the next window also decodes. This is an interior
+    fn midspan_refill_of_a_span_dying_at_the_window_end_claims_nothing() {
+        // A span that reaches the parent window's end exactly: the next
+        // window starts inside the overlap and its decode, fed by the same
+        // carry, owns the continuation from the word end on. A refill here
+        // would only stake a committed claim over audio the next window also
+        // decodes, and the successor's start sits at or before the last
+        // word, so the cap leaves nothing recoverable. This is an interior
         // slice (final_slice = false); the last planned slice, which has no
         // next window, is covered by the final-slice tests below.
         let parent = slice(221.0, 227.0);
         let word_end = (221.0 * RATE as f32 + 5.5 * RATE as f32) as usize;
         let span_end_at_boundary = (227.0 * RATE as f32) as usize;
+        // The planner's 1.0 s overlap: the next window starts inside the end.
+        let next_start = (226.0 * RATE as f32) as usize;
         assert!(
-            midspan_refill_slice(&parent, span_end_at_boundary, word_end, RATE, 4, 4, false)
-                .is_none(),
+            midspan_refill_slice(
+                &parent,
+                span_end_at_boundary,
+                word_end,
+                RATE,
+                4,
+                4,
+                false,
+                Some(next_start)
+            )
+            .is_none(),
             "a span dying exactly at the window end is the next window's to decode"
         );
-        let span_end_past = (230.0 * RATE as f32) as usize;
+    }
+
+    #[test]
+    fn midspan_refill_caps_a_past_window_end_span_at_the_successor_start() {
+        // The nimi shape: the abandoned tail runs past the parent window's
+        // end (the VAD island it ends in continues into the next window), but
+        // the island's head -- the part before the successor window's overlap
+        // reaches back -- is decoded by nobody. The refill claims only up to
+        // the successor's start; the shared tail past it still belongs to the
+        // successor and the seam de-dups the overlap.
+        let parent = slice(228.0, 248.0);
+        let word_end = (236.58 * RATE as f32) as usize;
+        let span_end_past = (249.91 * RATE as f32) as usize;
+        let next_start = (247.0 * RATE as f32) as usize;
+        let tail = midspan_refill_slice(
+            &parent,
+            span_end_past,
+            word_end,
+            RATE,
+            15,
+            15,
+            false,
+            Some(next_start),
+        )
+        .expect("a past-window-end island head is abandoned speech");
+        assert_eq!(
+            tail.end_sample, next_start,
+            "the claim stops at the successor's start"
+        );
         assert!(
-            midspan_refill_slice(&parent, span_end_past, word_end, RATE, 4, 4, false).is_none(),
-            "a span continuing past the window end is the next window's to decode"
+            tail.start_sample < next_start,
+            "the refill still covers the abandoned head"
         );
     }
 
@@ -7250,7 +7323,7 @@ mod guard_tail_tests {
         let word_end = (221.0 * RATE as f32 + 5.5 * RATE as f32) as usize;
         let span_end = (221.0 * RATE as f32 + 5.9 * RATE as f32) as usize;
         assert!(
-            midspan_refill_slice(&parent, span_end, word_end, RATE, 3, 3, false).is_none(),
+            midspan_refill_slice(&parent, span_end, word_end, RATE, 3, 3, false, None).is_none(),
             "a derived tail slice (index >= planned count) must not chain further re-decodes"
         );
     }
@@ -7279,7 +7352,7 @@ mod guard_tail_tests {
             end < parent.content_end_sample,
             "the tail must not decode the dead air the attestation leaves behind"
         );
-        let tail = midspan_refill_slice(&parent, end, word_end, RATE, 4, 4, true)
+        let tail = midspan_refill_slice(&parent, end, word_end, RATE, 4, 4, true, None)
             .expect("the last slice's abandoned tail must be recovered");
         // Starts 0.5 s before the last word and runs to the attested end.
         assert_eq!(tail.start_sample, (238.56 * RATE as f32) as usize);
@@ -7307,7 +7380,7 @@ mod guard_tail_tests {
             "a VAD span dying just past the word is jitter, not an abandoned tail"
         );
         assert!(
-            midspan_refill_slice(&parent, span_end, word_end, RATE, 4, 4, true).is_none(),
+            midspan_refill_slice(&parent, span_end, word_end, RATE, 4, 4, true, None).is_none(),
             "a shallow final-slice tail gets no re-decode"
         );
     }
@@ -7324,7 +7397,7 @@ mod guard_tail_tests {
             .expect("a final slice has no next window to own the span's tail")
             .end_sample;
         assert_eq!(end, parent.content_end_sample);
-        midspan_refill_slice(&parent, end, word_end, RATE, 4, 4, true)
+        midspan_refill_slice(&parent, end, word_end, RATE, 4, 4, true, None)
             .expect("a final slice has no next window to own the span's tail");
     }
 
@@ -7375,17 +7448,25 @@ mod guard_tail_tests {
             end.crossed_gap,
             "reaching the island means crossing the gap, which is what the loop drop keys on"
         );
-        let tail = midspan_refill_slice(&parent, end.end_sample, word_end, RATE, 5, 5, false)
-            .expect("the interior slice's reachable island spawns a refill");
+        let tail = midspan_refill_slice(
+            &parent,
+            end.end_sample,
+            word_end,
+            RATE,
+            5,
+            5,
+            false,
+            Some(next_start),
+        )
+        .expect("the interior slice's reachable island spawns a refill");
         assert_eq!(tail.end_sample, (249.75 * RATE as f32) as usize);
     }
 
     #[test]
     fn interior_slice_does_not_extend_onto_the_next_window() {
-        // A later span is NOT an abandoned island in either of two ways: it
-        // begins at or after the next window starts (the next window decodes it
-        // over the same carry), or it runs to/past this window's end (also the
-        // next window's claim). Neither is taken here, so no refill is spawned.
+        // A later span is NOT an abandoned island when it begins at or after
+        // the next window starts: the next window decodes it over the same
+        // carry, so it is not taken here and no refill is spawned.
         let parent = slice(230.69, 250.0); // index 3 of a 5-slice plan
         let word_end = (239.15 * RATE as f32) as usize;
         let next_start = (249.5 * RATE as f32) as usize;
@@ -7398,24 +7479,8 @@ mod guard_tail_tests {
                 .is_none(),
             "a speech span the next window decodes is not claimed"
         );
-        let runs_to_end = vec![
-            vad_slice(236.58, 239.0),
-            vad_slice(246.46, 250.5), // runs to/past this window's end
-        ];
-        assert!(
-            midspan_refill_abandoned_end(
-                &parent,
-                5,
-                &runs_to_end,
-                word_end,
-                RATE,
-                Some(next_start)
-            )
-            .is_none(),
-            "a span running to the window end is the next window's"
-        );
-        // A span that begins within the minimum gap of the last word is the
-        // last word's own region re-read (a repeated-hook echo), not separate
+        // A span hugging the last word (within the minimum gap) is the last
+        // word's own region re-read (a repeated-hook echo), not separate
         // abandoned speech.
         let leading_echo = vec![
             vad_slice(236.58, 239.0),
@@ -7432,6 +7497,43 @@ mod guard_tail_tests {
             )
             .is_none(),
             "a span hugging the last word is a re-read, not an abandoned island"
+        );
+    }
+
+    #[test]
+    fn interior_slice_extends_onto_a_span_running_past_the_window_end() {
+        // The nimi shape, reversed: an island that runs PAST this window's
+        // end is the same orphan from the other side. It begins before the
+        // next window starts (so the next window cannot decode its head), and
+        // the next window's overlap reaches back only to its own start, so the
+        // span's head is decoded by nobody. The abandoned tail extends onto
+        // the island, and the refill claim caps at the successor's start.
+        let parent = slice(228.0, 248.0); // index 3 of a 15-slice plan
+        let spans = vec![
+            vad_slice(231.52, 236.58), // the carrier span the clean stop ended in
+            vad_slice(241.33, 249.91), // the orphan: head before 247.0, tail past 248.0
+        ];
+        let word_end = (236.58 * RATE as f32) as usize;
+        let next_start = (247.0 * RATE as f32) as usize;
+        let end =
+            midspan_refill_abandoned_end(&parent, 15, &spans, word_end, RATE, Some(next_start))
+                .expect("a past-window-end island head is abandoned speech");
+        assert_eq!(end.end_sample, (249.91 * RATE as f32) as usize);
+        assert!(end.crossed_gap);
+        let tail = midspan_refill_slice(
+            &parent,
+            end.end_sample,
+            word_end,
+            RATE,
+            15,
+            15,
+            false,
+            Some(next_start),
+        )
+        .expect("the orphan's head spawns a refill");
+        assert_eq!(
+            tail.end_sample, next_start,
+            "the claim stops at the successor's start; the shared tail is its"
         );
     }
 
