@@ -224,6 +224,98 @@ fn nemotron_clean_stop_recovery_enabled() -> bool {
     !crate::ggml_runtime::env_var_truthy("OPENASR_NEMOTRON_NO_CLEAN_STOP_RECOVERY")
 }
 
+/// Truncated-slice tail-confidence floor (P0 #3): on a slice whose decode
+/// ended truncated, drop trailing words whose CTC confidence is below this
+/// and that sit past the last confident word. A budget/guard cut can end the
+/// decode mid-hallucination, and the aligner happily places its last tokens
+/// on whatever frames follow: claire-uvr's trailing "person" (confidence
+/// 0.002) sat ~21 s past truth's last word and stretched the candidate span
+/// (83.4 -> 96.4 s), which inflated the affine fit's scale and re-paired the
+/// repeated "She came from planet Claire" block badly. A confident word
+/// anchors the tail, so only the run AFTER the last confident word is judged;
+/// normal (non-truncated) slices are untouched. `None` (a word placed entirely
+/// on blank states) counts as unconfident: there is no token margin to trust.
+///
+/// WHY 0.01 AND NOT THE REPORT'S SUGGESTED 0.05: measured across the suite's
+/// truncated slices, the trailing runs split cleanly at ~0.01. Below it sit
+/// the hallucinations (claire-uvr's "person" 0.002, ploomet's "You are safe"
+/// 0.0-0.001 over a truth-silent span); above it sit real words a cut can
+/// leave with a low margin (ploomet's "too." 0.031, in truth). A 0.05 floor
+/// drops the real ones and costs recall; 0.01 drops only the hallucinations.
+const NEMOTRON_TRUNCATED_TAIL_MIN_CONFIDENCE: f32 = 0.01;
+
+/// Slice-boundary exemption (P0 #3): a trailing low-confidence word that
+/// ENDS within this many seconds of the slice end is a mid-phrase cut
+/// fragment, not a hallucination -- the decode was still transcribing real
+/// speech when the budget ran out at the slice boundary (coming's "and"/
+/// "they" at 19.88-20.0 s of a [0,20] budget-cut slice, both in truth). The
+/// hallucination shapes the floor targets sit well before the boundary
+/// (claire-uvr's "person" ends 6.2 s before its slice end; ploomet's "You
+/// are safe" 15 s before), so the exemption cannot protect them.
+const NEMOTRON_TRUNCATED_TAIL_BOUNDARY_EXEMPT_SECONDS: f32 = 0.25;
+
+/// Drop the trailing low-confidence run of a TRUNCATED slice's words: words
+/// with confidence below [`NEMOTRON_TRUNCATED_TAIL_MIN_CONFIDENCE`] that sit
+/// after the last word at or above it, excluding the mid-phrase cut
+/// fragments at the slice boundary (see
+/// [`NEMOTRON_TRUNCATED_TAIL_BOUNDARY_EXEMPT_SECONDS`]). A clean slice keeps
+/// every word. Words without a confidence value are treated as below the
+/// floor (the aligner only withholds it when the word sits entirely on blank
+/// states -- no signal to keep it for). `slice_seconds` is the slice's own
+/// duration (word times are slice-local). Returns the dropped words (empty
+/// when nothing dropped) so the caller can keep the segment text in sync
+/// with the timeline.
+fn drop_truncated_tail_low_confidence(
+    words: &mut Vec<crate::api::backend::WordTimestamp>,
+    truncated: bool,
+    slice_seconds: f32,
+) -> Vec<crate::api::backend::WordTimestamp> {
+    if !truncated || words.is_empty() {
+        return Vec::new();
+    }
+    // Mid-phrase cut fragments at the slice boundary stay: a word ending
+    // within the exemption window of the slice end was real speech the cut
+    // interrupted, not a hallucinated tail. Words are start-sorted, so the
+    // boundary run is contiguous at the tail; the drop range stops before
+    // its FIRST word (`position`, not `rposition`).
+    let boundary_at = words
+        .iter()
+        .position(|word| {
+            word.end.is_finite()
+                && word.end >= slice_seconds - NEMOTRON_TRUNCATED_TAIL_BOUNDARY_EXEMPT_SECONDS
+        });
+    let keep_through = boundary_at.unwrap_or(words.len());
+    let keep_from = words
+        .iter()
+        .map(|word| word.confidence.unwrap_or(f32::NEG_INFINITY))
+        .rposition(|confidence| confidence >= NEMOTRON_TRUNCATED_TAIL_MIN_CONFIDENCE);
+    // No confident anchor at all: the whole slice is one low-confidence run.
+    // Drop it only when it is NOT the boundary run -- a truncated slice whose
+    // only word ends at the slice end is a mid-phrase cut fragment (real
+    // speech), while one that ends well before it is the hallucination shape
+    // (claire-uvr's "person": the slice's only word, 0.002 confidence,
+    // ending 6.2 s before the slice end, ~21 s past truth's last word).
+    let drop_from = match keep_from {
+        Some(index) => index + 1,
+        None if keep_through > 0 => 0,
+        None => return Vec::new(),
+    };
+    let drop_end = drop_from.min(keep_through);
+    if drop_end >= keep_through {
+        return Vec::new();
+    }
+    let dropped = words.drain(drop_end..keep_through).collect::<Vec<_>>();
+    eprintln!(
+        "openasr_nemotron_transcribe stage=word_timestamps event=truncated_tail_drop count={} words={:?}",
+        dropped.len(),
+        dropped
+            .iter()
+            .map(|word| word.word.clone())
+            .collect::<Vec<_>>()
+    );
+    dropped
+}
+
 /// Fraction of the slice's 80 ms frames whose max speaker probability exceeds
 /// the activity threshold: how broadly voiced the slice is. A music bed with a
 /// single vocal burst sits near 0; a speech slice sits near 1. `speaker_probs`
@@ -1746,6 +1838,14 @@ impl NemotronTranscribeGgmlExecutor {
                 let primary_stop_was_guard_cut =
                     result.stop_reason
                         == crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::DegenerateRepeatGuard;
+                // Same memory for the budget cut: a later recovery pass that
+                // ends clean would otherwise hide the cut from the tail gate
+                // (the gate reads the PRIMARY stop reason, not the surviving
+                // result's). P0 #1: a budget cut keeps its placed prefix and
+                // gets the same tail continuation the guard cut has.
+                let primary_stop_was_budget_cut =
+                    result.stop_reason
+                        == crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::BudgetExhausted;
                 // A clean stop with no output is the model saying "nothing
                 // here" (music, room tone): the fallback prompt would invent
                 // a transcript. Recover only when the decode was cut short or
@@ -1918,8 +2018,39 @@ impl NemotronTranscribeGgmlExecutor {
                     }
                 }
 
-                if text.is_empty() && !in_decoder_speakers {
-                    if !needs_recovery {
+                // P0 #1b: a budget cut whose prefix placed no words (no honest
+                // coverage anchor: `covers_up_to_seconds` absent) spent its
+                // whole token budget on a loop or scaffolding -- committing
+                // that prefix keeps nothing. Route it into the fallback-prompt
+                // retry below instead, so the music/noise-tolerant prompt gets
+                // one shot at the whole slice (the CTC evidence gate still
+                // decides adoption; a music bed stays rejected).
+                let budget_cut_placed_no_words = primary_stop_was_budget_cut
+                    && truncated_coverage_seconds(
+                        &nemotron_transcript_words(
+                            &mut prepared.ctc_head,
+                            &prepared.ctc_spm,
+                            &speaker_probs,
+                            encoder_output.frames,
+                            &encoder_output.speaker_probs10,
+                            &text,
+                            &encoder_output.asr_states,
+                            encoder_output.frames,
+                            0.0,
+                            audio_duration_seconds,
+                        )
+                        .unwrap_or_default(),
+                    )
+                    .is_none();
+                if budget_cut_placed_no_words {
+                    eprintln!(
+                        "openasr_nemotron_transcribe stage=decode event=budget_cut_no_word_retry status=fired text_is_empty={}",
+                        text.is_empty()
+                    );
+                }
+
+                if (text.is_empty() || budget_cut_placed_no_words) && !in_decoder_speakers {
+                    if !needs_recovery && !budget_cut_placed_no_words {
                         // Clean stop token with no output: respect the model's
                         // "nothing here" rather than inventing music/noise text.
                         eprintln!(
@@ -1931,7 +2062,10 @@ impl NemotronTranscribeGgmlExecutor {
                         // so re-decode the same encoder output once under the
                         // music/noise-tolerant prompt. At most once: if this
                         // also comes back empty the result stands, now reported
-                        // as a stop-token-before-content truncation.
+                        // as a stop-token-before-content truncation. A
+                        // no-word budget cut joins (P0 #1b): its prefix is
+                        // scaffolding/loop tokens, and adoption below keeps it
+                        // only when its own evidence passes.
                         eprintln!(
                             "openasr_nemotron_transcribe stage=decode event=empty_transcript_fallback status=fired"
                         );
@@ -1968,11 +2102,13 @@ impl NemotronTranscribeGgmlExecutor {
                             0,
                         ) {
                             Some(evidence) => {
-                                // This block only runs when the incumbent
-                                // text is empty, so the fallback re-decodes
-                                // the ENTIRE slice: the anchorless shape the
-                                // guard-tail rescue uses, gated on the same
-                                // concentrated signature. A genuine short hook
+                                // This block runs when the incumbent text is
+                                // empty, or when it is a no-word budget cut
+                                // whose prefix placed nothing (P0 #1b), so the
+                                // fallback re-decodes the ENTIRE slice: the
+                                // anchorless shape the guard-tail rescue uses,
+                                // gated on the same concentrated signature. A
+                                // genuine short hook
                                 // swallowed by a hard cut ("Tap, tap": mean
                                 // 1.884, density 31.5, coverage 0.06)
                                 // otherwise dies on the ordinary 3-word floor;
@@ -2058,8 +2194,15 @@ impl NemotronTranscribeGgmlExecutor {
                 // are the untried lever. A music bed stays out: the walk's
                 // per-window CTC-evidence gates are what keep a bed from
                 // being re-decoded into text.
+                // A budget cut joins the gate on either shape (P0 #1, same
+                // walk the guard cut uses): with non-empty text its placed
+                // prefix keeps the head and the walk fills the uncovered tail
+                // (thriller's [38,58] slice lost 5 truth words past its
+                // 17.81 s cover); with empty text the whole slice is the
+                // anchorless tail, exactly the guard's empty-cut shape.
                 let guard_cut = primary_stop_was_guard_cut
                     || (primary_cut && text.is_empty())
+                    || primary_stop_was_budget_cut
                     || clean_stop_has_speech;
 
                 // --- Guard-cut tail continuation (P0 step 1) ---
@@ -2544,6 +2687,40 @@ impl NemotronTranscribeGgmlExecutor {
                             .total_cmp(&b.start)
                             .then(a.end.total_cmp(&b.end))
                     });
+                }
+
+                // P0 #3: on a slice whose decode ended truncated, drop the
+                // trailing low-confidence run (the aligner can place a cut
+                // decode's last hallucinated tokens ~20 s past real speech;
+                // claire-uvr's 0.002-confidence "person" did exactly that and
+                // stretched the fit). Runs before the coverage anchor below so
+                // the dropped words cannot anchor it.
+                let slice_truncated = result.stop_reason.is_truncated();
+                let dropped_tail =
+                    drop_truncated_tail_low_confidence(&mut words, slice_truncated, audio_duration_seconds);
+                // The segment text must not keep words the timeline no longer
+                // places: strip the dropped words' tokens (whitespace-split,
+                // punctuation-stripped match -- the aligner's units and the
+                // text's tokens differ in punctuation) from the tail end.
+                if !dropped_tail.is_empty() {
+                    let mut remaining: Vec<&str> = merged_text.split_whitespace().collect();
+                    for dropped in &dropped_tail {
+                        let needle = dropped
+                            .word
+                            .trim_matches(|c: char| !c.is_alphanumeric())
+                            .to_ascii_lowercase();
+                        if needle.is_empty() {
+                            continue;
+                        }
+                        if let Some(position) = remaining.iter().rposition(|token| {
+                            token
+                                .trim_matches(|c: char| !c.is_alphanumeric())
+                                .eq_ignore_ascii_case(&needle)
+                        }) {
+                            remaining.remove(position);
+                        }
+                    }
+                    merged_text = remaining.join(" ");
                 }
 
                 // Compute the anchor before the word list moves into the
@@ -3473,6 +3650,125 @@ mod tests {
         // them is an honest coverage point.
         assert_eq!(truncated_coverage_seconds(&[word(0.0, f32::NAN)]), None);
         assert_eq!(truncated_coverage_seconds(&[word(0.0, 0.0)]), None);
+    }
+
+    /// P0 #3: on a TRUNCATED slice, drop the trailing low-confidence run
+    /// (claire-uvr's 0.002-confidence "person" ~21 s past truth's last word);
+    /// a clean slice keeps every word; a confident word anchors the tail, so
+    /// only the run AFTER the last confident word is judged; mid-phrase cut
+    /// fragments at the slice boundary are exempt (coming's "and"/"they").
+    #[test]
+    fn truncated_tail_drop_removes_only_the_trailing_low_confidence_run() {
+        // Words sit at 1 s each; `slice_seconds` 20 keeps every test word far
+        // from the boundary exemption unless stated otherwise.
+        let word = |text: &str, confidence: Option<f32>| crate::api::backend::WordTimestamp {
+            word: text.to_string(),
+            start: 0.0,
+            end: 1.0,
+            confidence,
+        };
+        // claire-uvr's shape: a confident "Claire." anchors the tail, and the
+        // 0.002-confidence "person" after it goes.
+        let mut words = vec![
+            word("Claire.", Some(0.36)),
+            word("person", Some(0.002)),
+        ];
+        let dropped = drop_truncated_tail_low_confidence(&mut words, true, 20.0);
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].word, "Claire.");
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].word, "person");
+        // A clean slice is untouched even with a low-confidence tail word.
+        let mut words = vec![word("last.", Some(0.0)), word("okay?", Some(0.9))];
+        let dropped = drop_truncated_tail_low_confidence(&mut words, false, 20.0);
+        assert_eq!(words.len(), 2);
+        assert!(dropped.is_empty());
+        // A confident tail word anchors: nothing after it can drop, and the
+        // low-confidence words BEFORE the anchor stay (they are not trailing).
+        let mut words = vec![
+            word("weak", Some(0.0)),
+            word("strong", Some(0.9)),
+            word("weak2", Some(0.005)),
+        ];
+        drop_truncated_tail_low_confidence(&mut words, true, 20.0);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[1].word, "strong");
+        // No confident word at all but the run is NOT at the boundary: the
+        // whole slice is one low-confidence hallucination run (claire-uvr's
+        // "person" shape), so it drops.
+        let mut words = vec![word("a", Some(0.0)), word("b", None)];
+        let dropped = drop_truncated_tail_low_confidence(&mut words, true, 20.0);
+        assert_eq!(words.len(), 0);
+        assert_eq!(dropped.len(), 2);
+        // ... but a no-anchor run that ends AT the boundary is a mid-phrase
+        // cut fragment and stays (the boundary exemption covers it).
+        let mut words = vec![word("cut", Some(0.0))];
+        words[0].end = 20.0;
+        let dropped = drop_truncated_tail_low_confidence(&mut words, true, 20.0);
+        assert_eq!(words.len(), 1);
+        assert!(dropped.is_empty());
+        // A missing confidence counts as below the floor: the trailing
+        // None-confidence word after a confident one drops.
+        let mut words = vec![word("real.", Some(0.8)), word("ghost", None)];
+        drop_truncated_tail_low_confidence(&mut words, true, 20.0);
+        assert_eq!(words.len(), 1);
+        // Empty and all-confident inputs are no-ops.
+        let mut words = Vec::new();
+        drop_truncated_tail_low_confidence(&mut words, true, 20.0);
+        let mut words = vec![word("fine.", Some(1.0))];
+        drop_truncated_tail_low_confidence(&mut words, true, 20.0);
+        assert_eq!(words.len(), 1);
+    }
+
+    /// P0 #3 boundary exemption: a trailing low-confidence word that ends
+    /// within the exemption window of the slice end is a mid-phrase cut
+    /// fragment (coming's "and"/"they" at 19.88-20.0 s of a [0,20] slice,
+    /// both in truth), not a hallucinated tail. It stays, and it also anchors
+    /// the keep-run so nothing after a low-confidence word before it drops.
+    #[test]
+    fn truncated_tail_drop_exempts_boundary_cut_fragments() {
+        let word = |text: &str, start: f32, end: f32, confidence: Option<f32>| {
+            crate::api::backend::WordTimestamp {
+                word: text.to_string(),
+                start,
+                end,
+                confidence,
+            }
+        };
+        // coming's shape: "coming"(0.507) anchors, then "and"/"they" at
+        // conf 0.0 END at the slice end (20.0) -- mid-phrase cut fragments,
+        // exempt.
+        let mut words = vec![
+            word("coming", 19.76, 19.88, Some(0.507)),
+            word("and", 19.88, 19.92, Some(0.0)),
+            word("they", 19.92, 20.0, Some(0.0)),
+        ];
+        let dropped = drop_truncated_tail_low_confidence(&mut words, true, 20.0);
+        assert_eq!(words.len(), 3);
+        assert!(dropped.is_empty());
+        // The hallucination shape stays dropped: "person" ends 6.2 s before
+        // the slice end, well outside the exemption window.
+        let mut words = vec![
+            word("Claire.", 4.0, 5.0, Some(0.36)),
+            word("person", 26.0, 27.0, Some(0.002)),
+        ];
+        let dropped = drop_truncated_tail_low_confidence(&mut words, true, 33.0);
+        assert_eq!(words.len(), 1);
+        assert_eq!(dropped.len(), 1);
+        // A low-confidence word BETWEEN the anchor and the boundary run is
+        // not exempt: only the boundary words themselves stay. "mild"
+        // (ends 19.0, 0.75 s before the slice end) drops; "cut" (ends at
+        // the boundary) stays.
+        let mut words = vec![
+            word("real.", 17.0, 18.0, Some(0.9)),
+            word("mild", 18.0, 19.0, Some(0.005)),
+            word("cut", 19.5, 20.0, Some(0.0)),
+        ];
+        let dropped = drop_truncated_tail_low_confidence(&mut words, true, 20.0);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[1].word, "cut");
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].word, "mild");
     }
 
     /// Real pack for the opt-in scaling probe; never committed (a 15-37 GB

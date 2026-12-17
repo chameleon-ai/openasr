@@ -57,6 +57,27 @@ pub(crate) const NEMOTRON_TRANSCRIBE_MAX_OUTPUT_TOKENS: usize = 21664;
 pub(crate) const NEMOTRON_TRANSCRIBE_MIN_OUTPUT_TOKENS: usize = 24;
 pub(crate) const NEMOTRON_TRANSCRIBE_OUTPUT_TOKENS_PER_SECOND: f32 = 6.0;
 
+/// Output-token-rate override for experiments (P0 #4): the served
+/// `tokens-per-second` rule that sizes `output_budget_for_seconds`, read from
+/// `OPENASR_NEMOTRON_OUTPUT_TOKENS_PER_SECOND` so a `sweep.sh`-style A/B does
+/// not need a rebuild. The KV planner derives the resident span from the same
+/// function, so the plan and the driver cap move together; a rate above the
+/// bucket headroom can walk a decode off the end of the allocated KV span
+/// (see the report's P1 #6 math), which is why this stays an explicit
+/// experiment knob instead of a new default. Unparseable or non-positive
+/// values fall back to the served constant.
+fn output_tokens_per_second() -> f32 {
+    match std::env::var("OPENASR_NEMOTRON_OUTPUT_TOKENS_PER_SECOND") {
+        Ok(raw) => raw
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .unwrap_or(NEMOTRON_TRANSCRIBE_OUTPUT_TOKENS_PER_SECOND),
+        Err(_) => NEMOTRON_TRANSCRIBE_OUTPUT_TOKENS_PER_SECOND,
+    }
+}
+
 /// Language tag -> English name for the served language hint
 /// (` The speech is in <Name>.` inserted before the locator). 43 entries;
 /// unknown or `und`/`auto` tags produce no hint (never an error).
@@ -246,9 +267,11 @@ pub(crate) fn build_prompt_plan(
 }
 
 /// Output token budget for a clip of `seconds` (the reference's
-/// `max(24, ceil(6.0 * seconds) + 24)`, clamped at the API ceiling).
+/// `max(24, ceil(rate * seconds) + 24)`, clamped at the API ceiling). The rate
+/// is env-overridable for experiments (see `output_tokens_per_second`).
 pub(crate) fn output_budget_for_seconds(seconds: f32) -> usize {
-    let budget = (seconds * NEMOTRON_TRANSCRIBE_OUTPUT_TOKENS_PER_SECOND).ceil() + 24.0;
+    let budget =
+        (seconds * output_tokens_per_second()).ceil() + 24.0;
     (budget as usize).clamp(
         NEMOTRON_TRANSCRIBE_MIN_OUTPUT_TOKENS,
         NEMOTRON_TRANSCRIBE_MAX_OUTPUT_TOKENS,
@@ -341,18 +364,51 @@ mod tests {
 
     #[test]
     fn output_budget_scales_and_clamps() {
-        assert_eq!(
-            output_budget_for_seconds(0.0),
-            NEMOTRON_TRANSCRIBE_MIN_OUTPUT_TOKENS
+        crate::test_process_env::with_test_process_env(
+            [("OPENASR_NEMOTRON_OUTPUT_TOKENS_PER_SECOND", None)],
+            || {
+                assert_eq!(
+                    output_budget_for_seconds(0.0),
+                    NEMOTRON_TRANSCRIBE_MIN_OUTPUT_TOKENS
+                );
+                assert_eq!(output_budget_for_seconds(11.0), 90);
+                // An hour at the 6.0 tokens/s serve rate is 21600 + 24 = 21624, which
+                // fits under the 21664 API ceiling.
+                assert_eq!(output_budget_for_seconds(3600.0), 21624);
+                // Above the ceiling the clamp binds (e.g. 4000 s -> 24024 -> ceiling).
+                assert_eq!(
+                    output_budget_for_seconds(4000.0),
+                    NEMOTRON_TRANSCRIBE_MAX_OUTPUT_TOKENS
+                );
+            },
         );
-        assert_eq!(output_budget_for_seconds(11.0), 90);
-        // An hour at the 6.0 tokens/s serve rate is 21600 + 24 = 21624, which
-        // fits under the 21664 API ceiling.
-        assert_eq!(output_budget_for_seconds(3600.0), 21624);
-        // Above the ceiling the clamp binds (e.g. 4000 s -> 24024 -> ceiling).
-        assert_eq!(
-            output_budget_for_seconds(4000.0),
-            NEMOTRON_TRANSCRIBE_MAX_OUTPUT_TOKENS
+    }
+
+    /// P0 #4: the served output-token rate is env-overridable for
+    /// `sweep.sh`-style A/Bs. The KV planner derives its span from the same
+    /// function, so plan and driver cap move together. Unparseable or
+    /// non-positive values fall back to the served constant.
+    #[test]
+    fn output_token_rate_env_override_rescales_the_budget() {
+        crate::test_process_env::with_test_process_env(
+            [("OPENASR_NEMOTRON_OUTPUT_TOKENS_PER_SECOND", Some("10".into()))],
+            || {
+                // 20 s at 10 tok/s: ceil(200) + 24 = 224 (the served 6.0 rule
+                // would give 144).
+                assert_eq!(output_budget_for_seconds(20.0), 224);
+            },
         );
+        for bad in ["", "abc", "0", "-3", "nan"] {
+            crate::test_process_env::with_test_process_env(
+                [("OPENASR_NEMOTRON_OUTPUT_TOKENS_PER_SECOND", Some(bad.into()))],
+                || {
+                    assert_eq!(
+                        output_budget_for_seconds(20.0),
+                        144,
+                        "rate {bad:?} must fall back to the served 6.0 rule"
+                    );
+                },
+            );
+        }
     }
 }

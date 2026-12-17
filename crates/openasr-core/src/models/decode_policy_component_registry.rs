@@ -760,8 +760,58 @@ pub(crate) fn build_builtin_seq2seq_decode_policy_config(
         suppress_first_step_token_ids,
         suppress_token_ids,
         phrase_biases: registry_phrase_biases(descriptor, phrase_bias, token_source)?,
-        repeat_guard_relaxation: descriptor.seq2seq_repeat_guard_relaxation,
+        repeat_guard_relaxation: override_repeat_guard_relaxation(
+            descriptor.seq2seq_repeat_guard_relaxation,
+        ),
     })
+}
+
+/// Experiment override for a family-declared repeat-guard relaxation (P0 #4,
+/// declared by nemotron-transcribe today): the bounds live on the shared
+/// registry's `const` descriptor, so A/B-ing them without a rebuild needs one
+/// env seam here, on the path every seq2seq family funnels through. Each
+/// variable replaces its tier's declared bound (or budget) only when the
+/// family declares a relaxation at all -- a family that declares none is
+/// untouched, and unparseable / non-positive values fall back to the declared
+/// bound:
+///
+/// - `OPENASR_REPEAT_GUARD_MAX_REPEATS` -> `max_consecutive_repeats`
+/// - `OPENASR_REPEAT_GUARD_MAX_SINGLE` -> `max_single_token_repeats`
+/// - `OPENASR_REPEAT_GUARD_MAX_TWO` -> `max_two_token_repeats`
+/// - `OPENASR_REPEAT_GUARD_EXTRA_STEPS` -> `max_extra_steps`
+fn override_repeat_guard_relaxation(
+    declared: Option<Seq2SeqRepeatGuardRelaxation>,
+) -> Option<Seq2SeqRepeatGuardRelaxation> {
+    let mut relaxation = declared?;
+    let set_slot = |var: &str, slot: &mut usize| {
+        if let Ok(raw) = std::env::var(var)
+            && let Ok(value) = raw.trim().parse::<usize>()
+            && value > 0
+        {
+            *slot = value;
+        }
+    };
+    set_slot(
+        "OPENASR_REPEAT_GUARD_MAX_REPEATS",
+        &mut relaxation.max_consecutive_repeats,
+    );
+    if let Ok(raw) = std::env::var("OPENASR_REPEAT_GUARD_MAX_SINGLE")
+        && let Ok(value) = raw.trim().parse::<usize>()
+        && value > 0
+    {
+        relaxation.max_single_token_repeats = Some(value);
+    }
+    if let Ok(raw) = std::env::var("OPENASR_REPEAT_GUARD_MAX_TWO")
+        && let Ok(value) = raw.trim().parse::<usize>()
+        && value > 0
+    {
+        relaxation.max_two_token_repeats = Some(value);
+    }
+    set_slot(
+        "OPENASR_REPEAT_GUARD_EXTRA_STEPS",
+        &mut relaxation.max_extra_steps,
+    );
+    Some(relaxation)
 }
 
 /// Build phrase-bias token sequences for a decode policy, mapping the typed
@@ -1125,6 +1175,55 @@ mod tests {
             error,
             BuiltinDecodePolicyComponentRegistryError::UnknownDecodePolicy { .. }
         ));
+    }
+
+    /// P0 #4: the repeat-guard bounds A/B without a rebuild. Env variables
+    /// replace their tier's declared bound when the family declares a
+    /// relaxation at all; unparseable / non-positive values fall back to the
+    /// declared bound, and a family that declares none is untouched.
+    #[test]
+    fn repeat_guard_relaxation_env_override_replaces_declared_bounds() {
+        let declared = Seq2SeqRepeatGuardRelaxation {
+            max_consecutive_repeats: 24,
+            max_single_token_repeats: Some(24),
+            max_two_token_repeats: Some(16),
+            max_extra_steps: 256,
+        };
+        crate::test_process_env::with_test_process_env(
+            [
+                ("OPENASR_REPEAT_GUARD_MAX_REPEATS", None),
+                ("OPENASR_REPEAT_GUARD_MAX_SINGLE", None),
+                ("OPENASR_REPEAT_GUARD_MAX_TWO", None),
+                ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", None),
+            ],
+            || {
+                // No env: the declared bounds pass through unchanged.
+                assert_eq!(
+                    override_repeat_guard_relaxation(Some(declared)),
+                    Some(declared)
+                );
+                // A family that declares no relaxation is untouched by any env.
+                assert_eq!(override_repeat_guard_relaxation(None), None);
+            },
+        );
+        // Each variable replaces its own slot; the others keep the declared
+        // bound. Non-positive / unparseable values fall back.
+        crate::test_process_env::with_test_process_env(
+            [
+                ("OPENASR_REPEAT_GUARD_MAX_REPEATS", Some("64".into())),
+                ("OPENASR_REPEAT_GUARD_MAX_SINGLE", Some("0".into())),
+                ("OPENASR_REPEAT_GUARD_MAX_TWO", Some("not-a-number".into())),
+                ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", Some("512".into())),
+            ],
+            || {
+                let overridden = override_repeat_guard_relaxation(Some(declared))
+                    .expect("a declared relaxation stays declared");
+                assert_eq!(overridden.max_consecutive_repeats, 64);
+                assert_eq!(overridden.max_single_token_repeats, Some(24));
+                assert_eq!(overridden.max_two_token_repeats, Some(16));
+                assert_eq!(overridden.max_extra_steps, 512);
+            },
+        );
     }
 
     #[test]
