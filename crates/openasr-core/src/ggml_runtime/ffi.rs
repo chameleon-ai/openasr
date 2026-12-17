@@ -312,12 +312,16 @@ pub(crate) const GGML_TYPE_Q2_0: c_int = 42;
 pub(crate) const GGML_TYPE_IQ4_NL: c_int = 20;
 
 /// Exclusive upper bound of `enum ggml_type` in vendored
-/// `third_party/openasr-ggml/include/ggml.h` (`GGML_TYPE_COUNT = 44`,
-/// `GGML_TYPE_F8_E4M3 = 43` added in v1.0.0).
+/// `third_party/openasr-ggml/include/ggml.h` (`GGML_TYPE_COUNT = 144` in
+/// v1.3.0: `GGML_TYPE_PTQ1_0 = 143` is the only type past v1.0.0's
+/// `GGML_TYPE_F8_E4M3 = 43`, and the enum jumps straight from 43 to 143).
 /// ggml indexes `type_traits[type]` without a range check, so ids outside
 /// `0..GGML_TYPE_COUNT` are an out-of-bounds read. Retired slots inside that
 /// range (removed Q4_2/Q4_3, Q4_0_*, IQ4_NL_*) keep `blck_size == 0`;
-/// NDEBUG `ggml_row_size` would then divide by zero.
+/// NDEBUG `ggml_row_size` would then divide by zero. v1.3.0's
+/// `type_traits[GGML_TYPE_COUNT]` uses designated initializers, so every
+/// slot from 44 up to (but excluding) `GGML_TYPE_PTQ1_0 = 143` is also
+/// zero-filled and rejected by the same `blck_size <= 0` probe.
 ///
 /// When bumping the vendored ggml pin: copy the new `GGML_TYPE_COUNT` from
 /// ggml.h, add any new live type constants, and re-run
@@ -326,10 +330,15 @@ pub(crate) const GGML_TYPE_IQ4_NL: c_int = 20;
 /// Kept for pin documentation; stock ggml v1.0.0 adds GGML_TYPE_F8_E4M3.
 #[allow(dead_code)]
 pub(crate) const GGML_TYPE_F8_E4M3: c_int = 43;
-pub(crate) const GGML_TYPE_COUNT: c_int = 44;
+/// Ternary type added in ggml v1.3.0 (group 128). The highest live slot in
+/// `enum ggml_type`, so it defines `GGML_TYPE_COUNT`.
+#[allow(dead_code)]
+pub(crate) const GGML_TYPE_PTQ1_0: c_int = 143;
+pub(crate) const GGML_TYPE_COUNT: c_int = 144;
 
 const _: () = assert!(GGML_TYPE_Q2_0 < GGML_TYPE_F8_E4M3);
-const _: () = assert!(GGML_TYPE_F8_E4M3 < GGML_TYPE_COUNT);
+const _: () = assert!(GGML_TYPE_F8_E4M3 < GGML_TYPE_PTQ1_0);
+const _: () = assert!(GGML_TYPE_PTQ1_0 + 1 == GGML_TYPE_COUNT);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InvalidGgmlType {
@@ -1189,6 +1198,16 @@ mod ggml_type_tests {
         assert_eq!(checked_ggml_type_i32(31), Err(InvalidGgmlType { raw: 31 }));
         assert!(checked_ggml_type(4).is_err());
         assert!(checked_ggml_type(31).is_err());
+        // v1.3.0 widened `enum ggml_type` to 144 (PTQ1_0 = 143) but kept the
+        // designated-initializer `type_traits` table, so every slot from the
+        // old COUNT (44) up to PTQ1_0 is zero-filled (`blck_size == 0`) and
+        // must be rejected by the same probe as the retired slots above.
+        for retired in 44..143 {
+            assert!(
+                checked_ggml_type_i32(retired).is_err(),
+                "gap slot {retired} must be rejected (zero-filled type_traits entry)"
+            );
+        }
     }
 
     #[test]
