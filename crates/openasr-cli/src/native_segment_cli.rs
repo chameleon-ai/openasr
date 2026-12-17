@@ -1861,43 +1861,145 @@ fn warn_about_degraded_timeline(transcription: &openasr_core::Transcription) {
 }
 
 fn warn_about_truncated_decodes(transcription: &openasr_core::Transcription) {
+    for line in truncated_decode_warning_lines(transcription) {
+        eprintln!("{line}");
+    }
+}
+
+/// One summary line plus one detail line per distinct (reason, input window).
+///
+/// `truncated_decodes` repeats the same window: the primary pass and its
+/// recovery pass can both truncate on one slice, and each entry carries its
+/// own `covers_up_to_seconds`. Grouping keeps the warning readable and
+/// reports the best recorded cover per window, which is the only honest loss
+/// estimate available without the model's own omitted span.
+fn truncated_decode_warning_lines(transcription: &openasr_core::Transcription) -> Vec<String> {
+    use openasr_core::DecodeTruncationReason;
+
     if transcription.truncated_decodes.is_empty() {
-        return;
+        return Vec::new();
     }
     let source_ranges = transcription.truncated_source_audio_ranges();
+
+    struct Group {
+        reason: &'static str,
+        slice: Option<usize>,
+        range: Option<(f32, f32)>,
+        best_cover: Option<f32>,
+    }
+
+    let mut guard = 0usize;
+    let mut budget = 0usize;
+    let mut no_content = 0usize;
+    let mut groups: std::collections::BTreeMap<(String, i64, i64), Group> =
+        std::collections::BTreeMap::new();
     for truncated in &transcription.truncated_decodes {
-        let where_ = match truncated.slice_index {
-            Some(index) => format!("slice {index}"),
-            None => "this recording".to_string(),
+        match truncated.truncation.reason {
+            DecodeTruncationReason::DegenerateRepeatGuard => guard += 1,
+            DecodeTruncationReason::BudgetExhausted => budget += 1,
+            DecodeTruncationReason::StopTokenBeforeContent => no_content += 1,
+        }
+        let reason = truncated.truncation.reason.as_str();
+        let range = source_ranges
+            .get(&truncated.slice_index)
+            .map(|range| (range.start_seconds, range.end_seconds));
+        let key = match range {
+            Some((start, end)) => (
+                reason.to_string(),
+                (start * 1000.0).round() as i64,
+                (end * 1000.0).round() as i64,
+            ),
+            None => (
+                reason.to_string(),
+                -1,
+                truncated.slice_index.map_or(0, |index| index as i64),
+            ),
         };
-        let covered = match truncated.truncation.transcript_covers_up_to_seconds {
+        let group = groups.entry(key).or_insert_with(|| Group {
+            reason,
+            slice: truncated.slice_index,
+            range,
+            best_cover: None,
+        });
+        if let Some(cover) = truncated.truncation.transcript_covers_up_to_seconds {
+            group.best_cover = Some(group.best_cover.map_or(cover, |best| best.max(cover)));
+        }
+    }
+
+    // Worst case per distinct window: the whole window minus the best cover any
+    // decode of that window recorded. A window with no cover counts whole.
+    let mut lost_by_window: std::collections::BTreeMap<(i64, i64), f32> =
+        std::collections::BTreeMap::new();
+    for group in groups.values() {
+        let Some((start, end)) = group.range else {
+            continue;
+        };
+        let lost = ((end - start) - group.best_cover.unwrap_or(0.0)).max(0.0);
+        let key = (
+            (start * 1000.0).round() as i64,
+            (end * 1000.0).round() as i64,
+        );
+        lost_by_window
+            .entry(key)
+            .and_modify(|best| *best = best.max(lost))
+            .or_insert(lost);
+    }
+    let lost: f32 = lost_by_window.values().sum();
+    let range_count = lost_by_window.len();
+
+    let mut reasons = Vec::new();
+    if guard > 0 {
+        reasons.push(format!("repeat-guard {guard}"));
+    }
+    if budget > 0 {
+        reasons.push(format!("budget {budget}"));
+    }
+    if no_content > 0 {
+        reasons.push(format!("no-content {no_content}"));
+    }
+    let scope = if range_count > 0 {
+        format!("over {range_count} input range(s)")
+    } else {
+        "with no provable input range".to_string()
+    };
+    let loss = if lost > 0.0 {
+        format!("; up to {lost:.1}s of input was not transcribed")
+    } else {
+        String::new()
+    };
+    let total = transcription.truncated_decodes.len();
+    let mut lines = vec![format!(
+        "warning: transcript is incomplete: {total} truncated decode(s) {scope} ({}){loss}",
+        reasons.join(", ")
+    )];
+
+    for group in groups.values() {
+        let where_ = match (group.range, group.slice) {
+            (Some((start, end)), Some(slice)) => {
+                format!("slice {slice} [{start:.2}s, {end:.2}s)")
+            }
+            (Some((start, end)), None) => format!("this recording [{start:.2}s, {end:.2}s)"),
+            (None, Some(slice)) => format!("slice {slice}"),
+            (None, None) => "this recording".to_string(),
+        };
+        let covered = match group.best_cover {
             Some(seconds) => format!(" The transcript covers it only up to {seconds:.2}s."),
             None => String::new(),
         };
-        let input_range =
-            source_ranges
-                .get(&truncated.slice_index)
-                .map_or_else(String::new, |range| {
-                    format!(
-                        " Affected input in the original recording: [{:.2}s, {:.2}s).",
-                        range.start_seconds, range.end_seconds
-                    )
-                });
-        let cause = match truncated.truncation.reason {
-            openasr_core::DecodeTruncationReason::DegenerateRepeatGuard => {
+        let cause = match group.reason {
+            "degenerate-repeat-guard" => {
                 "the model started repeating itself and decoding was stopped"
             }
-            openasr_core::DecodeTruncationReason::BudgetExhausted => {
+            "budget-exhausted" => {
                 "the decode ran out of its token budget before the model finished"
             }
-            openasr_core::DecodeTruncationReason::StopTokenBeforeContent => {
-                "the model stopped before transcribing anything"
-            }
+            _ => "the model stopped before transcribing anything",
         };
-        eprintln!(
-            "warning: the transcript is incomplete for {where_}: {cause}.{covered}{input_range}"
-        );
+        lines.push(format!(
+            "warning: the transcript is incomplete for {where_}: {cause}.{covered}"
+        ));
     }
+    lines
 }
 
 pub(super) fn write_rendered_output(rendered: &str, output: Option<&Path>) -> Result<()> {
@@ -3487,6 +3589,75 @@ mod tests {
                 || lower.contains("pack")
                 || lower.contains("language"),
             "ja fail-closed error must be observable, got {error}"
+        );
+    }
+
+    #[test]
+    fn truncated_decode_warnings_summarize_and_collapse_repeats() {
+        use openasr_core::api::backend::TranscriptionLongFormMetadata;
+        use openasr_core::{
+            DecodeTruncation, DecodeTruncationReason, Transcription, TruncatedDecode,
+        };
+        let truncation = |reason, cover| DecodeTruncation {
+            reason,
+            transcript_covers_up_to_seconds: cover,
+        };
+        let transcription = Transcription {
+            longform: Some(TranscriptionLongFormMetadata {
+                chunk_count: 3,
+                skipped_silent_chunks: 0,
+                duplicate_merge_count: 0,
+                provenance: vec![
+                    "core.native.decode.truncated:slices=1@12.50s:budget-exhausted:input=[10s,30s);\
+                     2@4.00s:degenerate-repeat-guard:input=[30s,50s);\
+                     2@8.00s:degenerate-repeat-guard:input=[30s,50s)"
+                        .to_string(),
+                ],
+            }),
+            truncated_decodes: vec![
+                TruncatedDecode {
+                    slice_index: Some(1),
+                    truncation: truncation(DecodeTruncationReason::BudgetExhausted, Some(12.5)),
+                },
+                TruncatedDecode {
+                    slice_index: Some(2),
+                    truncation: truncation(
+                        DecodeTruncationReason::DegenerateRepeatGuard,
+                        Some(4.0),
+                    ),
+                },
+                TruncatedDecode {
+                    slice_index: Some(2),
+                    truncation: truncation(
+                        DecodeTruncationReason::DegenerateRepeatGuard,
+                        Some(8.0),
+                    ),
+                },
+            ],
+            ..Default::default()
+        };
+        let lines = truncated_decode_warning_lines(&transcription);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].contains("3 truncated decode(s) over 2 input range(s)"),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains("repeat-guard 2, budget 1"), "{lines:?}");
+        // [10,30) loses 7.5s and [30,50) keeps the best cover (8.0) -> 12.0s.
+        assert!(lines[0].contains("up to 19.5s"), "{lines:?}");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("[30.00s, 50.00s)"))
+                .count(),
+            1,
+            "one detail line per window: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("[30.00s, 50.00s)") && line.contains("up to 8.00s")),
+            "{lines:?}"
         );
     }
 }
