@@ -895,6 +895,7 @@ impl NemotronTranscribePreparedRuntime {
         preflight: &GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
         decoder_span: usize,
+        scratch_arena_t_mel: usize,
     ) -> Result<Self, NemotronTranscribeGgmlExecutorError> {
         let metadata = &preflight.metadata;
         let tokenizer =
@@ -932,10 +933,17 @@ impl NemotronTranscribePreparedRuntime {
                 }
                 _ => None,
             };
+        // The scratch arena is only useful while the encoder keeps its
+        // scheduler working set across slices; with retention off the
+        // per-slice release would drop it again immediately. The CPU lane
+        // keeps its historical allocation behavior untouched.
+        let scratch_arena_t_mel = (backend.is_gpu_class() && nemotron_retain_encode_scratch())
+            .then_some(scratch_arena_t_mel);
         let encoder = NemotronTranscribeEncoderRuntime::new_from_preflight(
             preflight,
             backend,
             host_offload.clone(),
+            scratch_arena_t_mel,
         )?;
         let decoder = NemotronTranscribeDecoderRuntime::new_from_preflight(
             preflight,
@@ -1436,6 +1444,7 @@ impl NemotronTranscribeGgmlExecutor {
         preflight: &GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
         required_span: usize,
+        scratch_arena_t_mel: usize,
     ) -> Result<NemotronTranscribeUnifiedRuntimeActor, NemotronTranscribeGgmlExecutorError> {
         let stable_span = stable_kv_span(required_span);
         let key = NemotronTranscribeUnifiedRuntimeCacheKey {
@@ -1446,15 +1455,24 @@ impl NemotronTranscribeGgmlExecutor {
         let quote_preflight = preflight.clone();
         self.unified_runtimes.checkout_or_try_build_with(
             key,
-            move || Ok((0, (quote_preflight, stable_span, backend))),
-            move |(preflight, decoder_span, backend)| {
-                NemotronTranscribePreparedRuntime::build(&preflight, backend, decoder_span).map(
-                    |prepared| {
-                        SystemMemoryOwner::without_allocation(NemotronTranscribeUnifiedRuntime {
-                            prepared,
-                        })
-                    },
+            move || {
+                Ok((
+                    0,
+                    (quote_preflight, stable_span, backend, scratch_arena_t_mel),
+                ))
+            },
+            move |(preflight, decoder_span, backend, scratch_arena_t_mel)| {
+                NemotronTranscribePreparedRuntime::build(
+                    &preflight,
+                    backend,
+                    decoder_span,
+                    scratch_arena_t_mel,
                 )
+                .map(|prepared| {
+                    SystemMemoryOwner::without_allocation(NemotronTranscribeUnifiedRuntime {
+                        prepared,
+                    })
+                })
             },
             Self::map_unified_actor_error,
         )
@@ -1530,7 +1548,7 @@ impl NemotronTranscribeGgmlExecutor {
         let diar_mel = pad_mel(&features, frames, t_padded);
 
         // --- resident unified runtime (lane-keyed, reused across requests) ---
-        let actor = self.checkout_unified_runtime(preflight, backend, required_span)?;
+        let actor = self.checkout_unified_runtime(preflight, backend, required_span, t_padded)?;
         let control = Arc::clone(&request.execution_context.control);
         let decode_work_progress = request
             .execution_context

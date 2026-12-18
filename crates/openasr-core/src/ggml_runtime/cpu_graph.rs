@@ -1837,6 +1837,20 @@ pub enum GgmlCpuGraphError {
         operation: &'static str,
         reason: String,
     },
+    #[error(
+        "scheduler compute-scratch arena is too small for this graph: measured={measured_bytes} arena={arena_bytes}"
+    )]
+    SchedulerArenaExceeded {
+        measured_bytes: u64,
+        arena_bytes: u64,
+    },
+    #[error(
+        "scheduler compute-scratch arena grew outside its broker lease: expected={expected:?} actual={actual:?}"
+    )]
+    SchedulerArenaGrew {
+        expected: Vec<(usize, usize)>,
+        actual: Vec<(usize, usize)>,
+    },
     #[error("ggml cpu graph only supports add in this version, got {operation:?}")]
     UnsupportedOperation { operation: GgmlCpuBinaryOp },
     #[error("ggml cpu graph input tensors are unsupported: {reason}")]
@@ -4058,6 +4072,39 @@ impl GgmlCpuGraphRunner {
             ),
         );
         Ok(())
+    }
+
+    /// Opt this scheduler into the one-time compute-scratch arena.
+    ///
+    /// The next committed scheduler admission becomes the arena (one broker
+    /// admission), and every later graph is bound into the same native
+    /// buffers while its measurement fits. This is only meaningful for a
+    /// runner whose family keeps its working set resident across graphs; a
+    /// runner that releases its scheduler between graphs drops the arena with
+    /// it and must call this again to re-establish one.
+    ///
+    /// The arena never removes the per-graph measurement: it is what proves a
+    /// graph fits before it is bound, so the gallocr can never grow a
+    /// retained buffer in place outside the broker lease.
+    pub(crate) fn enable_scheduler_arena(&mut self) {
+        let Some(scheduler) = self.scheduler.as_ref() else {
+            return;
+        };
+        let mut arena = scheduler.memory_owner.scheduler_arena.borrow_mut();
+        if matches!(*arena, GgmlSchedulerArenaState::Disabled) {
+            *arena = GgmlSchedulerArenaState::Pending;
+        }
+    }
+
+    /// Whether this runner's scheduler currently holds a committed arena that
+    /// later graphs can be bound into without another admission.
+    pub(crate) fn scheduler_arena_established(&self) -> bool {
+        self.scheduler.as_ref().is_some_and(|scheduler| {
+            matches!(
+                *scheduler.memory_owner.scheduler_arena.borrow(),
+                GgmlSchedulerArenaState::Established(_)
+            )
+        })
     }
 
     pub(crate) fn start_static_tensor_arena(
@@ -8333,6 +8380,39 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             ));
         }
 
+        // Compute-scratch arena (see `GgmlSchedulerArena`). The scheduler's
+        // gallocr is shared by every graph of a retaining runtime and only
+        // ever grows, so a graph is bound into it only when this graph's own
+        // measurement is covered by the arena's single admission. The
+        // measurement is a node-byte upper bound for a multi-backend
+        // scheduler, conservative in the safe direction: a graph it rejects
+        // is admitted by the ordinary path after the family releases the
+        // arena (never by growing it in place).
+        let arena_state = memory_owner.scheduler_arena.clone();
+        let established_arena = match &*arena_state.borrow() {
+            GgmlSchedulerArenaState::Established(arena) => Some(arena.clone()),
+            GgmlSchedulerArenaState::Pending | GgmlSchedulerArenaState::Disabled => None,
+        };
+        let measured_arena_bytes = batches.iter().flat_map(|(_, requests)| requests).try_fold(
+            0_u64,
+            |total, request| {
+                total.checked_add(request.requested_bytes).ok_or_else(|| {
+                    memory_admission_failure(
+                        "scheduler-plan/describe",
+                        "scheduler request byte count overflowed u64",
+                    )
+                })
+            },
+        )?;
+        if let Some(arena) = &established_arena
+            && measured_arena_bytes > arena.measured_bytes
+        {
+            return Err(GgmlCpuGraphError::SchedulerArenaExceeded {
+                measured_bytes: measured_arena_bytes,
+                arena_bytes: arena.measured_bytes,
+            });
+        }
+
         let Some(broker) =
             crate::models::native_execution_services::current_native_execution_memory_broker()
         else {
@@ -8684,6 +8764,44 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                 "scheduler-private/sibling-rebase",
                 source.to_string(),
             ));
+        }
+        // The arena's native buffers are final for this bind. The first
+        // admission records them; every later bind must leave them
+        // untouched. A change means the gallocr reallocated in place, which
+        // happens outside the broker lease: poison the scheduler rather than
+        // keep accounting that no longer matches native memory.
+        let observed_buffer_bytes: Vec<(usize, usize)> = memory_owner
+            .backend_private_leases
+            .keys()
+            .map(|address| {
+                let size = unsafe {
+                    ffi::ggml_backend_sched_get_buffer_size(
+                        scheduler.as_ptr(),
+                        *address as ffi::GgmlBackendRaw,
+                    )
+                };
+                (*address, size)
+            })
+            .collect();
+        let arena_snapshot = arena_state.borrow().clone();
+        match arena_snapshot {
+            GgmlSchedulerArenaState::Established(arena) => {
+                if arena.backend_buffer_bytes != observed_buffer_bytes {
+                    self.poison_scheduler_after_allocation_commit();
+                    return Err(GgmlCpuGraphError::SchedulerArenaGrew {
+                        expected: arena.backend_buffer_bytes,
+                        actual: observed_buffer_bytes,
+                    });
+                }
+            }
+            GgmlSchedulerArenaState::Pending => {
+                *arena_state.borrow_mut() =
+                    GgmlSchedulerArenaState::Established(GgmlSchedulerArena {
+                        measured_bytes: measured_arena_bytes,
+                        backend_buffer_bytes: observed_buffer_bytes,
+                    });
+            }
+            GgmlSchedulerArenaState::Disabled => {}
         }
         memory_owner
             .active_graph_address
@@ -11569,6 +11687,41 @@ struct GgmlBackendSchedulerLifetime {
 
 type GgmlBackendPrivateLeaseOwner = Rc<RefCell<Vec<NativeBackendPrivateMemoryLease>>>;
 
+/// One-time compute-scratch arena for a scheduler-backed runtime.
+///
+/// The scheduler's own gallocr is the arena: once reserved it only ever grows,
+/// and this state records what the single committed admission reserved so
+/// later graphs can be bound into it without another broker admission.
+/// `measured_bytes` is the throwaway-gallocr measurement the admission was
+/// quoted from (exact for a single backend, a node-byte upper bound for a
+/// multi-backend scheduler), and `backend_buffer_bytes` is each participating
+/// backend's gallocr chunk size immediately after that admission, in
+/// `backend_private_leases` key order.
+///
+/// A later graph is bound into the arena only while its own measurement fits
+/// `measured_bytes`; after every bind the per-backend sizes are re-checked, so
+/// a silent gallocr growth can never leave the broker lease under-counting
+/// native memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GgmlSchedulerArena {
+    measured_bytes: u64,
+    backend_buffer_bytes: Vec<(usize, usize)>,
+}
+
+/// Enablement of the compute-scratch arena on one scheduler.
+///
+/// `Pending` is set by a family before its first admission and becomes
+/// `Established` when that admission commits. `Disabled` (the default) keeps
+/// the historical per-graph behavior: every admission is quoted and reserved
+/// on its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum GgmlSchedulerArenaState {
+    #[default]
+    Disabled,
+    Pending,
+    Established(GgmlSchedulerArena),
+}
+
 /// Shared Rust-side ownership for native allocations retained by a scheduler
 /// or by any backend participating in one scheduler plan. Builders only clone
 /// the Arcs; the scheduler/backend guards remain the actual lifetime owners.
@@ -11577,6 +11730,10 @@ struct GgmlSchedulerMemoryOwner {
     backend_private_leases: BTreeMap<usize, GgmlBackendPrivateLeaseOwner>,
     scheduler_private_leases: Rc<RefCell<Vec<NativeBackendPrivateMemoryLease>>>,
     scheduler_leases: Arc<Mutex<Vec<NativeOwnerAttachedMemoryLease>>>,
+    /// Opt-in compute-scratch arena (see [`GgmlSchedulerArena`]). Shared with
+    /// builders so an admission can record the arena and every later bind can
+    /// check itself against it.
+    scheduler_arena: Rc<RefCell<GgmlSchedulerArenaState>>,
     /// Process-local cgraph address whose tensor bindings currently belong to
     /// this scheduler's single graph allocation. Scheduler use is thread-bound,
     /// so `Rc<Cell<_>>` preserves that ownership contract without pretending
@@ -13133,6 +13290,7 @@ impl GgmlBackendSchedulerGuard {
                     backend_private_leases,
                     scheduler_private_leases: Rc::new(RefCell::new(Vec::new())),
                     scheduler_leases: Arc::new(Mutex::new(Vec::new())),
+                    scheduler_arena: Rc::new(RefCell::new(GgmlSchedulerArenaState::Disabled)),
                     active_graph_address: Rc::new(Cell::new(None)),
                     poisoned: Arc::new(AtomicBool::new(false)),
                 };
@@ -19187,6 +19345,88 @@ mod tests {
             .compute_add_f32(&[1.0, 2.5, -3.0], &[4.0, -0.5, 7.0])
             .expect("scheduler tiny add graph should compute");
         assert_eq!(output, vec![5.0, 2.0, 4.0]);
+    }
+
+    /// Builds and runs a squared-vector graph of `len` elements. A different
+    /// `len` is a different graph shape sharing the scheduler's arena.
+    ///
+    /// The graph is prepared before compute: that is the scheduler allocation
+    /// path (the encoder's arena probe uses it too), while a bare compute would
+    /// first bind every tensor through a direct backend buffer and leave the
+    /// scheduler nothing to measure.
+    fn compute_squared_graph(runner: &mut GgmlCpuGraphRunner, len: usize) -> Vec<f32> {
+        let mut graph = runner.start_graph();
+        let input = graph
+            .new_tensor_1d_f32(len, "arena_input")
+            .expect("arena input tensor");
+        graph.set_input(input).expect("input flag");
+        let output = graph.mul(input, input).expect("squared graph");
+        graph.set_output(output).expect("output flag");
+        graph
+            .prepare_outputs_for_upload(&[output])
+            .expect("arena graph admission");
+        let values = vec![2.0_f32; len];
+        graph
+            .set_f32_slice(input, &values, "arena_input")
+            .expect("input upload");
+        graph
+            .compute_output_f32(output, len)
+            .expect("arena graph should compute")
+    }
+
+    #[test]
+    fn scheduler_arena_spans_shape_changes_without_readmission() {
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let broker = std::sync::Arc::clone(services.memory_broker());
+        let _scope =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        let domain = crate::device::execution_memory::MemoryDomainKey::SystemMemory;
+
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.use_scheduler = true;
+        let mut runner =
+            GgmlCpuGraphRunner::new(config).expect("scheduler cpu graph runner should initialize");
+        runner.enable_scheduler_arena();
+        assert!(!runner.scheduler_arena_established());
+
+        // The first admission establishes the arena.
+        assert_eq!(compute_squared_graph(&mut runner, 64), vec![4.0; 64]);
+        assert!(runner.scheduler_arena_established());
+        let admitted = broker.usage(&domain).committed_bytes;
+
+        // A different shape binds into the same arena: one admission total.
+        assert_eq!(compute_squared_graph(&mut runner, 32), vec![4.0; 32]);
+        assert_eq!(broker.usage(&domain).committed_bytes, admitted);
+    }
+
+    #[test]
+    fn scheduler_arena_rejects_a_graph_larger_than_its_admission() {
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _scope =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.use_scheduler = true;
+        let mut runner =
+            GgmlCpuGraphRunner::new(config).expect("scheduler cpu graph runner should initialize");
+        runner.enable_scheduler_arena();
+        assert_eq!(compute_squared_graph(&mut runner, 16), vec![4.0; 16]);
+        assert!(runner.scheduler_arena_established());
+
+        let mut graph = runner.start_graph();
+        let input = graph
+            .new_tensor_1d_f32(4096, "arena_big_input")
+            .expect("big input tensor");
+        graph.set_input(input).expect("input flag");
+        let output = graph.mul(input, input).expect("squared graph");
+        graph.set_output(output).expect("output flag");
+        let error = graph
+            .prepare_outputs_for_upload(&[output])
+            .expect_err("a graph larger than the arena must fail closed");
+        assert!(matches!(
+            error,
+            GgmlCpuGraphError::SchedulerArenaExceeded { .. }
+        ));
     }
 
     #[test]
