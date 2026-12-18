@@ -225,22 +225,32 @@ fn nemotron_clean_stop_recovery_enabled() -> bool {
 }
 
 /// Whether the per-slice encoder scratch release is skipped so the scheduler
-/// working set stays resident across slices. Default off (release, the
-/// historical behavior).
+/// working set stays resident across slices. Default on.
 ///
-/// This is the seam investigation's Design C probe. Keeping the set resident
-/// removes most per-seam re-admissions (mikan: 41 -> 32 fresh admits; the
-/// rest are CTC-head sets and short-slice shape changes), but it does NOT
-/// lower the device-wide peak: the retained set then coexists with the next
-/// slice's decoder prefill, so the peak merely moves from the first admission
-/// to the seams (measured on gfx1030 with `ad_q2_0_m` at a 20 s slice:
-/// attributable peak 13.96 GiB base vs 14.00 GiB retained, wall unchanged
-/// within host noise, zero retries both). It stays opt-in until a residency
-/// re-price can spend the freed churn for something the peak does not pay
-/// for. The runtime stays droppable: an evicted actor frees the retained set
-/// with its runner.
+/// ggml's gallocr hands its buffers to the next graph when that graph fits
+/// the reserved high-water, so a same-shaped next slice costs zero admissions
+/// instead of a fresh ~2.86 GiB GRAPH_PRIVATE set at every seam (mikan:
+/// 41 -> 32 fresh admits, warriors 39 -> 30, ali 133 -> 84; the remainder is
+/// the CTC head's own sets and the shape changes on short slices). This does
+/// NOT lower the device-wide peak: the retained set coexists with the next
+/// slice's decoder prefill, so the peak moves from the first admission to
+/// the seams (measured on gfx1030 with `ad_q2_0_m` at 20 s slices across
+/// mikan/warriors/ali/claire/claire-uvr: attributable peak a wash, zero
+/// retries and fallbacks everywhere, byte-identical transcripts). It is kept
+/// because the repeated admission churn is gone at no measured cost.
+/// `OPENASR_NEMOTRON_NO_RETAIN_ENCODE_SCRATCH=1` restores the per-slice
+/// release (the pre-2026-12-18 behavior). The runtime stays droppable: an
+/// evicted actor frees the retained set with its runner.
 fn nemotron_retain_encode_scratch() -> bool {
-    crate::ggml_runtime::env_var_truthy("OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH")
+    crate::ggml_runtime::env_toggle_with_raw(
+        std::env::var("OPENASR_NEMOTRON_NO_RETAIN_ENCODE_SCRATCH")
+            .ok()
+            .as_deref(),
+        std::env::var("OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH")
+            .ok()
+            .as_deref(),
+        true,
+    )
 }
 
 /// P1 #7: how much audible audio past the last placed word a clean stop must
@@ -1544,11 +1554,11 @@ impl NemotronTranscribeGgmlExecutor {
 
                 // --- PE encoder ---
                 let encoder_output = prepared.encoder.encode(&diar_mel, &asr_mel, t_padded)?;
-                // Design C probe (OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH=1):
-                // keep the encoder's scheduler working set resident so the next
-                // slice's identically bucketed graph reuses it instead of
-                // freeing and re-admitting at every seam. Off by default: the
-                // historical release is what keeps the plateau at ~11.5 GiB.
+                // Keep the encoder's scheduler working set resident so the
+                // next same-shaped slice reuses it instead of freeing and
+                // re-admitting at every seam. Default on; the off switch
+                // (OPENASR_NEMOTRON_NO_RETAIN_ENCODE_SCRATCH=1) restores the
+                // historical per-slice release.
                 if !nemotron_retain_encode_scratch() {
                     prepared.encoder.release_transient_compute_memory()?;
                 }
@@ -3037,20 +3047,36 @@ mod tests {
 
     use super::*;
 
-    /// The retain probe defaults off (historical per-slice release) and is
-    /// opt-in through the documented environment switch.
+    /// Retention is the default; either documented switch can turn it off and
+    /// the disable switch wins over the enable one.
     #[test]
-    fn retain_encode_scratch_is_opt_in() {
+    fn retain_encode_scratch_defaults_on_with_off_switches() {
+        let vars = [
+            "OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH",
+            "OPENASR_NEMOTRON_NO_RETAIN_ENCODE_SCRATCH",
+        ];
+        crate::test_process_env::with_test_process_env(vars.map(|name| (name, None)), || {
+            assert!(nemotron_retain_encode_scratch())
+        });
         crate::test_process_env::with_test_process_env(
-            [("OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH", None)],
+            [(
+                "OPENASR_NEMOTRON_NO_RETAIN_ENCODE_SCRATCH",
+                Some("1".into()),
+            )],
             || assert!(!nemotron_retain_encode_scratch()),
         );
         crate::test_process_env::with_test_process_env(
-            [("OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH", Some("1".into()))],
-            || assert!(nemotron_retain_encode_scratch()),
+            [("OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH", Some("0".into()))],
+            || assert!(!nemotron_retain_encode_scratch()),
         );
         crate::test_process_env::with_test_process_env(
-            [("OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH", Some("0".into()))],
+            [
+                (
+                    "OPENASR_NEMOTRON_NO_RETAIN_ENCODE_SCRATCH",
+                    Some("1".into()),
+                ),
+                ("OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH", Some("1".into())),
+            ],
             || assert!(!nemotron_retain_encode_scratch()),
         );
     }
