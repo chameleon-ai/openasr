@@ -525,6 +525,10 @@ unsafe extern "C" {
         sched: GgmlBackendSchedRaw,
         graph: GgmlCgraphRaw,
     ) -> bool;
+    pub(crate) fn ggml_backend_sched_get_buffer_size(
+        sched: GgmlBackendSchedRaw,
+        backend: GgmlBackendRaw,
+    ) -> usize;
     pub(crate) fn ggml_backend_sched_get_tensor_backend(
         sched: GgmlBackendSchedRaw,
         node: GgmlTensorRaw,

@@ -501,11 +501,46 @@ pub(crate) struct NemotronTranscribeEncoderOutput {
     pub speaker_probs10: Vec<f32>,
 }
 
+/// What to do with the scheduler working set before building the next encoder
+/// graph, given the shape the retained set was sized for.
+///
+/// ggml's gallocr hands its buffers to the next graph when the new graph fits
+/// inside the reserved high-water; that is the zero-admission seam. A graph
+/// with a *different* shape may still fit, but its exact size is unknown until
+/// the scheduler measures it, and letting the gallocr grow a retained buffer
+/// in place would mutate native memory outside the broker lease. So only an
+/// identical shape is reused; anything else frees the set first (which is
+/// exactly the pre-existing per-slice behavior) and admits fresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkingSetDisposition {
+    /// Shape matches the retained set: keep it and reuse its buffers.
+    Reuse,
+    /// A retained set exists for another shape: release it before admitting.
+    ReleaseThenAdmit,
+    /// Nothing retained: ordinary admission.
+    AdmitFresh,
+}
+
+fn working_set_disposition(retained: Option<usize>, frames: usize) -> WorkingSetDisposition {
+    match retained {
+        Some(retained) if retained == frames => WorkingSetDisposition::Reuse,
+        Some(_) => WorkingSetDisposition::ReleaseThenAdmit,
+        None => WorkingSetDisposition::AdmitFresh,
+    }
+}
+
 /// PE encoder runtime: a resident runner + loaded weight context. The graph
 /// is rebuilt per request (shape depends on `T'`); weights stay bound.
 pub(crate) struct NemotronTranscribeEncoderRuntime {
     runner: GgmlCpuGraphRunner,
     loaded: GgmlLoadedWeightContext,
+    /// `T'` (padded mel frames) of the scheduler working set still resident
+    /// after the last encode, or `None` when it was released. A retained set
+    /// is only reused for an identical graph shape: ggml's gallocr hands the
+    /// same buffers to the next graph, so no admission happens, while a
+    /// different shape must free the old set first or the two would coexist
+    /// (and the broker lease would under-count the native growth).
+    retained_graph_frames: Option<usize>,
 }
 
 impl NemotronTranscribeEncoderRuntime {
@@ -526,7 +561,11 @@ impl NemotronTranscribeEncoderRuntime {
         let loaded = runner
             .load_gguf_weight_context_from_preflight(preflight)
             .map_err(ggml_err("load_gguf_weight_context"))?;
-        Ok(Self { runner, loaded })
+        Ok(Self {
+            runner,
+            loaded,
+            retained_graph_frames: None,
+        })
     }
 
     fn build_rope_transformer_graph<'a>(
@@ -592,6 +631,14 @@ impl NemotronTranscribeEncoderRuntime {
         }
         let weights = build_encoder_weights(&self.loaded)?;
         let positions_values = rope_positions(t_out);
+
+        // Free a retained set that was sized for another shape before the new
+        // graph is admitted (see `WorkingSetDisposition`).
+        if working_set_disposition(self.retained_graph_frames, t_padded)
+            == WorkingSetDisposition::ReleaseThenAdmit
+        {
+            self.release_transient_compute_memory()?;
+        }
 
         let mut graph = self.runner.start_graph();
         let asr_mel_t = graph
@@ -783,6 +830,11 @@ impl NemotronTranscribeEncoderRuntime {
         let outputs = graph
             .compute_outputs_f32(&taps)
             .map_err(ggml_err("compute"))?;
+        // The scheduler working set is now sized for this shape; record it so
+        // a same-shaped next graph reuses it instead of re-admitting. The
+        // caller decides whether to actually keep it resident by calling
+        // `release_transient_compute_memory` (which clears this marker).
+        self.retained_graph_frames = Some(t_padded);
         let mut outputs = outputs;
         let projections = outputs.remove(0);
         let speaker_probs = outputs.remove(0);
@@ -800,6 +852,10 @@ impl NemotronTranscribeEncoderRuntime {
     pub(crate) fn release_transient_compute_memory(
         &mut self,
     ) -> Result<(), NemotronTranscribeEncoderError> {
+        // Clear the marker first: even a failed native release leaves the
+        // retained set in an unknown state, and a later encode must not treat
+        // it as reusable.
+        self.retained_graph_frames = None;
         self.runner
             .release_transient_scheduler_working_set()
             .map_err(ggml_err("release_transient_scheduler_working_set"))
@@ -813,6 +869,29 @@ mod tests {
 
     fn runner() -> GgmlCpuGraphRunner {
         GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).expect("graph runner")
+    }
+
+    /// The retained working set is reused only for the exact shape it was
+    /// sized for; any other shape releases it first so the gallocr can never
+    /// grow a retained buffer in place outside the broker lease.
+    #[test]
+    fn working_set_is_reused_only_for_the_retained_shape() {
+        assert_eq!(
+            working_set_disposition(None, 2008),
+            WorkingSetDisposition::AdmitFresh
+        );
+        assert_eq!(
+            working_set_disposition(Some(2008), 2008),
+            WorkingSetDisposition::Reuse
+        );
+        assert_eq!(
+            working_set_disposition(Some(2008), 1600),
+            WorkingSetDisposition::ReleaseThenAdmit
+        );
+        assert_eq!(
+            working_set_disposition(Some(1600), 2008),
+            WorkingSetDisposition::ReleaseThenAdmit
+        );
     }
 
     /// The k/v path casts to F16 before the permute/cont so all three tensors

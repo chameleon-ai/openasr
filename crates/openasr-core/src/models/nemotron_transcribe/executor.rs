@@ -224,6 +224,25 @@ fn nemotron_clean_stop_recovery_enabled() -> bool {
     !crate::ggml_runtime::env_var_truthy("OPENASR_NEMOTRON_NO_CLEAN_STOP_RECOVERY")
 }
 
+/// Whether the per-slice encoder scratch release is skipped so the scheduler
+/// working set stays resident across slices. Default off (release, the
+/// historical behavior).
+///
+/// This is the seam investigation's Design C probe. Keeping the set resident
+/// removes most per-seam re-admissions (mikan: 41 -> 32 fresh admits; the
+/// rest are CTC-head sets and short-slice shape changes), but it does NOT
+/// lower the device-wide peak: the retained set then coexists with the next
+/// slice's decoder prefill, so the peak merely moves from the first admission
+/// to the seams (measured on gfx1030 with `ad_q2_0_m` at a 20 s slice:
+/// attributable peak 13.96 GiB base vs 14.00 GiB retained, wall unchanged
+/// within host noise, zero retries both). It stays opt-in until a residency
+/// re-price can spend the freed churn for something the peak does not pay
+/// for. The runtime stays droppable: an evicted actor frees the retained set
+/// with its runner.
+fn nemotron_retain_encode_scratch() -> bool {
+    crate::ggml_runtime::env_var_truthy("OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH")
+}
+
 /// P1 #7: how much audible audio past the last placed word a clean stop must
 /// leave before its early-tail rescue re-decodes it (flip's measured tail is
 /// 5.15 s; the bar keeps the late-stop jitter of a normal ending -- a placed
@@ -1525,7 +1544,14 @@ impl NemotronTranscribeGgmlExecutor {
 
                 // --- PE encoder ---
                 let encoder_output = prepared.encoder.encode(&diar_mel, &asr_mel, t_padded)?;
-                prepared.encoder.release_transient_compute_memory()?;
+                // Design C probe (OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH=1):
+                // keep the encoder's scheduler working set resident so the next
+                // slice's identically bucketed graph reuses it instead of
+                // freeing and re-admitting at every seam. Off by default: the
+                // historical release is what keeps the plateau at ~11.5 GiB.
+                if !nemotron_retain_encode_scratch() {
+                    prepared.encoder.release_transient_compute_memory()?;
+                }
 
                 // P1 #8: Sortformer under-reads singing, so a loud sung slice
                 // can fail BOTH halves of the speaker-probability gates: the
@@ -3010,6 +3036,24 @@ mod tests {
     };
 
     use super::*;
+
+    /// The retain probe defaults off (historical per-slice release) and is
+    /// opt-in through the documented environment switch.
+    #[test]
+    fn retain_encode_scratch_is_opt_in() {
+        crate::test_process_env::with_test_process_env(
+            [("OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH", None)],
+            || assert!(!nemotron_retain_encode_scratch()),
+        );
+        crate::test_process_env::with_test_process_env(
+            [("OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH", Some("1".into()))],
+            || assert!(nemotron_retain_encode_scratch()),
+        );
+        crate::test_process_env::with_test_process_env(
+            [("OPENASR_NEMOTRON_RETAIN_ENCODE_SCRATCH", Some("0".into()))],
+            || assert!(!nemotron_retain_encode_scratch()),
+        );
+    }
 
     #[test]
     fn short_clip_spans_share_one_resident_runtime_bucket() {

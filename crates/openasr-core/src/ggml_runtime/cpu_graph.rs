@@ -3992,6 +3992,22 @@ impl GgmlCpuGraphRunner {
         )?;
         let released_owner = current.memory_owner.clone();
         let released_private_leases = released_owner.private_leases();
+        // OPENASR_TIMING=1 attribution: the native high-water this release
+        // returns, per backend, captured before the scheduler is destroyed.
+        for backend in released_owner.backend_private_leases.keys() {
+            let high_water = unsafe {
+                ffi::ggml_backend_sched_get_buffer_size(
+                    current.raw.as_ptr(),
+                    *backend as ffi::GgmlBackendRaw,
+                )
+            };
+            crate::stage_timing::log_detail_event(
+                "ggml_runtime",
+                format_args!(
+                    "stage=scheduler_release_high_water backend=0x{backend:x} buffer_bytes={high_water}"
+                ),
+            );
+        }
         let mut previous = self
             .scheduler
             .replace(replacement)
@@ -4030,6 +4046,17 @@ impl GgmlCpuGraphRunner {
         // live runners sharing a cached backend keep their own conservative
         // high-water accounting.
         released_owner.detach_private_leases(&released_private_leases);
+        // OPENASR_TIMING=1 attribution: what one seam release actually returns.
+        // The seam investigation needs the released class sizes next to the
+        // admission line to see whether the spike is freed and re-admitted
+        // (churn) or retained (persistent working set).
+        crate::stage_timing::log_detail_event(
+            "ggml_runtime",
+            format_args!(
+                "stage=scheduler_release private_leases={}",
+                released_private_leases.len(),
+            ),
+        );
         Ok(())
     }
 
@@ -8345,6 +8372,30 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             ffi::GGML_BACKEND_MEMORY_REQUEST_GRAPH_PRIVATE,
         );
         let engine_batches = filter_scheduler_engine_request_batches(&batches);
+        // OPENASR_TIMING=1 attribution: decompose one graph admission into the
+        // two ownership classes the broker quotes separately. GRAPH_PRIVATE is
+        // the scheduler's gallocr high-water (encoder/decoder/CTC scratch); the
+        // BUFFER/TRANSFER batches are scheduler-owned staging. This is the
+        // measurement the seam-spike investigation reads: which class produces
+        // the quantized 12.5/13.3/13.7/13.8/14.5 GiB ceilings.
+        crate::stage_timing::log_detail_event(
+            "ggml_runtime",
+            format_args!(
+                "stage=scheduler_admit private_requests={} private_bytes={} engine_requests={} engine_bytes={}",
+                private_batches.iter().map(|(_, r)| r.len()).sum::<usize>(),
+                private_batches
+                    .iter()
+                    .flat_map(|(_, r)| r)
+                    .map(|request| request.requested_bytes)
+                    .sum::<u64>(),
+                engine_batches.iter().map(|(_, r)| r.len()).sum::<usize>(),
+                engine_batches
+                    .iter()
+                    .flat_map(|(_, r)| r)
+                    .map(|request| request.requested_bytes)
+                    .sum::<u64>(),
+            ),
+        );
         let mut private_owners = Vec::with_capacity(private_batches.len());
         for (backend, _) in &private_batches {
             let owner = memory_owner
@@ -8388,6 +8439,17 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                 }
             }
         }
+        crate::stage_timing::log_detail_event(
+            "ggml_runtime",
+            format_args!(
+                "stage=scheduler_admit decision={}",
+                if reuse_backend_private {
+                    "reuse_backend_private"
+                } else {
+                    "fresh_private_admit"
+                }
+            ),
+        );
         let mut partition_kinds = Vec::new();
         let mut partition_plans = Vec::new();
         if !private_batches.is_empty() && !reuse_backend_private {
@@ -8628,6 +8690,24 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             .set(Some(graph.as_ptr() as usize));
         if let Some(lifetime) = &mut self.scheduler_graph_lifetime {
             lifetime.graph = Some(graph);
+        }
+        // OPENASR_TIMING=1 attribution: retained gallocr high-water per
+        // scheduler backend after this admission. A flat value across graphs
+        // proves the working set is being reused; a growing one is a
+        // re-reservation. The broker quote is a single-backend upper bound,
+        // so the per-backend native sizes are what show where it splits.
+        // `ggml_gallocr_get_buffer_size` reports 0 for a buffer type shared by
+        // an earlier backend index, so the address is printed with the size.
+        for backend in &scheduler_backends {
+            let high_water =
+                unsafe { ffi::ggml_backend_sched_get_buffer_size(scheduler.as_ptr(), *backend) };
+            crate::stage_timing::log_detail_event(
+                "ggml_runtime",
+                format_args!(
+                    "stage=scheduler_high_water backend=0x{:x} buffer_bytes={high_water}",
+                    *backend as usize
+                ),
+            );
         }
         if let Some(lifecycle) = self.lifecycle.as_mut() {
             lifecycle.prepared();
