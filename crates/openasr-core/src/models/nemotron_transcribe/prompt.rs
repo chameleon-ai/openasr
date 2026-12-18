@@ -270,8 +270,7 @@ pub(crate) fn build_prompt_plan(
 /// `max(24, ceil(rate * seconds) + 24)`, clamped at the API ceiling). The rate
 /// is env-overridable for experiments (see `output_tokens_per_second`).
 pub(crate) fn output_budget_for_seconds(seconds: f32) -> usize {
-    let budget =
-        (seconds * output_tokens_per_second()).ceil() + 24.0;
+    let budget = (seconds * output_tokens_per_second()).ceil() + 24.0;
     (budget as usize).clamp(
         NEMOTRON_TRANSCRIBE_MIN_OUTPUT_TOKENS,
         NEMOTRON_TRANSCRIBE_MAX_OUTPUT_TOKENS,
@@ -391,7 +390,10 @@ mod tests {
     #[test]
     fn output_token_rate_env_override_rescales_the_budget() {
         crate::test_process_env::with_test_process_env(
-            [("OPENASR_NEMOTRON_OUTPUT_TOKENS_PER_SECOND", Some("10".into()))],
+            [(
+                "OPENASR_NEMOTRON_OUTPUT_TOKENS_PER_SECOND",
+                Some("10".into()),
+            )],
             || {
                 // 20 s at 10 tok/s: ceil(200) + 24 = 224 (the served 6.0 rule
                 // would give 144).
@@ -400,7 +402,10 @@ mod tests {
         );
         for bad in ["", "abc", "0", "-3", "nan"] {
             crate::test_process_env::with_test_process_env(
-                [("OPENASR_NEMOTRON_OUTPUT_TOKENS_PER_SECOND", Some(bad.into()))],
+                [(
+                    "OPENASR_NEMOTRON_OUTPUT_TOKENS_PER_SECOND",
+                    Some(bad.into()),
+                )],
                 || {
                     assert_eq!(
                         output_budget_for_seconds(20.0),

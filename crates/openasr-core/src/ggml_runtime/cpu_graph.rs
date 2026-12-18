@@ -4008,17 +4008,24 @@ impl GgmlCpuGraphRunner {
         let released_private_leases = released_owner.private_leases();
         // OPENASR_TIMING=1 attribution: the native high-water this release
         // returns, per backend, captured before the scheduler is destroyed.
-        for backend in released_owner.backend_private_leases.keys() {
-            let high_water = unsafe {
-                ffi::ggml_backend_sched_get_buffer_size(
-                    current.raw.as_ptr(),
-                    *backend as ffi::GgmlBackendRaw,
-                )
-            };
+        // Backends are logged in creation order with their gallocr buffer
+        // index (the lease map is pointer-keyed; see
+        // `GgmlSchedulerMemoryOwner::backend_creation_order`), because
+        // `ggml_gallocr_get_buffer_size` reports 0 for a buffer type shared
+        // by an earlier index.
+        for (index, backend) in released_owner
+            .backend_handles_in_creation_order()
+            .iter()
+            .enumerate()
+        {
+            let high_water =
+                unsafe { ffi::ggml_backend_sched_get_buffer_size(current.raw.as_ptr(), *backend) };
             crate::stage_timing::log_detail_event(
                 "ggml_runtime",
                 format_args!(
-                    "stage=scheduler_release_high_water backend=0x{backend:x} buffer_bytes={high_water}"
+                    "stage=scheduler_release_high_water index={index} provider={} backend=0x{:x} buffer_bytes={high_water}",
+                    backend_name_raw(*backend),
+                    *backend as usize
                 ),
             );
         }
@@ -8336,15 +8343,13 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         {
             detach_scheduler_graph_bindings(previous);
         }
-        // Rebuild the scheduler's backend set in creation order so the
-        // measurement maps buffer index -> backend.
-        // Rebuild the scheduler's backend set from the memory owner's lease
-        // keys, in the same order build_graph_scheduler pushed them.
-        let scheduler_backends: Vec<ffi::GgmlBackendRaw> = memory_owner
-            .backend_private_leases
-            .keys()
-            .map(|addr| *addr as ffi::GgmlBackendRaw)
-            .collect();
+        // The scheduler's backend set in creation order (the order the
+        // backends were pushed into `ggml_backend_sched_new`). This is the
+        // order ggml's gallocr assigns buffer types, so index `i` maps 1:1
+        // onto `ggml_gallocr_get_buffer_size(i)` and onto the per-backend
+        // broker quote. The lease map is pointer-keyed and iterates in
+        // pointer order, which is unrelated to that index.
+        let scheduler_backends = memory_owner.backend_handles_in_creation_order();
 
         let plan = match unsafe {
             SchedulerMemoryPlan::create(scheduler.as_ptr(), graph.as_ptr(), &scheduler_backends)
@@ -8770,17 +8775,15 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         // untouched. A change means the gallocr reallocated in place, which
         // happens outside the broker lease: poison the scheduler rather than
         // keep accounting that no longer matches native memory.
+        // Creation order, not lease-map order: the recorded tuple is compared
+        // elementwise, so both sides must enumerate the same backend sequence.
         let observed_buffer_bytes: Vec<(usize, usize)> = memory_owner
-            .backend_private_leases
-            .keys()
-            .map(|address| {
-                let size = unsafe {
-                    ffi::ggml_backend_sched_get_buffer_size(
-                        scheduler.as_ptr(),
-                        *address as ffi::GgmlBackendRaw,
-                    )
-                };
-                (*address, size)
+            .backend_handles_in_creation_order()
+            .into_iter()
+            .map(|backend| {
+                let size =
+                    unsafe { ffi::ggml_backend_sched_get_buffer_size(scheduler.as_ptr(), backend) };
+                (backend as usize, size)
             })
             .collect();
         let arena_snapshot = arena_state.borrow().clone();
@@ -8814,15 +8817,18 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         // proves the working set is being reused; a growing one is a
         // re-reservation. The broker quote is a single-backend upper bound,
         // so the per-backend native sizes are what show where it splits.
-        // `ggml_gallocr_get_buffer_size` reports 0 for a buffer type shared by
-        // an earlier backend index, so the address is printed with the size.
-        for backend in &scheduler_backends {
+        // Backends are logged in creation order with their gallocr buffer
+        // index: `ggml_gallocr_get_buffer_size` reports 0 for a buffer type
+        // shared by an earlier index, so the index is what attributes those
+        // zero readings to the right backend.
+        for (index, backend) in scheduler_backends.iter().enumerate() {
             let high_water =
                 unsafe { ffi::ggml_backend_sched_get_buffer_size(scheduler.as_ptr(), *backend) };
             crate::stage_timing::log_detail_event(
                 "ggml_runtime",
                 format_args!(
-                    "stage=scheduler_high_water backend=0x{:x} buffer_bytes={high_water}",
+                    "stage=scheduler_high_water index={index} provider={} backend=0x{:x} buffer_bytes={high_water}",
+                    backend_name_raw(*backend),
                     *backend as usize
                 ),
             );
@@ -11728,6 +11734,15 @@ enum GgmlSchedulerArenaState {
 #[derive(Clone)]
 struct GgmlSchedulerMemoryOwner {
     backend_private_leases: BTreeMap<usize, GgmlBackendPrivateLeaseOwner>,
+    /// Scheduler backend set in creation order (the order the backends were
+    /// pushed into `ggml_backend_sched_new`). The lease map above is keyed by
+    /// pointer address and iterates in pointer order, which is unrelated to
+    /// ggml's buffer-type index assignment: `ggml_gallocr_get_buffer_size`
+    /// reports per-buffer-type sizes and returns 0 for a buffer type shared by
+    /// an earlier index, so attributing those readings to backends requires
+    /// the creation-order list. Every entry is also a key of
+    /// `backend_private_leases`.
+    backend_creation_order: Vec<usize>,
     scheduler_private_leases: Rc<RefCell<Vec<NativeBackendPrivateMemoryLease>>>,
     scheduler_leases: Arc<Mutex<Vec<NativeOwnerAttachedMemoryLease>>>,
     /// Opt-in compute-scratch arena (see [`GgmlSchedulerArena`]). Shared with
@@ -11743,6 +11758,17 @@ struct GgmlSchedulerMemoryOwner {
 }
 
 impl GgmlSchedulerMemoryOwner {
+    /// Scheduler backend handles in creation order. This is the order
+    /// `ggml_backend_sched_new` was called with, so index `i` maps 1:1 onto
+    /// ggml's buffer-type index and onto the per-index readings of
+    /// `ggml_gallocr_get_buffer_size`.
+    fn backend_handles_in_creation_order(&self) -> Vec<ffi::GgmlBackendRaw> {
+        self.backend_creation_order
+            .iter()
+            .map(|address| *address as ffi::GgmlBackendRaw)
+            .collect()
+    }
+
     fn release_scheduler_leases_after_native_recovery(&self) {
         self.active_graph_address.set(None);
         self.scheduler_leases
@@ -12848,6 +12874,16 @@ fn backend_name(backend: NonNull<c_void>) -> String {
     cstr_lossy(raw_name)
 }
 
+/// Raw-handle variant of [`backend_name`] for the creation-order backend
+/// lists, which carry bare `ggml_backend_t` pointers rather than owned
+/// guards. A null handle cannot reach this (the scheduler only holds live
+/// backends), and `ggml_backend_name` itself tolerates nothing worse than a
+/// live handle, so this stays a plain read.
+fn backend_name_raw(backend: ffi::GgmlBackendRaw) -> String {
+    let raw_name = unsafe { ffi::ggml_backend_name(backend) };
+    cstr_lossy(raw_name)
+}
+
 fn filter_scheduler_request_batches(
     batches: &[(ffi::GgmlBackendRaw, Vec<ffi::GgmlBackendMemoryRequestV1>)],
     kind: u32,
@@ -13286,8 +13322,15 @@ impl GgmlBackendSchedulerGuard {
         };
         NonNull::new(raw)
             .map(|raw| {
+                // The creation-order list must mirror the `backends` array that
+                // was handed to `ggml_backend_sched_new`: ggml assigns buffer
+                // types by array index, and the lease map's pointer order is
+                // not that order.
+                let backend_creation_order =
+                    backends.iter().map(|backend| *backend as usize).collect();
                 let memory_owner = GgmlSchedulerMemoryOwner {
                     backend_private_leases,
+                    backend_creation_order,
                     scheduler_private_leases: Rc::new(RefCell::new(Vec::new())),
                     scheduler_leases: Arc::new(Mutex::new(Vec::new())),
                     scheduler_arena: Rc::new(RefCell::new(GgmlSchedulerArenaState::Disabled)),
@@ -19894,6 +19937,143 @@ mod tests {
     fn transient_scheduler_release_drops_owner_and_rebuilds_runner() {
         assert_transient_scheduler_release_drops_owner_and_rebuilds_runner(
             GgmlCpuGraphBackend::Cpu,
+        );
+    }
+
+    #[test]
+    fn two_backend_scheduler_attributes_high_water_by_creation_order() {
+        // F1 attribution contract: the memory owner keeps the scheduler's
+        // backend list in creation order, and per-backend gallocr high-water
+        // readings must be taken in that order. Two CPU backends share one
+        // buffer type, so ggml's gallocr assigns both indices to the same
+        // buffer and `ggml_gallocr_get_buffer_size` reports the size only at
+        // the first index and 0 at the later one. A pointer-keyed map would
+        // order those readings by address, which is unrelated to the buffer
+        // index; this test pins the creation-order enumeration and the
+        // first-index-owns-the-bytes semantics that make the log readable.
+        use std::collections::BTreeMap;
+
+        use super::{GgmlBackendPrivateLeaseOwner, GgmlBackendSchedulerGuard};
+
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _scope =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.use_scheduler = true;
+        let runner =
+            GgmlCpuGraphRunner::new(config).expect("scheduler cpu graph runner should initialize");
+
+        // Build a second CPU backend handle and hand it to the scheduler
+        // guard through the same construction path the runner uses. The
+        // guard's memory owner must record creation order, not pointer order.
+        let second = GgmlBackendGuard::cpu().expect("second cpu backend");
+        let first_address = runner.backend.raw.as_ptr() as usize;
+        let second_address = second.raw.as_ptr() as usize;
+
+        let mut leases: BTreeMap<usize, GgmlBackendPrivateLeaseOwner> = BTreeMap::new();
+        leases.insert(
+            first_address,
+            std::rc::Rc::clone(&runner.backend.private_memory_leases),
+        );
+        leases.insert(
+            second_address,
+            std::rc::Rc::clone(&second.private_memory_leases),
+        );
+        // Deliberately insert in the order that is NOT creation order when
+        // the addresses sort the other way: the guard must still record the
+        // `backends` array order.
+        let mut backends = [runner.backend.raw.as_ptr(), second.raw.as_ptr()];
+        let guard = GgmlBackendSchedulerGuard::new(&mut backends, leases, config.graph_size, false)
+            .expect("two-backend scheduler should construct");
+
+        let creation_order = guard.memory_owner.backend_creation_order.clone();
+        assert_eq!(
+            creation_order.len(),
+            2,
+            "creation order must hold every scheduler backend"
+        );
+        // The order must mirror the `backends` array handed to
+        // `ggml_backend_sched_new`, whatever the pointer addresses sort to.
+        assert_eq!(
+            creation_order,
+            vec![first_address, second_address],
+            "creation order must mirror the sched_new backend array, not pointer order"
+        );
+        let handles = guard.memory_owner.backend_handles_in_creation_order();
+        assert_eq!(
+            handles.len(),
+            2,
+            "creation-order handles must match the creation-order list"
+        );
+        assert_eq!(
+            handles[0] as usize, first_address,
+            "index 0 must be the first-created backend"
+        );
+        assert_eq!(
+            handles[1] as usize, second_address,
+            "index 1 must be the second-created backend"
+        );
+        // Every creation-order entry is also a lease-map key: the two
+        // structures must never disagree about which backends participate.
+        for address in &creation_order {
+            assert!(
+                guard
+                    .memory_owner
+                    .backend_private_leases
+                    .contains_key(address),
+                "creation-order backend {address:#x} must own a private-lease entry"
+            );
+        }
+
+        // The scheduler's own gallocr now answers per-index. Commit a real
+        // graph through it so the readings are non-zero, then verify the
+        // attribution contract: both CPU backends share one buffer type, so
+        // ggml reports the buffer size at the first index and 0 at the later
+        // one -- exactly the ambiguity F1 resolves by printing the index.
+        let identity = super::BackendTerminalIdentity::unavailable(
+            crate::device::execution_route::ExecutionProvider::Cpu,
+            "test",
+        );
+        let context = GgmlContextGuard::new(config.context_bytes, "f1-attribution-test")
+            .expect("attribution test context");
+        let context_raw = context.raw.as_ptr();
+        let lhs = unsafe { ffi::ggml_new_tensor_1d(context_raw, ffi::GGML_TYPE_F32, 4) };
+        let rhs = unsafe { ffi::ggml_new_tensor_1d(context_raw, ffi::GGML_TYPE_F32, 4) };
+        assert!(
+            !lhs.is_null() && !rhs.is_null(),
+            "test tensors must allocate"
+        );
+        let sum = unsafe { ffi::ggml_add(context_raw, lhs, rhs) };
+        assert!(!sum.is_null(), "test add node must allocate");
+        // No `ggml_set_output` binding exists; set the output flag the same
+        // way the builder's `preserve_output_storage` does.
+        unsafe {
+            let layout = sum.cast::<ffi::GgmlTensorAllocPrefix>();
+            (*layout).flags |= ffi::GGML_TENSOR_FLAG_OUTPUT;
+        }
+        let graph = unsafe { ffi::ggml_new_graph_custom(context_raw, config.graph_size, false) };
+        assert!(!graph.is_null(), "test graph must allocate");
+        unsafe { ffi::ggml_build_forward_expand(graph, sum) };
+        let plan =
+            unsafe { super::SchedulerMemoryPlan::create(guard.raw.as_ptr(), graph, &handles) }
+                .expect("two-backend plan must measure");
+        plan.commit(identity)
+            .expect("two-backend scheduler must commit the graph");
+
+        let sizes: Vec<usize> = handles
+            .iter()
+            .map(|backend| unsafe {
+                ffi::ggml_backend_sched_get_buffer_size(guard.raw.as_ptr(), *backend)
+            })
+            .collect();
+        assert!(
+            sizes[0] > 0,
+            "the first-created backend owns the shared buffer and must report a non-zero size"
+        );
+        assert_eq!(
+            sizes[1], 0,
+            "the second backend shares the first's buffer type, so ggml reports 0 at its index"
         );
     }
 
