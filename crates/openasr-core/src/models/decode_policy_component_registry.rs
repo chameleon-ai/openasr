@@ -385,6 +385,18 @@ pub(crate) const NEMOTRON_TRANSCRIBE_DECODE_POLICY_COMPONENT:
     // observed genuine-hook range; an unbounded loop still trips at the
     // relaxed bound with a byte-identical transcript, and the shared 256-step
     // budget caps the wasted compute across all relaxed tiers.
+    //
+    // P1 #5: the budget-derived scale below raises these bounds toward the
+    // slice's own generation budget. Measured on ali, the tap-bed hook (a
+    // 2-token "Tap," cycle, the suite's single largest drop) survives only
+    // past ~128 two-token repeats -- beyond what the declared 16 plus the
+    // 4x budget cap (64) allow. That extra headroom is available through the
+    // `OPENASR_REPEAT_GUARD_BOUNDS_SCALE` env seam (scale 2 measured ali
+    // Recall 0.855 -> 0.877, TempErr 0.241 -> 0.098); it is deliberately NOT
+    // baked into the declaration because the budget scale's factor divides by
+    // the declared allowance, so no declared bound reproduces the measured
+    // 192/128 at every slice size, and raising MAX_SCALE globally would loosen
+    // the runaway-loop cap for every family.
     seq2seq_repeat_guard_relaxation: Some(Seq2SeqRepeatGuardRelaxation {
         max_consecutive_repeats: 24,
         max_single_token_repeats: Some(24),
@@ -762,8 +774,100 @@ pub(crate) fn build_builtin_seq2seq_decode_policy_config(
         phrase_biases: registry_phrase_biases(descriptor, phrase_bias, token_source)?,
         repeat_guard_relaxation: override_repeat_guard_relaxation(
             descriptor.seq2seq_repeat_guard_relaxation,
+            input.max_generated_tokens,
         ),
     })
+}
+
+/// P1 #5 experiment seam: scale a family-declared repeat-guard relaxation's
+/// bounds by `OPENASR_REPEAT_GUARD_BOUNDS_SCALE` (e.g. `2` doubles 24/24/16
+/// to 48/48/32) so a slice-budget-scaled bound can be A/B-ed without a
+/// rebuild. Only the cycle bounds scale; `max_extra_steps` (the compute cap)
+/// stays as declared unless its own env override replaced it. Unparseable or
+/// non-positive values leave the declaration untouched. The per-tier env
+/// overrides (P0 #4) win over the scale because they are applied after it.
+fn scale_repeat_guard_relaxation(
+    relaxation: Seq2SeqRepeatGuardRelaxation,
+) -> Seq2SeqRepeatGuardRelaxation {
+    let scale = std::env::var("OPENASR_REPEAT_GUARD_BOUNDS_SCALE")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|scale| *scale > 0);
+    let Some(scale) = scale else {
+        return relaxation;
+    };
+    Seq2SeqRepeatGuardRelaxation {
+        max_consecutive_repeats: relaxation.max_consecutive_repeats.saturating_mul(scale),
+        max_single_token_repeats: relaxation
+            .max_single_token_repeats
+            .map(|bound| bound.saturating_mul(scale)),
+        max_two_token_repeats: relaxation
+            .max_two_token_repeats
+            .map(|bound| bound.saturating_mul(scale)),
+        ..relaxation
+    }
+}
+
+/// P1 #5: scale the family's declared repeat-guard relaxation toward the
+/// slice's own generation budget. The declared bounds (24/24/16 cycles) are
+/// fixed counts, but a 20 s tap/sung slice carries a 144-token budget and a
+/// genuine sung hook can repeat well past 24 cycles (coming's "and they don't
+/// stop coming" x21). The guard's truncation invariant makes the raise cheap
+/// on a true loop: the transcript is byte-identical at any bound (the trip
+/// only arrives later) and `max_extra_steps` caps the wasted compute.
+///
+/// Each tier scales by the factor by which the decode's token budget exceeds
+/// the tokens its declared bound already allows (bound cycles x cycle length
+/// plus one cycle for the loop's first occurrence), clamped to [1, 4] so a
+/// pathological budget can never hand an unbounded loop more than 4x the
+/// declared cycles. That 4x cap keeps the bound REACHABLE inside the budget:
+/// at the served 6 tokens/s a 20 s slice's 144-token budget yields bounds of
+/// 24/96/64, all below the budget, so the guard still trips and a degenerate
+/// loop is cut (the truncation invariant holds).
+///
+/// A further 2x headroom (the `OPENASR_REPEAT_GUARD_BOUNDS_SCALE=2` env A/B)
+/// was measured and REJECTED: it lifted ali's tap-bed Recall 0.855 -> 0.877
+/// but made bonnie's "uh," backchannel bound (144 single-token cycles)
+/// unreachable inside the 144-token budget, so the guard never tripped and
+/// budget exhaustion emitted 59 near-zero-confidence "uh," words instead of
+/// cutting after the 2 confident ones (WER 0.104 -> 0.242). No integer bound
+/// sits between the safe 96 and the broken 144 on that clip, so the win cannot
+/// be had without the regression; the env seam remains for experiments but
+/// the default keeps the reachable, invariant-preserving budget scale.
+///
+/// Only families that DECLARE a relaxation reach this path (nemotron today);
+/// a family declaring none is untouched. The per-tier env overrides (P0 #4)
+/// are applied on top by `override_repeat_guard_relaxation` and win over this.
+fn slice_scaled_repeat_guard_relaxation(
+    declared: Seq2SeqRepeatGuardRelaxation,
+    budget_tokens: usize,
+) -> Seq2SeqRepeatGuardRelaxation {
+    const MIN_SCALE: usize = 1;
+    const MAX_SCALE: usize = 4;
+    let scale_for = |tier_tokens: usize, bound: usize| -> usize {
+        let allowed = tier_tokens
+            .saturating_mul(bound)
+            .saturating_add(tier_tokens);
+        if budget_tokens <= allowed {
+            return MIN_SCALE;
+        }
+        (budget_tokens / allowed).clamp(MIN_SCALE, MAX_SCALE)
+    };
+    let scaled = |tier_tokens: usize, bound: Option<usize>| -> Option<usize> {
+        bound.map(|bound| {
+            let scale = scale_for(tier_tokens, bound);
+            bound.saturating_mul(scale).max(bound)
+        })
+    };
+    Seq2SeqRepeatGuardRelaxation {
+        max_consecutive_repeats: declared
+            .max_consecutive_repeats
+            .saturating_mul(scale_for(3, declared.max_consecutive_repeats))
+            .max(declared.max_consecutive_repeats),
+        max_single_token_repeats: scaled(1, declared.max_single_token_repeats),
+        max_two_token_repeats: scaled(2, declared.max_two_token_repeats),
+        ..declared
+    }
 }
 
 /// Experiment override for a family-declared repeat-guard relaxation (P0 #4,
@@ -779,10 +883,21 @@ pub(crate) fn build_builtin_seq2seq_decode_policy_config(
 /// - `OPENASR_REPEAT_GUARD_MAX_SINGLE` -> `max_single_token_repeats`
 /// - `OPENASR_REPEAT_GUARD_MAX_TWO` -> `max_two_token_repeats`
 /// - `OPENASR_REPEAT_GUARD_EXTRA_STEPS` -> `max_extra_steps`
+///
+/// `OPENASR_REPEAT_GUARD_BOUNDS_SCALE` multiplies every declared cycle bound
+/// BEFORE these overrides apply (P1 #5), so an explicit per-tier value always
+/// wins over the scale.
 fn override_repeat_guard_relaxation(
     declared: Option<Seq2SeqRepeatGuardRelaxation>,
+    max_generated_tokens: usize,
 ) -> Option<Seq2SeqRepeatGuardRelaxation> {
-    let mut relaxation = declared?;
+    // P1 #5: the declared bounds scale toward this decode's own token budget
+    // first (a 20 s slice's 144-token budget can outlive the fixed 24-cycle
+    // declaration on a genuine sung hook), then the per-tier env overrides
+    // replace whatever the scale produced.
+    let mut relaxation = declared
+        .map(|declared| slice_scaled_repeat_guard_relaxation(declared, max_generated_tokens))?;
+    relaxation = scale_repeat_guard_relaxation(relaxation);
     let set_slot = |var: &str, slot: &mut usize| {
         if let Ok(raw) = std::env::var(var)
             && let Ok(value) = raw.trim().parse::<usize>()
@@ -1178,11 +1293,76 @@ mod tests {
     }
 
     /// P0 #4: the repeat-guard bounds A/B without a rebuild. Env variables
-    /// replace their tier's declared bound when the family declares a
-    /// relaxation at all; unparseable / non-positive values fall back to the
-    /// declared bound, and a family that declares none is untouched.
+    /// replace their tier's bound when the family declares a relaxation at
+    /// all; unparseable / non-positive values fall back to the scaled bound,
+    /// and a family that declares none is untouched.
+    ///
+    /// The budget is the two-token tier's exact allowance (16 cycles x 2
+    /// tokens + one cycle = 33 tokens), so the P1 #5 budget factor is 1 on
+    /// every tier and the declared bounds pass through unchanged; these
+    /// assertions cover the env overrides on top of that. The full
+    /// budget-scale behavior has its own test below.
     #[test]
     fn repeat_guard_relaxation_env_override_replaces_declared_bounds() {
+        let declared = Seq2SeqRepeatGuardRelaxation {
+            max_consecutive_repeats: 24,
+            max_single_token_repeats: Some(24),
+            max_two_token_repeats: Some(16),
+            max_extra_steps: 256,
+        };
+        let budget = 33;
+        crate::test_process_env::with_test_process_env(
+            [
+                ("OPENASR_REPEAT_GUARD_MAX_REPEATS", None),
+                ("OPENASR_REPEAT_GUARD_MAX_SINGLE", None),
+                ("OPENASR_REPEAT_GUARD_MAX_TWO", None),
+                ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", None),
+                ("OPENASR_REPEAT_GUARD_BOUNDS_SCALE", None),
+            ],
+            || {
+                // No env: the declared bounds pass through unchanged.
+                assert_eq!(
+                    override_repeat_guard_relaxation(Some(declared), budget),
+                    Some(declared)
+                );
+                // A family that declares no relaxation is untouched by any env.
+                assert_eq!(override_repeat_guard_relaxation(None, budget), None);
+            },
+        );
+        // Each variable replaces its own slot; the others keep the scaled
+        // bound. Non-positive / unparseable values fall back.
+        crate::test_process_env::with_test_process_env(
+            [
+                ("OPENASR_REPEAT_GUARD_MAX_REPEATS", Some("64".into())),
+                ("OPENASR_REPEAT_GUARD_MAX_SINGLE", Some("0".into())),
+                ("OPENASR_REPEAT_GUARD_MAX_TWO", Some("not-a-number".into())),
+                ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", Some("512".into())),
+                ("OPENASR_REPEAT_GUARD_BOUNDS_SCALE", None),
+            ],
+            || {
+                let overridden = override_repeat_guard_relaxation(Some(declared), budget)
+                    .expect("a declared relaxation stays declared");
+                assert_eq!(overridden.max_consecutive_repeats, 64);
+                assert_eq!(overridden.max_single_token_repeats, Some(24));
+                assert_eq!(overridden.max_two_token_repeats, Some(16));
+                assert_eq!(overridden.max_extra_steps, 512);
+            },
+        );
+    }
+
+    /// P1 #5: the declared bounds scale toward the decode's token budget.
+    /// Per tier the allowance is `cycle_len * bound + cycle_len` tokens (the
+    /// bound cycles plus the loop's first occurrence); the budget past that
+    /// buys a proportional raise, clamped to 4x. A 20 s slice's 144-token
+    /// budget: 3+ tier 75 allowed -> factor 1 -> 24; single tier 25 allowed
+    /// -> factor 4 -> 96; two tier 33 allowed -> factor 4 -> 64. The 4x cap
+    /// keeps every bound below the 144-token budget, so the guard can still
+    /// trip and cut a degenerate loop (bonnie). The
+    /// `OPENASR_REPEAT_GUARD_BOUNDS_SCALE` env seam multiplies on top (and is
+    /// applied AFTER this scale in `override_repeat_guard_relaxation`), and
+    /// the per-tier env overrides win over both.
+    #[test]
+    fn repeat_guard_relaxation_slices_budget_scales_the_declared_bounds() {
         let declared = Seq2SeqRepeatGuardRelaxation {
             max_consecutive_repeats: 24,
             max_single_token_repeats: Some(24),
@@ -1195,33 +1375,62 @@ mod tests {
                 ("OPENASR_REPEAT_GUARD_MAX_SINGLE", None),
                 ("OPENASR_REPEAT_GUARD_MAX_TWO", None),
                 ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", None),
+                ("OPENASR_REPEAT_GUARD_BOUNDS_SCALE", None),
             ],
             || {
-                // No env: the declared bounds pass through unchanged.
-                assert_eq!(
-                    override_repeat_guard_relaxation(Some(declared)),
-                    Some(declared)
-                );
-                // A family that declares no relaxation is untouched by any env.
-                assert_eq!(override_repeat_guard_relaxation(None), None);
+                // A budget at or below the largest allowance (33) keeps the
+                // budget factor at 1; the declared bounds pass through.
+                let unchanged = override_repeat_guard_relaxation(Some(declared), 33)
+                    .expect("a declared relaxation stays declared");
+                assert_eq!(unchanged, declared);
+                // A 20 s slice's 144-token budget: 24/96/64, all reachable
+                // inside the budget so a loop still trips (no bonnie flood).
+                let scaled = override_repeat_guard_relaxation(Some(declared), 144)
+                    .expect("a declared relaxation stays declared");
+                assert_eq!(scaled.max_consecutive_repeats, 24);
+                assert_eq!(scaled.max_single_token_repeats, Some(96));
+                assert_eq!(scaled.max_two_token_repeats, Some(64));
+                assert_eq!(scaled.max_extra_steps, 256);
+                // An hour-long budget: the 4x cap holds every tier.
+                let capped = override_repeat_guard_relaxation(Some(declared), 21_624)
+                    .expect("a declared relaxation stays declared");
+                assert_eq!(capped.max_consecutive_repeats, 96);
+                assert_eq!(capped.max_single_token_repeats, Some(96));
+                assert_eq!(capped.max_two_token_repeats, Some(64));
             },
         );
-        // Each variable replaces its own slot; the others keep the declared
-        // bound. Non-positive / unparseable values fall back.
+        // The env scale multiplies the scaled bounds; a per-tier env override
+        // then wins over the product. (The env's 2x on the single tier is the
+        // rejected config: it lifts ali but breaks bonnie -- kept only as an
+        // opt-in experiment, never the default.)
         crate::test_process_env::with_test_process_env(
             [
-                ("OPENASR_REPEAT_GUARD_MAX_REPEATS", Some("64".into())),
-                ("OPENASR_REPEAT_GUARD_MAX_SINGLE", Some("0".into())),
-                ("OPENASR_REPEAT_GUARD_MAX_TWO", Some("not-a-number".into())),
-                ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", Some("512".into())),
+                ("OPENASR_REPEAT_GUARD_MAX_REPEATS", None),
+                ("OPENASR_REPEAT_GUARD_MAX_SINGLE", None),
+                ("OPENASR_REPEAT_GUARD_MAX_TWO", None),
+                ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", None),
+                ("OPENASR_REPEAT_GUARD_BOUNDS_SCALE", Some("2".into())),
             ],
             || {
-                let overridden = override_repeat_guard_relaxation(Some(declared))
+                let scaled = override_repeat_guard_relaxation(Some(declared), 144)
                     .expect("a declared relaxation stays declared");
-                assert_eq!(overridden.max_consecutive_repeats, 64);
-                assert_eq!(overridden.max_single_token_repeats, Some(24));
-                assert_eq!(overridden.max_two_token_repeats, Some(16));
-                assert_eq!(overridden.max_extra_steps, 512);
+                assert_eq!(scaled.max_consecutive_repeats, 48);
+                assert_eq!(scaled.max_single_token_repeats, Some(192));
+                assert_eq!(scaled.max_two_token_repeats, Some(128));
+            },
+        );
+        crate::test_process_env::with_test_process_env(
+            [
+                ("OPENASR_REPEAT_GUARD_MAX_TWO", Some("8".into())),
+                ("OPENASR_REPEAT_GUARD_BOUNDS_SCALE", Some("2".into())),
+                ("OPENASR_REPEAT_GUARD_MAX_REPEATS", None),
+                ("OPENASR_REPEAT_GUARD_MAX_SINGLE", None),
+                ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", None),
+            ],
+            || {
+                let scaled = override_repeat_guard_relaxation(Some(declared), 144)
+                    .expect("a declared relaxation stays declared");
+                assert_eq!(scaled.max_two_token_repeats, Some(8));
             },
         );
     }

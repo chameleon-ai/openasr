@@ -224,6 +224,67 @@ fn nemotron_clean_stop_recovery_enabled() -> bool {
     !crate::ggml_runtime::env_var_truthy("OPENASR_NEMOTRON_NO_CLEAN_STOP_RECOVERY")
 }
 
+/// P1 #7: how much audible audio past the last placed word a clean stop must
+/// leave before its early-tail rescue re-decodes it (flip's measured tail is
+/// 5.15 s; the bar keeps the late-stop jitter of a normal ending -- a placed
+/// word landing just before the slice end -- out of the walk).
+const NEMOTRON_CLEAN_STOP_EARLY_TAIL_MIN_SECONDS: f32 = 2.0;
+
+/// Whether the clean-stop early-tail rescue (P1 #7) is enabled. Default on:
+/// the rescue re-decodes only the uncovered tail under the fallback prompt
+/// and the walk's per-window CTC-evidence gates decide adoption, so a
+/// genuinely finished decode has nothing to adopt. Set
+/// `OPENASR_NEMOTRON_NO_CLEAN_STOP_TAIL=1` to restore the historical
+/// "a clean stop with text stands" behavior.
+fn nemotron_clean_stop_tail_enabled() -> bool {
+    !crate::ggml_runtime::env_var_truthy("OPENASR_NEMOTRON_NO_CLEAN_STOP_TAIL")
+}
+
+/// A clean stop that left a large audible tail (P1 #7): the decode ended on
+/// its own while word timestamps still place a substantial stretch of the
+/// slice's audio past the last word. flip's measured case: the model stopped
+/// clean at 8.97 s and the truth carried 16 "flip" repeats at 10.75-14.12 s
+/// that no other pass decoded (the slice fits one decode, so no mid-span
+/// refill or next window exists to pick it up). The tail is re-decoded under
+/// the music/noise-tolerant fallback prompt through the same window walk the
+/// guard cut uses; the CTC evidence gate is what keeps a music bed's clean
+/// stop empty. `None` (no placed word / no timestamps) means no honest anchor
+/// -- that shape is the empty-decode path's problem, not this gate's.
+fn clean_stop_early_tail_seconds(
+    stop_reason: crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason,
+    text: &str,
+    slice_seconds: f32,
+    head_coverage: Option<f32>,
+) -> Option<f32> {
+    if stop_reason != crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::StopToken
+        || text.trim().is_empty()
+    {
+        return None;
+    }
+    let covered = head_coverage?;
+    let tail = slice_seconds - covered;
+    (tail >= NEMOTRON_CLEAN_STOP_EARLY_TAIL_MIN_SECONDS).then_some(tail)
+}
+
+/// P1 #8: peak sample magnitude a slice must reach to count as "audible"
+/// when the Sortformer speaker grid reads it as silent. Singing over a
+/// backing track is loud in the waveform while Sortformer's speech head can
+/// sit under its 0.5 threshold for every frame (coming's sung tail chunk
+/// decoded empty with no truncation signal). The near-digital-silence gate
+/// upstream already rejects true silence (peak < 1e-3), so this bar only
+/// separates room tone from audible audio; the CTC evidence floors remain
+/// the adoption gate for anything a re-decode produces.
+const NEMOTRON_AUDIBLE_SLICE_PEAK: f32 = 0.05;
+
+/// Whether a slice's PCM carries audible energy (peak above
+/// [`NEMOTRON_AUDIBLE_SLICE_PEAK`]): the audibility veto's signal, used to
+/// override the Sortformer-based no-voice gate on sung audio (P1 #8).
+fn slice_is_audible(samples: &[f32]) -> bool {
+    samples
+        .iter()
+        .any(|&sample| sample.abs() > NEMOTRON_AUDIBLE_SLICE_PEAK)
+}
+
 /// Truncated-slice tail-confidence floor (P0 #3): on a slice whose decode
 /// ended truncated, drop trailing words whose CTC confidence is below this
 /// and that sit past the last confident word. A budget/guard cut can end the
@@ -278,12 +339,10 @@ fn drop_truncated_tail_low_confidence(
     // interrupted, not a hallucinated tail. Words are start-sorted, so the
     // boundary run is contiguous at the tail; the drop range stops before
     // its FIRST word (`position`, not `rposition`).
-    let boundary_at = words
-        .iter()
-        .position(|word| {
-            word.end.is_finite()
-                && word.end >= slice_seconds - NEMOTRON_TRUNCATED_TAIL_BOUNDARY_EXEMPT_SECONDS
-        });
+    let boundary_at = words.iter().position(|word| {
+        word.end.is_finite()
+            && word.end >= slice_seconds - NEMOTRON_TRUNCATED_TAIL_BOUNDARY_EXEMPT_SECONDS
+    });
     let keep_through = boundary_at.unwrap_or(words.len());
     let keep_from = words
         .iter()
@@ -1455,6 +1514,10 @@ impl NemotronTranscribeGgmlExecutor {
         let in_decoder_speakers = request.request_options.in_decoder_speakers;
         let language = request.request_options.language.clone();
         let word_timestamps = request.request_options.word_timestamps;
+        // P1 #8: the audibility override (no-voice and clean-stop-empty gates)
+        // reads the slice's PCM inside the actor closure; own a copy so the
+        // closure stays 'static like everything else it captures.
+        let audible_samples: Vec<f32> = samples.to_vec();
 
         actor
             .call_mut_fallible(move |runtime| -> Result<GgmlAsrExecutionResult, NemotronTranscribeGgmlExecutorError> {
@@ -1464,18 +1527,37 @@ impl NemotronTranscribeGgmlExecutor {
                 let encoder_output = prepared.encoder.encode(&diar_mel, &asr_mel, t_padded)?;
                 prepared.encoder.release_transient_compute_memory()?;
 
-                // No-voice gate: an utterance whose speaker probabilities never
-                // exceed the activity threshold produces an empty transcript.
+                // P1 #8: Sortformer under-reads singing, so a loud sung slice
+                // can fail BOTH halves of the speaker-probability gates: the
+                // no-voice gate above (never one frame over 0.5 -> empty, no
+                // truncation signal -- coming's second chunk [20,35.2] holds
+                // 15.2 s of sung words and came back empty this way) and the
+                // clean-stop-empty gate below (speech_fraction < 0.25). When
+                // the slice's own audio energy says it is audible, let the
+                // decode run anyway: the CTC evidence floors that reject
+                // music hallucinations are the adoption gate, not this gate.
+                // A quiet slice keeps the historical empty result.
                 let voice = encoder_output
                     .speaker_probs
                     .iter()
                     .any(|&p| p > NEMOTRON_TRANSCRIBE_SPEAKER_ACTIVITY_THRESHOLD);
-                if !voice {
+                let audible = slice_is_audible(audible_samples.as_ref());
+                // A slice decoded only because it was loud (Sortformer said
+                // no-voice) is held to the CTC evidence gate at assembly: its
+                // primary text must place at least one word or it is a music
+                // bed's fluent description and must not be emitted.
+                let audible_override = !voice && audible;
+                if !voice && !audible {
                     return Ok(GgmlAsrExecutionResult {
                         transcription: Self::empty_transcription(audio_duration_seconds),
                         carry_context: None,
                         decode_truncation: None,
                     });
+                }
+                if audible_override {
+                    eprintln!(
+                        "openasr_nemotron_transcribe stage=decode event=no_voice_gate status=overridden reason=audible_slice"
+                    );
                 }
 
                 // --- prompt ---
@@ -1869,7 +1951,15 @@ impl NemotronTranscribeGgmlExecutor {
                 );
                 let clean_stop_has_speech = clean_stop_empty
                     && nemotron_clean_stop_recovery_enabled()
-                    && speech_fraction >= NEMOTRON_CLEAN_STOP_SPEECH_FRACTION;
+                    // P1 #8: an audible slice joins the broadly-voiced shape.
+                    // Sortformer under-reads singing, so coming's sung tail
+                    // chunk [20,35.2] clean-stopped empty with a speech
+                    // fraction under the bar while 15.2 s of sung words sat
+                    // in truth; the slice's own energy is the trigger and the
+                    // CTC evidence floors stay the adoption gate, so a quiet
+                    // slice's "nothing here" still stands.
+                    && (speech_fraction >= NEMOTRON_CLEAN_STOP_SPEECH_FRACTION
+                        || slice_is_audible(audible_samples.as_ref()));
                 if clean_stop_has_speech {
                     eprintln!(
                         "openasr_nemotron_transcribe stage=decode event=clean_stop_recovery status=fired speech_fraction={speech_fraction:.3}"
@@ -2047,6 +2137,18 @@ impl NemotronTranscribeGgmlExecutor {
                         "openasr_nemotron_transcribe stage=decode event=budget_cut_no_word_retry status=fired text_is_empty={}",
                         text.is_empty()
                     );
+                    // The incumbent `text` spent the whole budget on a loop or
+                    // fluent music description that the aligner placed NO
+                    // words for. It describes nothing honest. Clearing it
+                    // matters when the fallback below is rejected by CTC
+                    // evidence: without this, `merged_text = text.clone()`
+                    // at assembly emits that unalignable narrative as a
+                    // text-only segment with zero words (bonnie's "The audio
+                    // contains a loud, distorted electric guitar riff..."
+                    // over a music bed). The fallback/ladder can still adopt
+                    // their own evidence-passing text; if none passes, the
+                    // slice honestly stays empty.
+                    text.clear();
                 }
 
                 if (text.is_empty() || budget_cut_placed_no_words) && !in_decoder_speakers {
@@ -2200,10 +2302,55 @@ impl NemotronTranscribeGgmlExecutor {
                 // (thriller's [38,58] slice lost 5 truth words past its
                 // 17.81 s cover); with empty text the whole slice is the
                 // anchorless tail, exactly the guard's empty-cut shape.
+                // P1 #7: a CLEAN stop with text can still leave a large
+                // uncovered tail (flip: clean stop at 8.97 s, truth carries
+                // 16 "flip" repeats to 14.12 s). The whole-slice re-decodes
+                // above do not fire for a clean stop with text (the model
+                // said what it had), and no mid-span refill exists when the
+                // recording fits one decode, so the tail had no recovery at
+                // all. The early-tail gate joins the same window walk: its
+                // head coverage anchors the walk exactly like a cut's, and
+                // the per-window CTC-evidence gates decide adoption.
+                //
+                // The coverage anchor comes from the primary decode's own
+                // text, aligned over the whole slice here: the head alignment
+                // below has not run yet at this point, and a CTC pass is far
+                // cheaper than a decoder pass, so the extra alignment is the
+                // price of an honest anchor. It serves both the gate and the
+                // walk (computed once, read twice).
+                let head_text_for_coverage = text.clone();
+                let mut continuation_words: Vec<crate::api::backend::WordTimestamp> = Vec::new();
+                let mut continuation_text = String::new();
+                let head_words_coverage_for_tail = if word_timestamps {
+                    nemotron_transcript_words(
+                        &mut prepared.ctc_head,
+                        &prepared.ctc_spm,
+                        &speaker_probs,
+                        encoder_output.frames,
+                        &encoder_output.speaker_probs10,
+                        &head_text_for_coverage,
+                        &encoder_output.asr_states,
+                        encoder_output.frames,
+                        0.0,
+                        audio_duration_seconds,
+                    )
+                    .and_then(|words| truncated_coverage_seconds(&words))
+                } else {
+                    None
+                };
+                let clean_stop_early_tail = nemotron_clean_stop_tail_enabled()
+                    && clean_stop_early_tail_seconds(
+                        result.stop_reason,
+                        &text,
+                        audio_duration_seconds,
+                        head_words_coverage_for_tail,
+                    )
+                    .is_some();
                 let guard_cut = primary_stop_was_guard_cut
                     || (primary_cut && text.is_empty())
                     || primary_stop_was_budget_cut
-                    || clean_stop_has_speech;
+                    || clean_stop_has_speech
+                    || clean_stop_early_tail;
 
                 // --- Guard-cut tail continuation (P0 step 1) ---
                 // When the shared driver's degenerate-repeat guard cut the
@@ -2216,35 +2363,13 @@ impl NemotronTranscribeGgmlExecutor {
                 // append it to the transcript when the tail's own CTC evidence
                 // says its words sit on real emission there. The tail decode
                 // never replaces the incumbent head; it only fills the hole.
-                //
-                // The coverage anchor comes from the primary decode's own
-                // text, aligned over the whole slice here: the head alignment
-                // below has not run yet at this point, and a CTC pass is far
-                // cheaper than a decoder pass, so the extra alignment is the
-                // price of an honest anchor.
-                let head_text_for_coverage = text.clone();
-                let mut continuation_words: Vec<crate::api::backend::WordTimestamp> = Vec::new();
-                let mut continuation_text = String::new();
                 eprintln!(
                     "openasr_nemotron_transcribe stage=guard_tail event=gate stop_reason={:?} in_decoder_speakers={in_decoder_speakers} word_timestamps={word_timestamps} text_is_empty={}",
                     result.stop_reason,
                     text.is_empty()
                 );
                 if guard_cut && !in_decoder_speakers && word_timestamps {
-                    let head_words_for_coverage = nemotron_transcript_words(
-                        &mut prepared.ctc_head,
-                        &prepared.ctc_spm,
-                        &speaker_probs,
-                        encoder_output.frames,
-                        &encoder_output.speaker_probs10,
-                        &head_text_for_coverage,
-                        &encoder_output.asr_states,
-                        encoder_output.frames,
-                        0.0,
-                        audio_duration_seconds,
-                    )
-                    .unwrap_or_default();
-                    let head_coverage = truncated_coverage_seconds(&head_words_for_coverage);
+                    let head_coverage = head_words_coverage_for_tail;
                     let tail_seconds = match head_coverage {
                         Some(covered) => audio_duration_seconds - covered,
                         // No honest anchor (guard cut before any word placed):
@@ -2304,7 +2429,14 @@ impl NemotronTranscribeGgmlExecutor {
                         // IS the whole tail and this is the pre-ladder
                         // behavior.
                         let ladder = prompt::NEMOTRON_GUARD_TAIL_LADDER_STEPS;
-                        let mut win_from = tail_from;
+                        // Tail-relative start: the first window covers the
+                        // tail's own first frames. (Initializing with
+                        // `tail_from` made the walk start past `tail_frames`
+                        // whenever a coverage anchor landed in the second
+                        // half of the slice -- flip's 8.97 s anchor on a
+                        // 14.12 s slice -- so the loop never ran and the
+                        // fired gate recovered nothing.)
+                        let mut win_from = 0;
                         // The guard-tail walk runs on the TAIL's own frame
                         // index: `win_from` counts encoder frames from
                         // `tail_from`, and every splice/evidence/alignment
@@ -2666,6 +2798,22 @@ impl NemotronTranscribeGgmlExecutor {
                         Vec::new()
                     }
                 };
+                // P1 #8 safety: a slice admitted ONLY because its waveform was
+                // audible (Sortformer read it as no-voice) must earn its
+                // transcript with acoustic evidence, as the override's own
+                // comment promises. The fallback/ladder/tail paths vet their
+                // text with CTC evidence, but the PRIMARY decode never was:
+                // a loud music bed can prompt a fluent description ("The
+                // audio contains a loud, distorted electric guitar riff...")
+                // that the aligner places on ZERO voiced frames. Emit nothing
+                // instead of a fabricated text-only segment. Genuine sung
+                // words (coming's hook) place high-confidence words and pass.
+                if audible_override && !text.is_empty() && words.is_empty() && continuation_words.is_empty() {
+                    eprintln!(
+                        "openasr_nemotron_transcribe stage=decode event=audible_override status=rejected_no_alignment reason=music_bed_text"
+                    );
+                    text.clear();
+                }
                 // The adopted tail words were aligned against the tail's own
                 // encoder frames (offset into slice time). The head's
                 // whole-slice alignment above ran on the head text alone (the
@@ -3669,10 +3817,7 @@ mod tests {
         };
         // claire-uvr's shape: a confident "Claire." anchors the tail, and the
         // 0.002-confidence "person" after it goes.
-        let mut words = vec![
-            word("Claire.", Some(0.36)),
-            word("person", Some(0.002)),
-        ];
+        let mut words = vec![word("Claire.", Some(0.36)), word("person", Some(0.002))];
         let dropped = drop_truncated_tail_low_confidence(&mut words, true, 20.0);
         assert_eq!(words.len(), 1);
         assert_eq!(words[0].word, "Claire.");
@@ -3769,6 +3914,64 @@ mod tests {
         assert_eq!(words[1].word, "cut");
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].word, "mild");
+    }
+
+    /// P1 #7: a CLEAN stop with text that left a large uncovered tail joins
+    /// the guard-tail walk (flip: clean stop at 8.97 s, 5.15 s of "flip"
+    /// repeats never decoded). A cut's stop reason, empty text, a short tail,
+    /// or a missing coverage anchor all keep the gate out.
+    #[test]
+    fn clean_stop_early_tail_gates_on_a_large_voiced_tail() {
+        use crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason as stop;
+        // flip's shape: clean stop, text present, 14.12 s slice covered to
+        // 8.97 s -> a ~5.15 s tail qualifies.
+        let tail = clean_stop_early_tail_seconds(
+            stop::StopToken,
+            "No, I don't have it.",
+            14.12,
+            Some(8.97),
+        )
+        .expect("flip's tail qualifies");
+        assert!((tail - 5.15).abs() < 1e-3, "tail {tail}");
+        // A guard/budget cut is the existing gate's shape, not this one.
+        assert_eq!(
+            clean_stop_early_tail_seconds(stop::DegenerateRepeatGuard, "text", 14.12, Some(8.97)),
+            None
+        );
+        // An empty transcript has no head to anchor a tail walk.
+        assert_eq!(
+            clean_stop_early_tail_seconds(stop::StopToken, "  ", 14.12, Some(8.97)),
+            None
+        );
+        // A late stop (tail under the 2 s bar) is normal-ending jitter.
+        assert_eq!(
+            clean_stop_early_tail_seconds(stop::StopToken, "text", 14.12, Some(13.0)),
+            None
+        );
+        // No placed word / no timestamps: no honest anchor, no gate.
+        assert_eq!(
+            clean_stop_early_tail_seconds(stop::StopToken, "text", 14.12, None),
+            None
+        );
+    }
+
+    /// P1 #8: audibility is the peak sample magnitude over the slice's PCM.
+    /// The near-digital-silence gate upstream already rejects true silence;
+    /// this bar separates room tone from audible audio (coming's sung tail
+    /// chunk is loud while Sortformer reads it silent).
+    #[test]
+    fn slice_audibility_measures_peak_energy() {
+        assert!(!slice_is_audible(&[]));
+        assert!(!slice_is_audible(&vec![0.0; 1600]));
+        // Room tone below the bar stays "silent" for the gate.
+        assert!(!slice_is_audible(&vec![0.03; 1600]));
+        // Audible audio (either polarity) crosses it.
+        assert!(slice_is_audible(&[-0.2, 0.0, 0.0]));
+        assert!(slice_is_audible(&[
+            0.0,
+            0.0,
+            NEMOTRON_AUDIBLE_SLICE_PEAK + 1e-4
+        ]));
     }
 
     /// Real pack for the opt-in scaling probe; never committed (a 15-37 GB
