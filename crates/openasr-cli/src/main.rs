@@ -522,6 +522,8 @@ async fn run() -> Result<()> {
             backend,
             ffmpeg_bin,
             diarize,
+            anonymous_diarize,
+            speaker_segmenter,
             speakers,
             no_punctuate,
             word_timestamps,
@@ -546,6 +548,8 @@ async fn run() -> Result<()> {
                     backend_kind: backend,
                     runtime_paths: RuntimePathOverrides { ffmpeg_bin },
                     diarize,
+                    anonymous_diarize,
+                    speaker_segmenter,
                     speakers,
                     punctuate: !no_punctuate,
                     word_timestamps_mode: word_timestamps,
@@ -1499,13 +1503,34 @@ fn transcribe(
     options: TranscribeCommandOptions<'_>,
 ) -> Result<()> {
     let home = openasr_home()?;
-    let document = openasr_core::load_config_document(&home)?;
+    let mut document = openasr_core::load_config_document(&home)?;
+    let separate = options.diarize || options.anonymous_diarize;
+    if let Some(preference) = options.speaker_segmenter {
+        if !separate {
+            return Err(consent::CliExit::new(
+                consent::ExitCode::InputError,
+                "--speaker-segmenter requires --diarize or --anonymous-diarize".to_owned(),
+            )
+            .into());
+        }
+        document.preferences.voice_id_segmenter = preference;
+    }
+    if options.speakers.is_some()
+        && document.preferences.voice_id_segmenter
+            == openasr_core::config::VoiceIdSegmenterPreference::Nemotron
+    {
+        return Err(consent::CliExit::new(
+            consent::ExitCode::InputError,
+            "Nemotron detects up to eight speakers automatically. Remove --speakers.".to_owned(),
+        )
+        .into());
+    }
     let config = document.config;
     // `--benchmark` measures plain transcription timing; run_benchmark does not
     // thread the request-shaping flags, so reject them rather than silently
     // ignoring them (fail-closed). Checked before any pack install or network.
     if options.benchmark
-        && (options.diarize
+        && (separate
             || options.word_timestamps_mode.is_some()
             || options.adapter.is_some()
             || options.language.is_some()
@@ -1514,7 +1539,7 @@ fn transcribe(
     {
         return Err(consent::CliExit::new(
             consent::ExitCode::InputError,
-            "--benchmark measures plain transcription timing; remove --diarize, --word-timestamps, --adapter, --hotword, --language, and --task.".to_string(),
+            "--benchmark measures plain transcription timing; remove --diarize, --anonymous-diarize, --word-timestamps, --adapter, --hotword, --language, and --task.".to_string(),
         )
         .into());
     }
@@ -1622,7 +1647,7 @@ fn transcribe(
         .iter()
         .any(|format| matches!(format, ResponseFormat::Json | ResponseFormat::VerboseJson));
     let requirements = recording_requirements(
-        options.diarize,
+        separate,
         options.word_timestamps_mode,
         needs_subtitle_export,
         &document.preferences,
@@ -1640,6 +1665,7 @@ fn transcribe(
                 &config,
                 &options.consent,
                 requirements,
+                options.anonymous_diarize,
                 json,
             )?;
         }
@@ -1662,6 +1688,7 @@ fn transcribe(
         prepared_run.backend_kind,
         prepared_run.model_source.model_pack_path.as_deref(),
         requirements,
+        options.anonymous_diarize,
         &options.consent,
         json,
     )?;
@@ -1767,6 +1794,7 @@ fn transcribe(
         })
         .with_phrase_bias(phrase_bias)
         .with_voice_id(options.diarize)
+        .with_anonymous_diarize(options.anonymous_diarize)
         .with_voice_id_embedder(document.preferences.voice_id_embedder)
         .with_voice_id_segmenter(document.preferences.voice_id_segmenter)
         .with_diarize_speakers(options.speakers)
@@ -1874,6 +1902,28 @@ mod tests {
             .expect("spawn cli parse thread")
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    }
+
+    #[test]
+    fn nemotron_selection_is_explicit_and_anonymous_mode_excludes_voice_id() {
+        let args = [
+            "openasr",
+            "transcribe",
+            "input.wav",
+            "--anonymous-diarize",
+            "--speaker-segmenter",
+            "nemotron-3-diarization",
+        ];
+        assert!(matches!(
+            parse_cli(args).unwrap().command,
+            Command::Transcribe {
+                diarize: false,
+                anonymous_diarize: true,
+                speaker_segmenter: Some(openasr_core::config::VoiceIdSegmenterPreference::Nemotron),
+                ..
+            }
+        ));
+        assert!(parse_cli(args.into_iter().chain(["--diarize"])).is_err());
     }
 
     #[test]

@@ -72,6 +72,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
+      backend_version: ${{ steps.v.outputs.backend_version }}
       tag_commit: ${{ steps.v.outputs.tag_commit }}
       catalog_transition: ${{ steps.v.outputs.catalog_transition }}
       should_build: ${{ steps.v.outputs.should_build }}
@@ -145,6 +146,8 @@ jobs:
             echo "::error::workflow source is not the current origin/main commit" >&2; exit 1;
           }
 
+          backend_version="$(python3 tooling/release-manifest/hosted_backend.py source "$version")"
+          echo "backend_version=$backend_version" >> "$GITHUB_OUTPUT"
           echo "tag_commit=${tag_commit}" >> "${GITHUB_OUTPUT}"
           case "$STAGE" in
             draft)
@@ -292,6 +295,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Assert the draft still has the complete attested subject set
         env:
           REQUIRE_QUALIFICATION_SIGNATURES: ${{ needs.resolve.outputs.should_finalize }}

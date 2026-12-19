@@ -252,8 +252,12 @@ def main(argv: list[str]) -> int:
     else:
         template = TEMPLATE
     text = template.read_text(encoding="utf-8")
+    pipeline_tag = pipeline_tag_for_catalog(catalog, prose)
     repl = {
-        "pipeline_tag": pipeline_tag_for_catalog(catalog, prose),
+        "pipeline_tag": pipeline_tag,
+        "pipeline_tag_line": (
+            "" if prose.get("omit_pipeline_tag") else f"pipeline_tag: {pipeline_tag}\n"
+        ),
         "upstream_license_id": catalog["license_name"],
         # HF requires the YAML `license:` to be a lowercase SPDX id from its
         # allowed list; the body keeps the display-cased form. Non-SPDX
@@ -297,6 +301,15 @@ def main(argv: list[str]) -> int:
         "pack_quant_note": pack_quant_note(list(catalog["quants"])),
         "pack_storage_note": pack_storage_note(list(catalog["quants"])),
     }
+    if diarize:
+        repl["diarize_quickstart"] = prose.get("local_quickstart", "").strip() or (
+            """# 1. Install the OpenASR CLI  ·  https://openasr.org
+# 2. Pull the pack
+{pull_recommended}
+
+# 3. Diarize any transcription (works with every OpenASR ASR model)
+openasr transcribe meeting.wav --model xasr-zh-en --diarize --format srt"""
+        ).format(pull_recommended=repl["pull_recommended"])
     for k, v in repl.items():
         text = text.replace("{{" + k + "}}", str(v))
     if hasattr(sys.stdout, "reconfigure"):

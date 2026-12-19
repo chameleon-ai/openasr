@@ -249,6 +249,7 @@ fn bundled_registry_ordering_is_deterministic() {
             "mimo-v2.5-asr",
             "moonshine-tiny",
             "moss-transcribe-diarize",
+            "nemotron-3-diarization",
             "nemotron-3.5-transcribe-30b-a4b",
             "parakeet-tdt-0.6b-v3",
             "pyannote-segmentation-3.0",
@@ -343,6 +344,7 @@ fn bundled_catalog_public_ids_match_current_signed_release_projection() {
             "mimo-v2.5-asr",
             "moonshine-tiny",
             "moss-transcribe-diarize",
+            "nemotron-3-diarization",
             "nemotron-3.5-transcribe-30b-a4b",
             "parakeet-tdt-0.6b-v3",
             "pyannote-segmentation-3.0",
@@ -434,6 +436,10 @@ fn bundled_catalog_declares_speaker_diarization_capability_packs() {
         vec![
             (
                 "diarizen-large-s80-v2",
+                CatalogCapabilityRole::SpeakerSegmenter
+            ),
+            (
+                "nemotron-3-diarization",
                 CatalogCapabilityRole::SpeakerSegmenter
             ),
             (

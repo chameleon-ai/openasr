@@ -14,6 +14,22 @@ from render_card import card_type_for_catalog, pipeline_tag_for_catalog, pull_co
 
 
 class RenderCardTest(unittest.TestCase):
+    def test_nemotron_card_uses_fp16_pull(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "nemotron-3-diarization"],
+            text=True, encoding="utf-8", capture_output=True, check=True,
+        )
+        metadata = result.stdout.split("---", 2)[1]
+        self.assertNotIn("pipeline_tag:", metadata)
+        self.assertIn("  - speaker-diarization", metadata)
+        self.assertIn("openasr pull nemotron-3-diarization:fp16", result.stdout)
+        self.assertIn("nemotron-3-diarization-q8_0.oasr", result.stdout)
+        self.assertNotIn("Single **fp16** build", result.stdout)
+        self.assertNotIn("OPENASR_NEMOTRON_PACK", result.stdout)
+        self.assertIn("--anonymous-diarize --speaker-segmenter nemotron-3-diarization", result.stdout)
+        self.assertIn("OpenMDW-1.1", result.stdout)
+        self.assertNotIn("{{", result.stdout)
+
     def test_renderer_uses_repo_owned_template_and_prose(self) -> None:
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "moonshine-tiny"],

@@ -215,6 +215,26 @@ and release mirrors.
 Activation and revocation calls replay their exact transition before the same
 deployment seam. Qualification success alone never deploys anything.
 
+For one additional public capability pack, squash the signed change on
+main and dispatch `add-capability-pack.yml` with that full commit SHA and
+model ID before main advances. This calls the same protected deployment
+job with a commit binding in place of a release tag. The parent and
+candidate must verify under production keys. Only one new unaliased pack,
+the generation time and one epoch increment may differ. Existing models
+and GPU entries must remain unchanged. The gate downloads each pinned
+file anonymously and checks its size and digest. Both replicas must
+serve either exact signed pair. For partial rollout retry the same commit
+while it is still main. If deployment tooling needs repair, a single
+follow-up squash restricted to the workflow, gate, tests and documentation
+listed in `previous_pair` can retry the identical signed pair. A transport
+repair on top of the exact pinned credential repair may additionally touch
+the EdgeOne script and replica tests. Both intervening catalog pairs must
+match the candidate byte for byte. Retry transient project lookups only
+before local binding. A failed upload requires checking both sites. Dispatch
+with the new main SHA. Both signatures and all live-state checks still
+apply. Stop on any other state. Never lower the epoch.
+This operation does not authorize a binary release or GPU activation.
+
 ### Historical backend lookups
 
 Each published provider/ABI/target row retains its ID, minimum CLI and
@@ -255,3 +275,60 @@ python3 tooling/release-manifest/gpu_correctness_gate.py --help
 `backends-manifest.json`, its signing script, whole-engine Windows GPU
 sidecars, and the Desktop legacy kernel store/loader are retired authority.
 They must not be restored as a fallback release or activation path.
+
+### Reviewing a Windows backend reference
+
+A protected source change selects exactly one complete original release per
+target in `backend_reuse.json`. Use `source` (plain version), `source_commit`
+(peeled annotated tag) and `review` (null until evaluated). Keep prior rows so
+channel checks can reproduce their decisions. For a changed recipe, the
+maintainer reviews the original and candidate build inputs and independent
+test logs. The reviewed record describes those tests. It is not a device
+attestation and cannot substitute for code review, build provenance or signing.
+
+1. From a clean candidate checkout run
+   `python3 tooling/release-manifest/hosted_backend.py digest 0.2.4` with the
+   pinned workspace version. This hashes tracked inputs except the policy
+   itself, normalizing workspace versions. Record the full commit ID with the digest.
+2. Run the candidate neutral CLI on CUDA, HIP and Vulkan devices against the
+   original signed catalog. Check actual GPU use, successful local check and
+   transcription, a second offline run with the verified installation, and
+   rejection of a modified disposable copy. Keep private logs outside Git.
+3. Record `inputs_sha256`, `host_abi` (fingerprint) and `runs` under `review`.
+   Each provider has one sanitized `receipt` and its `sha256` over
+   `backend_catalog.json_bytes(receipt)`. The receipt binds the input digest,
+   source commit, target version, exact backend ID, plugin and archive hashes,
+   device, driver, tested executable, transcript and log hashes, and all five
+   passed checks. See `backend_reference.validate_review` for the strict schema.
+   Review original logs against the receipts. Never include private paths,
+   transcript text, credentials or device serial numbers.
+4. After the separate release approval, the two tag commits, signed live
+   catalog, original statement, staged host and released host are checked
+   independently. The reference never changes the source qualification subject.
+   The finalizer checks every original qualification signature and re-hashes
+   both releases. A reference must contain no new Windows GPU payloads.
+
+A source revocation, a changed live pair, a missing payload, or a changed
+reviewed input requires investigation. Do not regenerate receipts from a new
+digest without retesting the affected build.
+
+### Keeping a device review across delivery-only changes
+
+For a later commit of the same target version, set the optional
+`review_commit` alongside `source_commit` to the full Git commit ID
+whose input digest the three receipts already contain. Keep the original
+review and receipts intact. Fetch the complete history before validation.
+Without this field, the review must still match the target directly.
+
+The verifier recomputes the reviewed digest from that ancestor and compares
+both Git trees. Only content edits to existing regular files named in
+`backend_reference.REVIEW_ONLY` qualify. These cover catalog delivery,
+the review helper and its tests, selected documentation and the policy
+itself. Review the complete diff before tagging. A mode change, addition,
+deletion, rename or unlisted path requires fresh evidence. In particular,
+changes to the CLI, embedded help, build workflows, lockfiles, native code,
+signed catalogs or host ABI cannot use this exception.
+
+The target retains its own recipe digest. The original source release,
+attested hosts, signed assets, live catalogs and qualification checks
+remain mandatory. Never rewrite a receipt to match a later digest.

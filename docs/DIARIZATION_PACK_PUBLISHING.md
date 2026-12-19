@@ -12,7 +12,7 @@ from the architecture registry:
 | Speaker source | Families | Recording-local speaker path | Identity path |
 | --- | --- | --- | --- |
 | `native` | `moss-transcribe-diarize` | Decoder `[Sxx]` turns | Selected speaker embedder + shared Voice ID evidence/matching |
-| `external` | Every other built-in ASR family | FireRed Stream-VAD + selected segmenter + selected speaker embedder + automatic AHC/spectral clustering + overlap reconstruction | Shared Voice ID evidence/matching |
+| `external` | Every other built-in ASR family | Default local-activity segmentation + speaker embedding + clustering, or explicit Nemotron end-to-end diarization | Optional Voice ID evidence/matching |
 
 Exactly one recording-local source runs for a request. Native turns do not run
 the external segmenter/clusterer, but they do not bypass the speaker embedder:
@@ -42,6 +42,7 @@ file-pipeline design.
 | `wespeaker-voxceleb-resnet{34,152,221,293}-lm` | Optional speaker embedder and identity space (explicit `voice_id_embedder=wespeaker`) | fp16 | CC BY 4.0; not the default capability pack |
 | `pyannote-segmentation-3.0` | Default external local-activity segmenter | f32 | MIT, published |
 | `diarizen-large-s80-v2` | Optional external local-activity segmenter | fp16 | CC BY-NC 4.0, published; explicit non-commercial acceptance required |
+| `nemotron-3-diarization` | Explicit end-to-end file diarizer, up to eight speakers including overlap | fp16 (default), q8 | OpenMDW-1.1, Core 0.2.5 or newer |
 
 FireRed Stream-VAD is a vendored Apache-2.0 runtime asset rather than a separate
 user-installed capability pack.
@@ -197,6 +198,58 @@ The local override remains available for controlled qualification:
 ```bash
 export OPENASR_DIARIZEN_PACK=/path/to/diarizen-large-s80-v2-fp16.oasr
 ```
+
+### Nemotron 3 Diarization (FP16)
+
+The existing `speaker-segmenter` catalog role selects the file provider.
+Nemotron predicts recording-local speaker activity directly. It preserves
+speaker state across chunks and needs neither FireRed VAD nor clustering.
+Use anonymous mode to omit voice embeddings. Matching enrolled speakers with
+`--diarize` additionally needs a compatible local speaker embedder.
+
+Follow the [offline converter instructions](../tooling/nemotron/README.md) for
+pinned sources and SHA-256 verification. The FP16 pack uses the audio.cpp
+BF16 export of NVIDIA's [OpenMDW-1.1 checkpoint](https://huggingface.co/nvidia/Nemotron-3-Diarization/blob/52a432672732425e4c19765b9fec9b5810e6f4ba/README.md).
+Run with OpenASR 0.2.5 or newer and a previously installed ASR model:
+
+```bash
+openasr pull nemotron-3-diarization:fp16
+openasr transcribe meeting.wav --model xasr-zh-en --anonymous-diarize \
+    --speaker-segmenter nemotron-3-diarization
+```
+
+For an offline build, set `OPENASR_NEMOTRON_PACK` to a verified local
+FP16 or Q8_0 file instead of pulling. Unset it to test installed-pack resolution.
+For the smaller NVIDIA Q8_0 pack, use `openasr pull nemotron-3-diarization:q8`.
+FP16 takes precedence when both are installed. BF16 is conversion input only.
+
+#### Rehearse the installation offline
+
+Use a local FP16 pack and a two-reader English fixture with two distinct
+voices. For the Whisper Tiny Q8_0 path below, provide Qwen3 ForcedAligner
+0.6B Q4_K for word alignment. Anonymous mode skips the voice embedder.
+Use automatic placement on HIP hosts because this aligner rejects strict HIP.
+
+```sh
+export OPENASR_TEST_WHISPER=/path/to/whisper-tiny-q8_0.oasr
+export OPENASR_FORCED_ALIGNER_PACK=/path/to/qwen3-forced-aligner-0.6b-q4_k.oasr
+export OPENASR_TEST_WAV=/path/to/two-readers.wav
+cargo test --locked -p openasr-cli --test cli nemotron_staged_pack_lifecycle -- --ignored
+```
+
+The test signs a temporary catalog with the local development key. It uses
+a test version floor so the pre-release CLI can exercise the store. The
+authoring metadata requires Core and CLI 0.2.5. The test passes the pack
+to `pull --from`, clears the Nemotron path override, checks the installed
+route with real audio, and removes only the temporary installation. It
+also checks rejection of an edited catalog, a damaged pack, and an
+explicit offline request after removal. To return to the default pipeline,
+omit the segmenter option and supply its own required packs.
+
+For release handoff, run `onboarding_readiness.py` with the staged artifact
+root. Check the pinned hosted file and the catalog alias matrix. From an
+empty model store, pull via the signed candidate and transcribe offline
+without the path override. Repeat with the live catalog after deployment.
 
 ## Catalog signing
 

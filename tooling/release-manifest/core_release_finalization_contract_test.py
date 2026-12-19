@@ -359,7 +359,7 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         self.assertIn("resolve_tag_commit", finalize)
         self.assertIn("git/tags/${object_sha}", finalize)
         self.assertIn("gh attestation verify", finalize)
-        self.assertIn("--source-digest \"$tag_commit\"", finalize)
+        self.assertIn("--source-digest \"$backend_commit\"", finalize)
         self.assertIn("OPENASR_DEPLOY_CATALOG_RUN_ID", finalize)
         self.assertIn("gh run view", finalize)
         self.assertIn('"Deploy PublishedInert candidate catalog"', finalize)

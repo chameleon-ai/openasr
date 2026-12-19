@@ -1007,3 +1007,23 @@ languages = ["ar", "bg", "bn", "cs", "da", "de", "el", "en", "es", "et", "fi", "
 quants = ["q8_0", "ad_iq4_nl", "ad_q2_0_m"]
 recommended_quant = "ad_q2_0_m"
 upstream_release_date = "2026-11-16"
+
+["nemotron-3-diarization"]
+kind = "capability-pack"
+family = "nemotron-diarization"
+hf_repo = "chameleon-ai/nemotron-3-diarization"
+release_public = true
+size = "100m"
+display_name = "NVIDIA Nemotron 3 Diarization"
+license_name = "OpenMDW-1.1"
+license_source = "https://huggingface.co/nvidia/Nemotron-3-Diarization/blob/52a432672732425e4c19765b9fec9b5810e6f4ba/README.md"
+license_class = "permissive"
+languages = ["en", "zh"]
+quants = ["fp16", "q8_0"]
+recommended_quant = "fp16"
+min_core_version = "0.2.5"
+min_cli_version = "0.2.5"
+
+["nemotron-3-diarization".capability]
+feature = "speaker-diarization"
+role = "speaker-segmenter"

@@ -1,0 +1,39 @@
+# The Hub supports speaker-diarization as a search tag only.
+omit_pipeline_tag = true
+import_command = "python3 tooling/nemotron/convert_nemotron.py --source nemotron-3-diarization-bf16.gguf --out nemotron-3-diarization-fp16.oasr --quant fp16"
+local_quickstart = """
+# OpenASR 0.2.5 or newer, with xasr-zh-en already installed.
+openasr pull nemotron-3-diarization:fp16
+# For a smaller download, install this instead (FP16 wins if both are installed):
+# openasr pull nemotron-3-diarization:q8
+openasr transcribe meeting.wav --model xasr-zh-en --anonymous-diarize --speaker-segmenter nemotron-3-diarization
+"""
+tagline = "Nemotron 3 Diarization for local recordings"
+highlights = [
+  "**Speaker turns** — Sortformer tracks up to 8 speakers, including overlap.",
+  "**Anonymous mode** — Local speaker labels require no voice enrollment or speaker embedder.",
+  "**FP16 pack** — FP16 projections are converted from the audio.cpp BF16 export.",
+]
+intro = """
+Select this pack explicitly for local files. It produces speaker activity.
+Transcription requires a separate ASR model. Voice ID matching additionally
+requires a speaker embedder and enough clean speech.
+"""
+acknowledgement = """
+NVIDIA trained [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization).
+The Q8_0 pack uses the [NVIDIA Q8_0 export](https://huggingface.co/nvidia/Nemotron-3-Diarization/tree/52a432672732425e4c19765b9fec9b5810e6f4ba).
+The FP16 pack uses the [audio.cpp BF16 GGUF conversion](https://huggingface.co/audio-cpp/Nemotron-3-Diarization-GGUF/tree/647d39feaa0e91dca5ce355a95403837b76dff56), renames tensors,
+omits the extra auxiliary head and stores projection matrices as FP16.
+Original model by NVIDIA. GGUF conversion for audio.cpp. Retain the license and notices of origin when redistributing.
+See the [OpenMDW 1.1 terms](https://openmdw.ai/license/1-1/).
+"""
+
+[prose_locales."zh-CN"]
+tagline = "Nemotron 3 Diarization 本地录音说话人区分"
+highlights = [
+  "**说话人时间线** — Sortformer 最多区分 8 人，支持重叠语音。",
+  "**匿名模式** — 录音内的说话人标签无需注册声纹或加载声纹模型。",
+  "**FP16 模型包** — FP16 投影权重由 audio.cpp 的 BF16 导出文件转换而来。",
+]
+
+source_sha256 = "d9890cf8de4de21532371e05976925a5f3ebc467feee99e77e6062876b05e0ed"
