@@ -37,22 +37,33 @@ use crate::ggml_runtime::{
 /// context under that same ceiling, not a looser one.
 const OWNED_FRACTION_BASIS_POINTS: u64 = 9_500;
 
-/// Absolute driver/external-process reserve the residency plan holds back
-/// from the live free snapshot. The broker's own
-/// `DeviceMemoryPolicy::default()` keeps 256 MiB, but the device-wide counter
-/// is shared with the desktop and other DRM clients, which per-process
-/// attribution measured at 0.7-3.2 GiB during real runs; with 256 MiB the plan
-/// left too little live VRAM and context-buffer admission returned
-/// CapacityUnavailable on most 30 s slices. 1.5 GiB (a ~15.8 GiB device peak
-/// reference) still produced 6 retries on mikan, so the reserve is 3 GiB,
-/// covering the worst external-client reading (3.29 GiB) the attribution saw.
+/// Absolute reserve the residency plan holds back from the live free
+/// snapshot. The broker's own `DeviceMemoryPolicy::default()` keeps 256 MiB.
+///
+/// This is not an allowance for other applications: coherent per-client
+/// attribution (device-wide counter read before and after a walk of every
+/// DRM client) showed the desktop holds only ~0.1-0.4 GiB and the
+/// kernel/driver residual is <= 0.3 GiB. The earlier 3+ GiB "external client"
+/// readings were sub-second transients plus read skew during allocation
+/// churn, not a third-party tenant. What actually consumes the reserve is
+/// this process's own transient churn - prefill/KV growth and gallocr
+/// reallocation (measured at +0.81 GiB over the working set and ~+1.9 GiB
+/// over the inter-slice floor) - plus the context-buffer admission that runs
+/// against the live free heap: with 256 MiB the plan produced 10
+/// `CapacityUnavailable` context-buffer retries on mikan, with 1.5 GiB still
+/// 6, and with 3 GiB none in two consecutive runs. 3 GiB is therefore
+/// empirical transient headroom; revisit it if the transient measurements
+/// change.
 const BROKER_MINIMUM_HEADROOM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 
-/// Device-wide footprint of the context buffer plus KV/SSM/conv state for the
-/// longest (90 s) slice, including the desktop/driver baseline that shares
-/// the card. The floor is the recon's device-wide peak minus weights,
-/// measured on a 94 s clip (1,778,193,920 B); rounded up to 2 GiB to cover
-/// driver allocation spikes and slightly longer slices.
+/// Footprint of the context buffer plus KV/SSM/conv state for the longest
+/// slice. The desktop/driver share is small - coherent per-client attribution
+/// measured ~0.1-0.4 GiB for desktop clients and <= 0.3 GiB of kernel
+/// residual - so this is essentially this process's own non-weight working
+/// set, measured at ~1.09 GiB above the inter-slice floor (only 182 MiB of
+/// which is the scheduler's gallocr). 1 GiB matches that measurement; the
+/// 512 MiB admission margin and the headroom reserve cover the prefill
+/// transient above it (+0.81 GiB measured).
 const CONTEXT_AND_STATE_FOOTPRINT_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Extra live-free VRAM kept beyond the estimated graph/state footprint. The
