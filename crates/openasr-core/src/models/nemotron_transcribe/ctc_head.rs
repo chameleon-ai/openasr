@@ -162,11 +162,9 @@ impl CtcHeadRuntime {
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
         host_offload: Option<crate::ggml_runtime::HostWeightOffloadSpec>,
-        step_arena: std::sync::Arc<crate::ggml_runtime::GgmlSharedStepBufferPool>,
     ) -> Result<Self, CtcHeadError> {
         let mut runner =
             GgmlCpuGraphRunner::new(graph_config(backend)).map_err(ggml_err("runner_init"))?;
-        runner.share_step_buffer_pool(step_arena);
         if let Some(spec) = host_offload {
             runner.set_host_weight_offload(spec);
         }

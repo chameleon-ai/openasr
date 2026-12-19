@@ -4027,15 +4027,6 @@ impl GgmlCpuGraphRunner {
         *pool = GgmlStepBufferPool::new();
     }
 
-    /// Points this runner at the executor-scoped step arena so every runtime
-    /// instance of one executor reuses a single step-buffer admission.
-    pub(crate) fn share_step_buffer_pool(
-        &mut self,
-        pool: std::sync::Arc<GgmlSharedStepBufferPool>,
-    ) {
-        self.step_buffer_pool = pool;
-    }
-
     /// After any persistent graph session has been dropped, release scheduler
     /// gallocr buffers and the CPU step pool so a cached runner does not keep
     /// request-scoped compute residency. Uploaded weights and backend handles

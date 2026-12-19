@@ -745,11 +745,9 @@ impl NemotronTranscribeDecoderRuntime {
         max_positions: usize,
         backend: GgmlCpuGraphBackend,
         host_offload: Option<crate::ggml_runtime::HostWeightOffloadSpec>,
-        step_arena: std::sync::Arc<crate::ggml_runtime::GgmlSharedStepBufferPool>,
     ) -> Result<Self, NemotronTranscribeDecoderError> {
         let graph_config = decoder_graph_config(backend);
         let mut runner = GgmlCpuGraphRunner::new(graph_config).map_err(ggml_err("runner_init"))?;
-        runner.share_step_buffer_pool(step_arena);
         if let Some(spec) = host_offload {
             runner.set_host_weight_offload(spec);
         }

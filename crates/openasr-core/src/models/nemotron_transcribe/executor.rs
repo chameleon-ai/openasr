@@ -847,9 +847,6 @@ impl From<super::decoder_graph::NemotronTranscribeDecoderError>
 #[derive(Clone)]
 pub(crate) struct NemotronTranscribeGgmlExecutor {
     unified_runtimes: Arc<NemotronTranscribeUnifiedRuntimePool>,
-    /// Step-buffer arena shared by every runtime instance the span-bucketed
-    /// actor pool builds: they admit one step buffer instead of one each.
-    step_arena: Arc<crate::ggml_runtime::GgmlSharedStepBufferPool>,
 }
 
 impl Default for NemotronTranscribeGgmlExecutor {
@@ -857,7 +854,6 @@ impl Default for NemotronTranscribeGgmlExecutor {
         let max_committed_requested_bytes =
             crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
         Self {
-            step_arena: crate::ggml_runtime::new_shared_step_buffer_pool(),
             unified_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
                 "openasr-nemotron-transcribe-unified-owner",
                 AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
@@ -900,7 +896,6 @@ impl NemotronTranscribePreparedRuntime {
         backend: GgmlCpuGraphBackend,
         decoder_span: usize,
         scratch_arena_t_mel: usize,
-        step_arena: Arc<crate::ggml_runtime::GgmlSharedStepBufferPool>,
     ) -> Result<Self, NemotronTranscribeGgmlExecutorError> {
         let metadata = &preflight.metadata;
         let tokenizer =
@@ -949,14 +944,12 @@ impl NemotronTranscribePreparedRuntime {
             backend,
             host_offload.clone(),
             scratch_arena_t_mel,
-            Arc::clone(&step_arena),
         )?;
         let decoder = NemotronTranscribeDecoderRuntime::new_from_preflight(
             preflight,
             decoder_span,
             backend,
             host_offload.clone(),
-            Arc::clone(&step_arena),
         )?;
         // The CTC head and its aligner tokenizer ship in every pack. Fail
         // closed if the SPM metadata or its vocabulary is missing/invalid.
@@ -976,8 +969,7 @@ impl NemotronTranscribePreparedRuntime {
                 reason: error.to_string(),
             }
         })?;
-        let ctc_head =
-            CtcHeadRuntime::new_from_preflight(preflight, backend, host_offload, step_arena)?;
+        let ctc_head = CtcHeadRuntime::new_from_preflight(preflight, backend, host_offload)?;
         Ok(Self {
             tokenizer,
             embed_table,
@@ -1461,7 +1453,6 @@ impl NemotronTranscribeGgmlExecutor {
             required_span: stable_span,
         };
         let quote_preflight = preflight.clone();
-        let step_arena = Arc::clone(&self.step_arena);
         self.unified_runtimes.checkout_or_try_build_with(
             key,
             move || {
@@ -1476,7 +1467,6 @@ impl NemotronTranscribeGgmlExecutor {
                     backend,
                     decoder_span,
                     scratch_arena_t_mel,
-                    Arc::clone(&step_arena),
                 )
                 .map(|prepared| {
                     SystemMemoryOwner::without_allocation(NemotronTranscribeUnifiedRuntime {

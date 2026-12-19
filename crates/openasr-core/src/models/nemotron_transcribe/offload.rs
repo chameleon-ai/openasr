@@ -37,16 +37,7 @@ use crate::ggml_runtime::{
 /// context under that same ceiling, not a looser one.
 const OWNED_FRACTION_BASIS_POINTS: u64 = 9_500;
 
-/// Measured high-water of the per-graph step buffer (the metadata-context
-/// tensors bound into a backend buffer), from the step-buffer arena's
-/// `stage=step_buffer_arena` attribution on gfx1030: the decoder graph needs
-/// 3,250,270,720 B (3.03 GiB) and the encoder graph 1,297,610,624 B
-/// (1.21 GiB); with the arena retained they share one buffer, so the
-/// high-water is the decoder figure. This is a real, broker-accounted
-/// allocation, not a guess: quote it as part of the budget.
-const STEP_BUFFER_HIGH_WATER_BYTES: u64 = 3_250_270_720;
-
-/// True system headroom kept beyond the accounted step buffer: driver
+/// True system headroom kept beyond the scheduler's own graph plans: driver
 /// workspaces, allocation rounding and desktop/app transients that no
 /// ledger in this process covers. Coherent per-client attribution showed the
 /// desktop itself holds only ~0.1-0.4 GiB and the kernel/driver residual is
@@ -56,12 +47,17 @@ const STEP_BUFFER_HIGH_WATER_BYTES: u64 = 3_250_270_720;
 const SYSTEM_HEADROOM_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Absolute reserve the residency plan holds back from the live free
-/// snapshot: the measured step-buffer high-water plus 128 MiB of true system
-/// headroom. The broker's own `DeviceMemoryPolicy::default()` keeps a
-/// separate 256 MiB at admission time. Unlike the earlier flat 3 GiB
-/// heuristic, every byte here is either a measured allocation or explicitly
-/// labelled unaccounted headroom.
-const BROKER_MINIMUM_HEADROOM_BYTES: u64 = STEP_BUFFER_HIGH_WATER_BYTES + SYSTEM_HEADROOM_BYTES;
+/// snapshot. The metadata-context step buffer that once justified a 3.03 GiB
+/// reserve is gone: scheduler-backed graphs are prepared before their inputs
+/// are uploaded, so gallocr owns the graph tensors and the whole 33-clip suite
+/// binds no step buffer at all. What remains is true system headroom; the
+/// broker's own `DeviceMemoryPolicy::default()` keeps a separate 256 MiB at
+/// admission time. Re-measured on gfx1030 with mikan after the step buffer was
+/// removed: 128/256/512 MiB all resolve the same plan (only the MTP drafter
+/// offloaded, 13.11 GiB resident, 36-39 s) with no `CapacityUnavailable`; 1 GiB
+/// is the same plan and 2 GiB offloads three more expert layers for no gain,
+/// so the documented 128 MiB floor is kept.
+const BROKER_MINIMUM_HEADROOM_BYTES: u64 = SYSTEM_HEADROOM_BYTES;
 
 /// Footprint of the context buffer plus KV/SSM/conv state for the longest
 /// slice. The desktop/driver share is small - coherent per-client attribution
@@ -684,6 +680,23 @@ mod tests {
             assert!(
                 required <= ceiling,
                 "{name}: resident + graph + context + margin {required} exceeded {ceiling}"
+            );
+        }
+    }
+
+    /// The reduced reserve must keep the plan inside the ceiling on the
+    /// mid-size cards too, not just the 10 GiB one.
+    #[test]
+    fn twelve_and_sixteen_gib_cards_fit_the_residency_plan() {
+        let desktop = 1_476u64 * 1024 * 1024;
+        for gib in [12u64, 16] {
+            let total = gib * GIB;
+            let (required, ceiling, count) =
+                post_offload_footprint(Q2_PACK, total, desktop, 30, &recon_layer_bytes);
+            assert!(count > 0, "{gib} GiB: experts must be offloaded");
+            assert!(
+                required <= ceiling,
+                "{gib} GiB: resident + graph + context + margin {required} exceeded {ceiling}"
             );
         }
     }

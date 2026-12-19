@@ -558,14 +558,9 @@ impl NemotronTranscribeEncoderRuntime {
         backend: GgmlCpuGraphBackend,
         host_offload: Option<crate::ggml_runtime::HostWeightOffloadSpec>,
         scratch_arena_t_mel: Option<usize>,
-        step_arena: std::sync::Arc<crate::ggml_runtime::GgmlSharedStepBufferPool>,
     ) -> Result<Self, NemotronTranscribeEncoderError> {
         let graph_config = encoder_graph_config(backend);
         let mut runner = GgmlCpuGraphRunner::new(graph_config).map_err(ggml_err("runner_init"))?;
-        // Share the executor-scoped step arena before the arena probe runs
-        // its first graph, so the probe's context buffer is part of the same
-        // single admission every later instance reuses.
-        runner.share_step_buffer_pool(step_arena);
         if let Some(spec) = host_offload {
             runner.set_host_weight_offload(spec);
         }
