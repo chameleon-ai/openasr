@@ -430,7 +430,7 @@ fn tiny_redimnet_pack_bytes() -> Vec<u8> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn resolved_for(bytes: &[u8]) -> ResolvedCatalogPull {
@@ -443,7 +443,7 @@ fn resolved_for(bytes: &[u8]) -> ResolvedCatalogPull {
         suffix: "q8".to_string(),
         pull: "moonshine-tiny:q8".to_string(),
         filename: "moonshine-tiny-q8_0.oasr".to_string(),
-        url: "https://huggingface.co/OpenASR/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
+        url: "https://huggingface.co/chameleon-ai/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
         mirrors: Vec::new(),
         hf_revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
         sha256: sha256_hex(bytes),
@@ -491,7 +491,7 @@ fn catalog_for_resolved(resolved: &ResolvedCatalogPull) -> ModelCatalog {
             license: resolved.license.clone(),
             license_url: resolved.license_url.clone(),
             license_class: resolved.license_class.clone(),
-            hf_repo: "OpenASR/moonshine-tiny".to_string(),
+            hf_repo: "chameleon-ai/moonshine-tiny".to_string(),
             hf_revision: resolved.hf_revision.clone(),
             public: true,
             min_cli_version: "0.1.0".to_string(),
@@ -647,6 +647,7 @@ fn hf_token_only_attaches_to_the_huggingface_host() {
     assert!(!hf_token_allowed_for_host(Some("www.modelscope.cn")));
     // The weights worker and the Xet CDN it forwards to are always anonymous.
     assert!(!hf_token_allowed_for_host(Some("weights.openasr.org")));
+    assert!(!hf_token_allowed_for_host(Some("weights.openasr.cn")));
     assert!(!hf_token_allowed_for_host(Some("us.aws.cdn.hf.co")));
     assert!(!hf_token_allowed_for_host(Some("cdn-lfs.evil.example")));
     assert!(!hf_token_allowed_for_host(None));
@@ -663,7 +664,7 @@ fn modelscope_token_stays_on_the_initial_private_replica_request() {
         "https://www.modelscope.cn@other.example/models/openasr/model",
         "https://www.modelscope.cn/models/another-owner/model",
         "https://cdn.modelscope.cn/model",
-        "https://huggingface.co/OpenASR/model",
+        "https://huggingface.co/chameleon-ai/model",
     ] {
         assert!(!modelscope_token_allowed(pack, other));
         assert!(!modelscope_token_allowed(other, pack));
@@ -692,7 +693,7 @@ fn weights_worker_redirect_into_xet_is_followed_verbatim() {
     // verbatim (host unchanged) -- rewriting it back onto the worker would 404.
     // Same behavior as the direct huggingface.co source.
     let resolved = resolve_redirect_location(
-        "https://weights.openasr.org/OpenASR/moonshine-tiny/resolve/abc/model.oasr",
+        "https://weights.openasr.org/chameleon-ai/moonshine-tiny/resolve/abc/model.oasr",
         "https://us.aws.cdn.hf.co/repos/xx/blob?X-Amz-Signature=deadbeef",
     )
     .expect("xet redirect resolves");
@@ -709,7 +710,7 @@ fn mirror_source_redirect_into_us_aws_cdn_is_followed_verbatim() {
     // host-swapping it onto the mirror endpoint would 404. (`us.aws.cdn.hf.co` ends
     // with `.hf.co` but not `.huggingface.co`.)
     let resolved = resolve_redirect_location(
-        "https://hf-mirror.com/OpenASR/moonshine-tiny/resolve/abc/model.oasr",
+        "https://hf-mirror.com/chameleon-ai/moonshine-tiny/resolve/abc/model.oasr",
         "https://us.aws.cdn.hf.co/repos/xx/blob?X-Amz-Signature=deadbeef",
     )
     .expect("xet redirect resolves");
@@ -940,7 +941,7 @@ fn capability_pack_stays_pullable_and_importable_by_digest() {
     resolved.suffix = "fp16".to_string();
     resolved.pull = "redimnet2-b6-cn:fp16".to_string();
     resolved.filename = "redimnet2-b6-cn-fp16.oasr".to_string();
-    resolved.url = "https://huggingface.co/OpenASR/redimnet2-b6-cn/resolve/0123456789abcdef0123456789abcdef01234567/redimnet2-b6-cn-fp16.oasr".to_string();
+    resolved.url = "https://huggingface.co/chameleon-ai/redimnet2-b6-cn/resolve/0123456789abcdef0123456789abcdef01234567/redimnet2-b6-cn-fp16.oasr".to_string();
     let catalog = capability_pack_catalog_for_resolved(&resolved);
 
     let from_catalog = resolve_catalog_pull(
@@ -1016,7 +1017,7 @@ fn pull_falls_back_to_next_source_after_sha_mismatch() {
         client.urls(),
         vec![
             resolved.url.clone(),
-            "https://hf-mirror.com/OpenASR/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
+            "https://hf-mirror.com/chameleon-ai/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
         ]
     );
     let paths = paths_for(temp.path(), &resolved);
@@ -1192,6 +1193,25 @@ fn pull_does_not_fallback_after_runtime_validation_failure() {
 }
 
 #[test]
+fn china_weights_preserve_revision_and_digest_without_changing_global_pins() {
+    let pack = resolved_for(b"model");
+    let base = PullTarget::from_resolved(&pack).unwrap();
+    let sources = [DownloadSource::ModelScope, DownloadSource::Weights];
+    let targets = source_targets(&pack, &base, &sources).unwrap();
+    assert_eq!(targets.len(), 3);
+    assert!(targets[0].url.starts_with("https://www.modelscope.cn/"));
+    assert_eq!(
+        targets[1].url,
+        pack.url.replace("huggingface.co", "weights.openasr.cn")
+    );
+    assert_eq!(targets[1].sha256, pack.sha256);
+    let pinned = source_targets(&pack, &base, &[DownloadSource::Weights]).unwrap();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(targets[2].url, pinned[0].url);
+    assert!(pinned[0].url.starts_with("https://weights.openasr.org/"));
+}
+
+#[test]
 fn pull_falls_back_to_hf_mirror_after_weights_404() {
     // weights.openasr.org only proxies the chameleon-ai/* org; a file outside that
     // scope 404s there even though it exists on the other sources. The chain
@@ -1228,8 +1248,8 @@ fn pull_falls_back_to_hf_mirror_after_weights_404() {
     assert_eq!(
         client.urls(),
         vec![
-            "https://weights.openasr.org/OpenASR/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
-            "https://hf-mirror.com/OpenASR/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
+            "https://weights.openasr.org/chameleon-ai/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
+            "https://hf-mirror.com/chameleon-ai/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
         ]
     );
     let paths = paths_for(temp.path(), &resolved);
@@ -1272,7 +1292,7 @@ fn pull_falls_back_to_next_source_after_403_forbidden() {
         client.urls(),
         vec![
             resolved.url.clone(),
-            "https://hf-mirror.com/OpenASR/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
+            "https://hf-mirror.com/chameleon-ai/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
         ]
     );
     let paths = paths_for(temp.path(), &resolved);
@@ -1538,7 +1558,7 @@ fn pull_keeps_partial_when_meta_url_came_from_another_download_source() {
     // The partial was downloaded via the mirror; this pull resolves the
     // huggingface.co URL. Same content identity, different transport URL.
     let mirror_target = target.with_url(
-        "https://hf-mirror.com/OpenASR/moonshine-tiny/resolve/main/moonshine-tiny-q8_0.oasr"
+        "https://hf-mirror.com/chameleon-ai/moonshine-tiny/resolve/main/moonshine-tiny-q8_0.oasr"
             .to_string(),
     );
     write_partial_meta(
@@ -2357,8 +2377,11 @@ fn list_installed_packs_ignores_truncated_pack_with_record() {
     let target = PullTarget::from_resolved(&resolved).unwrap();
     let paths = pull_paths(temp.path(), &target).unwrap();
     ensure_storage_dir_within_root(temp.path(), &paths).unwrap();
-    fs::write(&paths.final_path, &bytes[..bytes.len() - 1]).unwrap();
+    // A writer rejects truncated objects. Simulate damage after publication.
+    fs::write(&paths.final_path, &bytes).unwrap();
     write_installed_record(&target, &paths).unwrap();
+    fs::write(&paths.final_path, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(write_installed_record(&target, &paths).is_err());
 
     assert!(list_installed_packs(temp.path()).unwrap().is_empty());
 }
@@ -2372,8 +2395,11 @@ fn pull_rejects_truncated_immutable_object_without_replacing_it() {
     let paths = pull_paths(temp.path(), &target).unwrap();
     ensure_storage_dir_within_root(temp.path(), &paths).unwrap();
     let corrupt = bytes[..bytes.len() - 1].to_vec();
-    fs::write(&paths.final_path, &corrupt).unwrap();
+    // A writer rejects truncated objects. Simulate damage after publication.
+    fs::write(&paths.final_path, &bytes).unwrap();
     write_installed_record(&target, &paths).unwrap();
+    fs::write(&paths.final_path, &corrupt).unwrap();
+    assert!(write_installed_record(&target, &paths).is_err());
     let mut client = FakeClient::with_responses(vec![ResponseSpec {
         status: 200,
         body: bytes,
@@ -3047,7 +3073,7 @@ fn installed_pack_alias_catalog() -> ModelCatalog {
             license: "Apache-2.0".to_string(),
             license_url: "https://example.test/license".to_string(),
             license_class: LicenseClass::Permissive,
-            hf_repo: "OpenASR/qwen3-asr-0.6b".to_string(),
+            hf_repo: "chameleon-ai/qwen3-asr-0.6b".to_string(),
             hf_revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
             public: true,
             min_cli_version: "0.1.0".to_string(),
@@ -3625,6 +3651,48 @@ fn install_backend_pack_downloads_verifies_and_extracts() {
 }
 
 #[test]
+fn verified_shared_runtime_can_repair_a_marker_but_not_reuse_a_damaged_plugin() {
+    let home = tempfile::tempdir().unwrap();
+    let plugin = minimal_pe_bytes();
+    let archive = tensile_zip_bytes();
+    let pack = hip_pack_resolved(&plugin, &archive);
+    let mut client = FakeClient::with_responses(vec![
+        ResponseSpec {
+            status: 200,
+            body: plugin,
+        },
+        ResponseSpec {
+            status: 200,
+            body: archive,
+        },
+    ]);
+    let installed =
+        install_backend_pack_with_client(&pack, home.path(), &mut client, |_| {}).unwrap();
+    cached_backend_runtime_objects(&pack, home.path()).unwrap();
+    let link = home.path().join("other.dll");
+    fs::hard_link(installed.dir.join(&installed.plugin_filename), &link).unwrap();
+    let mut allowed = BTreeSet::new();
+    let plan = backend_download_plan(home.path(), &pack, Some(&mut allowed), Some(0)).unwrap();
+    assert_eq!(plan.required_download_bytes, 0);
+    assert!(allowed.is_empty());
+    fs::remove_file(link).unwrap();
+    fs::write(installed.dir.join("backend.json"), b"invalid").unwrap();
+    assert!(read_and_verify_installed_backend(&installed.dir, &pack).is_err());
+    let plan = backend_download_plan(home.path(), &pack, Some(&mut allowed), Some(0)).unwrap();
+    assert_eq!(plan.required_download_bytes, 0);
+    assert!(allowed.is_empty());
+    let mut offline = FakeClient::with_responses(Vec::new());
+    install_backend_pack_with_client(&pack, home.path(), &mut offline, |_| {}).unwrap();
+    read_and_verify_installed_backend(&installed.dir, &pack).unwrap();
+
+    fs::write(installed.dir.join(installed.plugin_filename), b"invalid").unwrap();
+    let plan = backend_download_plan(home.path(), &pack, Some(&mut allowed), Some(0)).unwrap();
+    assert_eq!(plan.required_download_bytes, plan.plugin_bytes);
+    assert_eq!(allowed, BTreeSet::from([pack.files[0].sha256.clone()]));
+    assert!(read_and_verify_installed_backend(&installed.dir, &pack).is_err());
+}
+
+#[test]
 fn install_backend_pack_rechecks_min_cli_version_before_writing_or_downloading() {
     let home = tempfile::tempdir().unwrap();
     let plugin = minimal_pe_bytes();
@@ -3825,7 +3893,7 @@ fn backend_pack_download_plan_accounts_for_fresh_cached_and_partial_bytes() {
     // A mirror may restart an interrupted transfer, so the consent prompt
     // covers the whole DLL even while the progress estimate credits a prefix.
     let mut allowed = BTreeSet::new();
-    let bound = backend_download_plan(home.path(), &next, Some(&mut allowed)).unwrap();
+    let bound = backend_download_plan(home.path(), &next, Some(&mut allowed), None).unwrap();
     assert_eq!(bound.required_plugin_bytes, plugin.len() as u64);
     assert_eq!(bound.required_vendor_bytes, 0);
     assert_eq!(allowed, BTreeSet::from([next.files[0].sha256.clone()]));
@@ -4099,6 +4167,62 @@ fn installed_backend_load_images_skips_tampered_non_dll_archive_payload() {
         Err(PullError::ShaMismatch { .. })
     ));
     read_and_verify_installed_backend_for_activation(&installed.dir, &resolved).unwrap();
+}
+
+#[test]
+fn hip_activation_rehashes_every_image_and_reports_first_manifest_error() {
+    let home = tempfile::tempdir().unwrap();
+    let plugin = minimal_pe_bytes();
+    let entries = [
+        ("a.dll", b"first".as_slice()),
+        ("b.DLL", b"second".as_slice()),
+    ];
+    let archive = backend_zip_bytes(&entries);
+    let mut resolved = hip_pack_resolved(&plugin, &archive);
+    let files: Vec<_> = entries
+        .iter()
+        .map(|(name, data)| InstalledBackendMaterializedFile {
+            relative_path: format!("rocblas/library/{name}"),
+            size_bytes: data.len() as u64,
+            sha256: sha256_hex(data),
+        })
+        .collect();
+    resolved.files[1].extracted_tree_sha256 = Some(materialized_tree_sha256(&files));
+    let mut client = FakeClient::with_responses(vec![
+        ResponseSpec {
+            status: 200,
+            body: plugin.clone(),
+        },
+        ResponseSpec {
+            status: 200,
+            body: archive,
+        },
+    ]);
+    let installed =
+        install_backend_pack_with_client(&resolved, home.path(), &mut client, |_| {}).unwrap();
+    let check = || read_and_verify_installed_backend_for_activation(&installed.dir, &resolved);
+    check().unwrap();
+
+    // A successful pass must not authorize the next pass, even for same-size edits.
+    let last = installed.dir.join(&files[1].relative_path);
+    fs::write(&last, b"SECOND").unwrap();
+    assert!(matches!(check(), Err(PullError::ShaMismatch { path, .. }) if path == last));
+    // Backend initialization can also run inside a single-worker inference pool.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    assert!(
+        matches!(pool.install(check), Err(PullError::ShaMismatch { path, .. }) if path == last)
+    );
+    let first = installed.dir.join(&files[0].relative_path);
+    fs::write(&first, b"x").unwrap();
+    assert!(matches!(check(), Err(PullError::SizeMismatch { path, .. }) if path == first));
+    let plugin_path = installed.dir.join(&installed.plugin_filename);
+    let mut changed = plugin;
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(&plugin_path, changed).unwrap();
+    assert!(matches!(check(), Err(PullError::ShaMismatch { path, .. }) if path == plugin_path));
 }
 
 #[test]
@@ -6958,4 +7082,122 @@ fn signed_url_chain_does_not_fall_back_after_a_client_400() {
         vec![urls[0].clone()],
         "400 must fail closed on the first signed URL"
     );
+}
+
+#[test]
+fn model_and_capability_updates_preserve_the_last_verified_pack() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let asr = tiny_pack_bytes();
+    let speaker = tiny_redimnet_pack_bytes();
+    let mut capability = resolved_for(&speaker);
+    capability.model_id = "redimnet2-b6-cn".into();
+    capability.quant = "fp16".into();
+    capability.suffix = "fp16".into();
+    capability.pull = "redimnet2-b6-cn:fp16".into();
+    capability.requested = capability.pull.clone();
+    capability.filename = "redimnet2-b6-cn-fp16.oasr".into();
+    capability.url = format!(
+        "https://huggingface.co/chameleon-ai/redimnet2-b6-cn/resolve/{}/{}",
+        capability.hf_revision, capability.filename
+    );
+    let catalog = capability_pack_catalog_for_resolved(&capability);
+    let capability = resolve_catalog_pull(
+        &catalog,
+        &CatalogPullRequest {
+            reference: capability.pull,
+            quant: None,
+            size: None,
+        },
+    )
+    .unwrap();
+    for (mut target, bytes) in [(resolved_for(&asr), asr), (capability, speaker.clone())] {
+        let client = || {
+            FakeClient::with_responses(vec![ResponseSpec {
+                status: 200,
+                body: bytes.clone(),
+            }])
+        };
+        let mut contended = false;
+        let old = pull_model_pack_with_client(
+            &target,
+            home,
+            &mut client(),
+            PullOptions::for_tests(),
+            |event| {
+                if matches!(event, PullProgress::Downloading { .. }) && !contended {
+                    let err = pull_model_pack_with_client(
+                        &target,
+                        home,
+                        &mut client(),
+                        PullOptions::for_tests(),
+                        |_| {},
+                    )
+                    .unwrap_err();
+                    assert!(matches!(err, PullError::LockHeld { .. }));
+                    contended = true;
+                }
+            },
+        )
+        .unwrap();
+        assert!(contended);
+        target.sha256 = "0".repeat(64);
+        let paths = paths_for(home, &target);
+        for cancel in [true, false] {
+            let interrupt = std::cell::Cell::new(false);
+            let err = pull_model_pack_with_client_and_cancel(
+                &target,
+                home,
+                &mut client(),
+                PullOptions::for_tests(),
+                |event| {
+                    if matches!(event, PullProgress::Downloading { .. }) {
+                        let remove =
+                            crate::default_selection::uninstall(home, &old.pull, None, None);
+                        assert!(
+                            matches!(
+                                remove,
+                                Err(crate::default_selection::DefaultSelectionError::Pull(
+                                    PullError::LockHeld { .. }
+                                ))
+                            ),
+                            "concurrent removal: {remove:?}"
+                        );
+                        interrupt.set(cancel);
+                    }
+                },
+                || interrupt.get(),
+                || false,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                (cancel, err),
+                (true, PullError::Canceled { .. }) | (false, PullError::ShaMismatch { .. })
+            ));
+            assert!(!paths.partial_path.exists() && !paths.partial_meta_path.exists());
+            assert_eq!(find_installed_pack(home, &old.pull).unwrap().unwrap(), old);
+            assert_eq!(fs::read(&old.path).unwrap(), bytes);
+        }
+    }
+    remove_model_pack(home, "moonshine-tiny:q8")
+        .unwrap()
+        .unwrap();
+    let packs = list_installed_packs(home).unwrap();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0].pull, "redimnet2-b6-cn:fp16");
+    assert_eq!(fs::read(&packs[0].path).unwrap(), speaker);
+}
+
+#[test]
+fn hashed_backend_image_includes_header_and_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.dll");
+    for length in [0, 1, 4095, 4096, 4097, 70000] {
+        let bytes: Vec<_> = (0..length).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let (size, digest, head) = hashed_backend_image(&path).unwrap();
+        assert_eq!((size, digest), file_size_and_sha256(&path).unwrap());
+        assert_eq!(head, &bytes[..length.min(4096)]);
+        assert!(check_backend_head(&path, BackendFileFormat::NativeLibrary, &head).is_err());
+    }
 }

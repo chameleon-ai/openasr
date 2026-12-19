@@ -5,6 +5,7 @@ pub(crate) fn blocking_client(
     timeout: Duration,
 ) -> Result<reqwest::blocking::Client, reqwest::Error> {
     reqwest::blocking::Client::builder()
+        .use_preconfigured_tls(webpki_client_config())
         .connect_timeout(connect_timeout)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(10))
@@ -36,6 +37,7 @@ pub(crate) fn blocking_client_no_redirect(
     connect_timeout: Duration,
 ) -> Result<reqwest::blocking::Client, reqwest::Error> {
     reqwest::blocking::Client::builder()
+        .use_preconfigured_tls(webpki_client_config())
         .connect_timeout(connect_timeout)
         .timeout(None)
         .redirect(reqwest::redirect::Policy::none())
@@ -60,6 +62,7 @@ pub(crate) const HF_MIRROR_ENDPOINT: &str = "https://hf-mirror.com";
 /// `/resolve/...` endpoint and transparently passes through the 302 into the Xet
 /// CDN. Used by [`DownloadSource::Weights`](crate::DownloadSource::Weights) as a
 /// China-chain fallback after ModelScope, and as an overseas fallback.
+pub(crate) const CHINA_WEIGHTS_ENDPOINT: &str = "https://weights.openasr.cn";
 pub(crate) const WEIGHTS_ENDPOINT: &str = "https://weights.openasr.org";
 
 pub(crate) fn apply_default_hf_mirror(url: &str) -> String {
@@ -175,6 +178,23 @@ fn split_scheme_host(url: &str) -> Option<(&str, &str)> {
     Some((&url[..rest_start], &url[rest_start..]))
 }
 
+/// Preserve the ring-only distribution policy without relying on process defaults.
+/// ring lacks PQ support; changing providers requires distribution review.
+pub fn tls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Keep Core downloads on Mozilla roots across reqwest's change of default verifier.
+pub fn webpki_client_config() -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(tls_provider().into())
+        .with_safe_default_protocol_versions()
+        .expect("ring supports TLS 1.2 and TLS 1.3")
+        .with_root_certificates(rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+        .with_no_client_auth()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{rewrite_cdn_redirect_to_mirror, rewrite_to_mirror, split_scheme_host};
@@ -182,8 +202,8 @@ mod tests {
 
     #[test]
     fn rewrites_only_huggingface_host_and_only_when_endpoint_set() {
-        let pinned = "https://huggingface.co/OpenASR/whisper/resolve/main/model.gguf";
-        let mirrored = "https://hf-mirror.com/OpenASR/whisper/resolve/main/model.gguf";
+        let pinned = "https://huggingface.co/chameleon-ai/whisper/resolve/main/model.gguf";
+        let mirrored = "https://hf-mirror.com/chameleon-ai/whisper/resolve/main/model.gguf";
         assert_eq!(
             rewrite_to_mirror(pinned, Some("https://hf-mirror.com")),
             mirrored
@@ -202,17 +222,17 @@ mod tests {
         // A huggingface.co catalog object path is rewritten like any other HF
         // URL; identity vs transport for live catalog.openasr.org lives in
         // `transport.rs`.
-        let pinned = "https://huggingface.co/OpenASR/catalog/resolve/main/catalog.json";
+        let pinned = "https://huggingface.co/chameleon-ai/catalog/resolve/main/catalog.json";
         assert_eq!(
             rewrite_to_mirror(pinned, Some(CANONICAL_CATALOG_ENDPOINT)),
-            "https://catalog.openasr.org/OpenASR/catalog/resolve/main/catalog.json"
+            "https://catalog.openasr.org/chameleon-ai/catalog/resolve/main/catalog.json"
         );
         // The sibling signature object rides the same host swap.
         let signature =
-            "https://huggingface.co/OpenASR/catalog/resolve/main/catalog.signature.json";
+            "https://huggingface.co/chameleon-ai/catalog/resolve/main/catalog.signature.json";
         assert_eq!(
             rewrite_to_mirror(signature, Some(CANONICAL_CATALOG_ENDPOINT)),
-            "https://catalog.openasr.org/OpenASR/catalog/resolve/main/catalog.signature.json"
+            "https://catalog.openasr.org/chameleon-ai/catalog/resolve/main/catalog.signature.json"
         );
         // Custom / local catalog sources are never rewritten onto the endpoint.
         assert_eq!(

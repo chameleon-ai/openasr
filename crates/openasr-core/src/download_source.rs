@@ -190,7 +190,7 @@ mod tests {
             suffix: "q8".to_string(),
             pull: "moonshine-tiny:q8".to_string(),
             filename: "moonshine-tiny-q8_0.oasr".to_string(),
-            url: "https://huggingface.co/OpenASR/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
+            url: "https://huggingface.co/chameleon-ai/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string(),
             mirrors: Vec::new(),
             hf_revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
             sha256: "a".repeat(64),
@@ -407,14 +407,14 @@ mod tests {
         assert_eq!(DownloadSource::Hf.url_for(&pull), Some(pull.url.clone()));
         assert_eq!(
             DownloadSource::HfMirror.url_for(&pull),
-            Some("https://hf-mirror.com/OpenASR/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string())
+            Some("https://hf-mirror.com/chameleon-ai/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string())
         );
         // The worker source swaps only the huggingface.co host onto
         // weights.openasr.org; the signed /resolve/<rev>/<file> path is preserved
         // verbatim so the Xet redirect (and sha256) stay intact.
         assert_eq!(
             DownloadSource::Weights.url_for(&pull),
-            Some("https://weights.openasr.org/OpenASR/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string())
+            Some("https://weights.openasr.org/chameleon-ai/moonshine-tiny/resolve/0123456789abcdef0123456789abcdef01234567/moonshine-tiny-q8_0.oasr".to_string())
         );
         assert_eq!(
             DownloadSource::ModelScope.url_for(&pull),

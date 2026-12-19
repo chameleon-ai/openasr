@@ -772,7 +772,7 @@ fn discover_bundled_cpu_modules()
         let bytes = std::fs::read(&path)
             .map_err(|error| BackendPluginActivationError::BundledDirectory(error.to_string()))?;
         if bytes.len() as u64 != file.size_bytes
-            || format!("{:x}", Sha256::digest(&bytes)) != file.sha256
+            || hex::encode(Sha256::digest(&bytes)) != file.sha256
         {
             return Err(BackendPluginActivationError::BundledDirectory(format!(
                 "bundled backend file '{}' failed integrity verification",
@@ -1208,6 +1208,11 @@ pub(crate) fn lock_verified_backend_load_files(
 
 fn activate_selected_backend_plugin()
 -> Result<Option<ActivatedBackendRuntime>, BackendPluginActivationError> {
+    // A rescue daemon must not reach the failed plugin even during
+    // device enumeration, before its first CPU-only request arrives.
+    if crate::backend_distribution::supervised_cpu_only() {
+        return Ok(None);
+    }
     if !ggml_backend_dl_build_enabled() {
         return Err(BackendPluginActivationError::DynamicLoadingUnavailable);
     }
@@ -2164,6 +2169,36 @@ unsafe fn cstr_lossy(value: *const c_char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supervised_cpu_rescue_skips_even_a_broken_activation_record() {
+        use crate::backend_distribution::{DaemonRecovery, SERVER_INSTANCE_TOKEN_ENV};
+        let home = tempfile::tempdir().unwrap();
+        let selector = crate::backend_distribution::activated_backend_path(home.path());
+        std::fs::create_dir_all(selector.parent().unwrap()).unwrap();
+        std::fs::write(&selector, "broken").unwrap();
+        let launch = DaemonRecovery::launch_environment(true);
+        let (key, value) = launch
+            .iter()
+            .find(|(key, _)| key == crate::ggml_runtime::GgmlCpuGraphConfig::BACKEND_ENV)
+            .expect("CPU rescue policy");
+        for managed in [false, true] {
+            crate::test_process_env::with_test_process_env(
+                [
+                    ("OPENASR_HOME", Some(home.path().as_os_str().to_owned())),
+                    (key.as_str(), Some(value.clone().into())),
+                    (SERVER_INSTANCE_TOKEN_ENV, managed.then(|| "test".into())),
+                ],
+                || {
+                    assert_eq!(crate::backend_distribution::supervised_cpu_only(), managed);
+                    if managed {
+                        assert!(matches!(activate_selected_backend_plugin(), Ok(None)));
+                    }
+                },
+            );
+        }
+        assert_eq!(std::fs::read_to_string(selector).unwrap(), "broken");
+    }
 
     #[test]
     fn physical_memory_identity_requires_one_consistent_nonzero_gpu_uuid() {

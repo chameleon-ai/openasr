@@ -370,11 +370,9 @@ fn main() {
         ));
     // A normal build and a test build can link the same native sources in
     // different Cargo OUT_DIRs and stage both sets of DLLs beside one exe.
-    // Keep the neutral host (SHARED) and CPU plugins (MODULE) byte-identical
+    // Keep the neutral host (SHARED) and CPU/Vulkan plugins (MODULE) byte-identical
     // across those links. The embedded PE contract still covers timestamps.
-    if use_backend_dl
-        && target == "x86_64-pc-windows-msvc"
-        && !(feat_cuda || feat_hip || build_vulkan || feat_sycl)
+    if use_backend_dl && target == "x86_64-pc-windows-msvc" && !(feat_cuda || feat_hip || feat_sycl)
     {
         for kind in ["SHARED", "MODULE"] {
             configure.arg(format!(
@@ -459,7 +457,7 @@ fn main() {
         // (src/ggml-cpu/CMakeLists.txt: "MSVC is not supported for ARM, use
         // clang"), so the arm64 cross must be compiled with clang-cl. clang-cl
         // still consumes the MSVC ARM64 headers/libs (the INCLUDE/LIB/PATH env
-        // that msvc_tool.env() exports below); CMAKE_<LANG>_COMPILER_TARGET makes
+        // that msvc_tool.get_envs() exports below); CMAKE_<LANG>_COMPILER_TARGET makes
         // CMake pass `--target=arm64-pc-windows-msvc` so clang-cl emits ARM64
         // objects. GGML_NATIVE is already OFF for a cross build, and there are no
         // check_cxx_source_runs() probes on this path (the ARM feature detection
@@ -707,7 +705,7 @@ fn main() {
                 .arg(format!("-DCMAKE_C_COMPILER={cl}"))
                 .arg(format!("-DCMAKE_CXX_COMPILER={cl}"));
         }
-        for (key, val) in tool.env() {
+        for (key, val) in tool.get_envs() {
             configure.env(key, val);
         }
     }
@@ -730,7 +728,7 @@ fn main() {
             .env("CudaToolkitDir", path);
     }
     if let Some(tool) = msvc_tool.as_ref() {
-        for (key, val) in tool.env() {
+        for (key, val) in tool.get_envs() {
             build.env(key, val);
         }
     }
@@ -1242,10 +1240,11 @@ fn emit_backend_host_abi(
     // Schema 3 makes signed-catalog activation enforcement part of the host
     // contract.  A schema-2 host ignores the catalog activation field, so it
     // must never consider a newly published-inert optional module compatible.
-    // Only the Windows x64 plugin host implements local trials. Keep the
-    // existing build contract for every other target.
+    // V2 honors the supervisor's CPU-only launch before touching the DLL
+    // and a forced fresh check after a failed local trial. A v1 host silently
+    // ignores those constraints. Keep the contract stable for other targets.
     let policy = if target == "x86_64-pc-windows-msvc" && backend_dl {
-        "local-trial-v1"
+        "local-trial-v2-rescue"
     } else {
         "activated-catalog-v1"
     };
@@ -1311,7 +1310,7 @@ fn hash_named_files(paths: &[PathBuf]) -> String {
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 fn normalize_abi_source_newlines(bytes: &[u8]) -> Vec<u8> {
@@ -1332,7 +1331,7 @@ fn normalize_abi_source_newlines(bytes: &[u8]) -> Vec<u8> {
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 fn parse_backend_api_version(path: &Path) -> u32 {
@@ -2236,7 +2235,7 @@ fn msvc_bin_tool(target: &str, tool: &str) -> Command {
         let path = cl.path().with_file_name(tool);
         if path.is_file() {
             let mut command = Command::new(path);
-            for (key, value) in cl.env() {
+            for (key, value) in cl.get_envs() {
                 command.env(key, value);
             }
             return command;

@@ -72,8 +72,7 @@ use openasr_core::{
     load_local_catalog_file_with_identity, load_model_catalog, model_install_license_decision,
     native_runtime_realtime_capabilities_for_path,
     native_runtime_transcription_capabilities_for_path, openasr_home,
-    remove_model_pack_with_execution_services, resolve_catalog_model_pack_from_path,
-    resolve_catalog_pull, resolve_installed_pack_reference,
+    resolve_catalog_model_pack_from_path, resolve_catalog_pull, resolve_installed_pack_reference,
     resolve_installed_pack_reference_with_catalog, resolve_launch_pack, resolve_runtime_catalog,
     runtime_registry,
 };
@@ -106,7 +105,7 @@ const MIN_FREE_DISK_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
 // upload to its temp file: frequent enough to catch a disk filling up
 // mid-upload, infrequent enough that the statvfs probe doesn't dominate I/O.
 const DISK_SPACE_CHECK_INTERVAL_BYTES: u64 = 8 * 1024 * 1024;
-const SERVER_INSTANCE_TOKEN_ENV: &str = "OPENASR_SERVER_INSTANCE_TOKEN";
+use openasr_core::backend_distribution::SERVER_INSTANCE_TOKEN_ENV;
 const MAX_CONCURRENT_PULL_JOBS_PER_HOME: usize = 1;
 const PULL_JOB_PROGRESS_PERSIST_INTERVAL_BYTES: u64 = 8 * 1024 * 1024;
 const PULL_JOB_PROGRESS_PERSIST_INTERVAL: Duration = Duration::from_secs(1);
@@ -595,12 +594,10 @@ fn tls_identity_from_der(
     let certificate_der = CertificateDer::from(certificate_der);
     let private_key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(private_key_der));
     let certificate_sha256 = certificate_fingerprint_sha256(certificate_der.as_ref());
-    let config = rustls::ServerConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(vec![certificate_der.clone()], private_key_der)?;
+    let config = rustls::ServerConfig::builder_with_provider(openasr_core::tls_provider().into())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate_der.clone()], private_key_der)?;
     Ok(TlsIdentity {
         acceptor: TlsAcceptor::from(Arc::new(config)),
         pairing_safety_code: pairing_safety_code_for_certificate_fingerprint(&certificate_sha256),

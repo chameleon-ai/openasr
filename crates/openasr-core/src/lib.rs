@@ -16,6 +16,7 @@ mod catalog_series;
 mod cuda_targets;
 mod file_identity;
 mod http;
+pub use http::{tls_provider, webpki_client_config};
 mod pe_image_identity;
 mod qualification_manifest_security;
 mod transcript_text;
@@ -138,14 +139,15 @@ pub use api::backend::{
     ExecutionTarget, FailureCategory, FailureGpuMemoryContext, GgmlAbortCallbackGuard,
     NATIVE_RUNTIME_MODEL_ID_AUTO, NativeBackend, NativeBackendBatch, NativeBackendExecutor,
     NativeRuntimeModelAdapter, NativeRuntimeModelIdSource, NativeRuntimeModelIdentity,
-    NativeRuntimeModelIdentityError, RequestAttemptId, RequestAttemptIdError,
-    RequestExecutionContext, RequestSource, Segment, SliceBoundaryControl, Transcription,
-    TranscriptionBackend, TranscriptionControl, TranscriptionRequest, TranscriptionTask,
-    TruncatedDecode, WordTimestamp, add_segment_word_timestamps, align_plain_transcript_to_audio,
-    describe_native_runtime_model_mismatch, format_failure_context_line,
-    format_request_context_line, native_adapter_supports_source_language_hint,
-    native_runtime_model_adapter_for_path, native_runtime_model_adapter_for_verified_pack,
-    native_runtime_model_refs_match, native_runtime_realtime_capabilities_for_path,
+    NativeRuntimeModelIdentityError, RecordingRequirements, RequestAttemptId,
+    RequestAttemptIdError, RequestExecutionContext, RequestSource, Segment, SliceBoundaryControl,
+    Transcription, TranscriptionBackend, TranscriptionControl, TranscriptionRequest,
+    TranscriptionTask, TruncatedDecode, WordTimestamp, add_segment_word_timestamps,
+    align_plain_transcript_to_audio, describe_native_runtime_model_mismatch,
+    format_failure_context_line, format_request_context_line,
+    native_adapter_supports_source_language_hint, native_runtime_model_adapter_for_path,
+    native_runtime_model_adapter_for_verified_pack, native_runtime_model_refs_match,
+    native_runtime_realtime_capabilities_for_path,
     native_runtime_transcription_capabilities_for_path, refine_existing_transcription_timeline,
     resolve_local_native_runtime_model_identity, validate_local_native_model_pack_path,
     verify_native_runtime_model_pack_path,
@@ -503,12 +505,13 @@ pub use registry::{
     CatalogError, CatalogExecutionActivationMode, CatalogExecutionApprovalCell,
     CatalogExecutionApprovalDecision, CatalogExecutionApprovalSet, CatalogExecutionCaptureMode,
     CatalogExecutionOutputPlan, CatalogExecutionPlacement, CatalogExecutionProvider,
-    CatalogExecutionReuseMode, CatalogExecutionSchedulerMode, CatalogLanguageMode, CatalogMirror,
-    CatalogModel, CatalogModelKind, CatalogProse, CatalogPullRequest, CatalogQuant,
-    CatalogQuantPerf, CatalogQuantRecommendationProfile, CatalogRefresh, CatalogSpeakerSource,
-    CatalogWordTimestampSource, LicenseClass, LocalCatalogEnvOverride, ModelAvailability,
-    ModelCard, ModelCatalog, ModelInstallLicenseDecision, ModelRef, ModelResolutionError,
-    ModelVariantMetadata, OPENASR_CATALOG_FILE_ENV_VAR, OPENASR_CATALOG_IDENTITY_ENV_VAR,
+    CatalogExecutionReuseMode, CatalogExecutionSchedulerMode, CatalogInstallAdvice,
+    CatalogLanguageMode, CatalogMirror, CatalogModel, CatalogModelKind, CatalogProse,
+    CatalogPullRequest, CatalogQuant, CatalogQuantPerf, CatalogQuantRecommendationProfile,
+    CatalogRefresh, CatalogSpeakerSource, CatalogWordTimestampSource, LicenseClass,
+    LocalCatalogEnvOverride, ModelAvailability, ModelCard, ModelCatalog,
+    ModelInstallLicenseDecision, ModelRef, ModelResolutionError, ModelVariantMetadata,
+    OPENASR_CATALOG_FILE_ENV_VAR, OPENASR_CATALOG_IDENTITY_ENV_VAR,
     OPENASR_CATALOG_REFRESH_ENV_VAR, RegistryError, ResolvedCatalogBackendPull,
     ResolvedCatalogPull, ResolvedModel, ResolvedRuntimeModelRef, RuntimeModelRefSource,
     RuntimeModelResolutionError, RuntimeRegistryError, canonical_quant_tag, current_cli_version,

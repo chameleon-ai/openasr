@@ -42,14 +42,13 @@ async fn spawn_test_tls_json_server(
     let private_key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(
         certified.serialize_private_key_der(),
     ));
-    let tls_config = rustls::ServerConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![certificate_der], private_key_der)
-    .unwrap();
+    let tls_config =
+        rustls::ServerConfig::builder_with_provider(openasr_core::tls_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate_der], private_key_der)
+            .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(tls_config));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();

@@ -60,16 +60,33 @@ def select_matrix(
 ) -> list[dict[str, Any]]:
     if skip_windows:
         rows = without_windows_rows(rows)
-    if only_target == "":
-        return rows
-    selected = [row for row in rows if row.get("target") == only_target]
+    # The input also defines the per-target qualification cells. Keep it
+    # intact for diagnostics and signing. Coalesce only the physical builds.
+    if only_target:
+        exact = [row for row in rows if row.get("target") == only_target]
+        if exact:
+            return exact
+    builds = []
+    grouped = set()
+    for row in rows:
+        provider = row.get("provider")
+        if (row.get("distribution") == "plugin" and provider in {"cuda", "hip"}
+                and not row.get("experimental")):
+            if provider not in grouped:
+                builds.append(shared_row(provider, rows))
+                grouped.add(provider)
+        else:
+            builds.append(row)
+    if not only_target:
+        return builds
+    selected = [row for row in builds if row.get("target") == only_target]
     if not selected:
         if skip_windows:
             raise SystemExit(
                 f"unknown only_target {only_target!r} under skip-windows; expected one of: "
-                + ", ".join(known_targets(rows))
+                + ", ".join(known_targets(rows + builds))
             )
-        expected = ", ".join(known_targets(rows))
+        expected = ", ".join(known_targets(rows + builds))
         raise SystemExit(
             f"unknown only_target {only_target!r}; expected one of: {expected}"
         )

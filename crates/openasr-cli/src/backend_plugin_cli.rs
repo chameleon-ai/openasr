@@ -20,14 +20,22 @@ fn isolated_provider_command(as_json: bool) -> Result<()> {
 }
 
 // Stop a wedged driver even during initial discovery. Downloads reset the
-// deadline on progress. Each transcription child has its own 90s timeout.
-fn driver_watchdog(machine: bool, preparing: bool) -> std::sync::mpsc::SyncSender<()> {
+// deadline on progress. Only local verification needs room for a GPU check
+// (90s), four CPU passes (90s each) and cleanup (30s).
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(480);
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(240);
+
+fn driver_watchdog(machine: bool, preparing: bool) -> std::sync::mpsc::SyncSender<Duration> {
     let (pulse, rx) = std::sync::mpsc::sync_channel(1);
-    let timeout = Duration::from_secs(if preparing { 240 } else { 60 });
+    let mut timeout = if preparing {
+        PREPARE_TIMEOUT
+    } else {
+        Duration::from_secs(60)
+    };
     std::thread::spawn(move || {
         loop {
             match rx.recv_timeout(timeout) {
-                Ok(()) => continue,
+                Ok(next) => timeout = next,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if machine {
@@ -127,7 +135,9 @@ fn run_provider(
     anyhow::ensure!(
         cfg!(all(windows, target_arch = "x86_64"))
             && openasr_core::ggml_runtime::backend_plugin_host_available(),
-        "Optional plugins require the Windows x64 dynamic host. Run 'openasr doctor' for this build's devices."
+        openasr_core::BackendActivationError::UnsupportedDevice(
+            "Optional plugins require the Windows x64 dynamic host. Run 'openasr doctor' for this build's devices.".into()
+        )
     );
     if matches!(command, BackendCommand::Disable) {
         deactivate_backend_pack(&home)?;
@@ -198,7 +208,7 @@ fn run_provider(
         check_cached_plan(&info, &plan_id)?;
     }
     let progress = |event| {
-        let _ = pulse.try_send(());
+        let _ = pulse.try_send(PREPARE_TIMEOUT);
         if !as_json {
             match event {
                 PullProgress::DownloadStarted { bytes_total, .. } => {
@@ -218,11 +228,16 @@ fn run_provider(
             &plan_id,
             progress,
             || {
+                // Do not drop the phase change behind a queued download pulse.
+                let _ = pulse.send(VERIFY_TIMEOUT);
                 if !as_json {
                     eprintln!("Checking the GPU offline with an installed model…");
                 }
             },
-            |report| measurements = Some(local_check_summary(report)),
+            |report| {
+                let _ = pulse.send(PREPARE_TIMEOUT);
+                measurements = Some(local_check_summary(report));
+            },
         )?;
         let (mut record, summary) = if enable {
             let active =
@@ -318,7 +333,7 @@ pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()
     };
     let print_progress = |event| {
         if let Some(pulse) = &watchdog {
-            let _ = pulse.try_send(());
+            let _ = pulse.try_send(PREPARE_TIMEOUT);
         }
         self::print_progress(event);
     };
@@ -330,9 +345,14 @@ pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()
             }
             println!("{}", serde_json::to_string(&status)?);
         }
-        BackendPluginCommand::DescribeProvider { provider } => {
+        BackendPluginCommand::DescribeProvider { provider, preview } => {
             let catalog = load_backend_catalog(&home)?;
-            match describe_backend_provider(&catalog, provider_vendor(&provider), &home) {
+            let result = if preview && provider == "hip" {
+                openasr_core::backend_distribution::preview_hip_provider(&catalog, &home)
+            } else {
+                describe_backend_provider(&catalog, provider_vendor(&provider), &home)
+            };
+            match result {
                 Ok(description) => println!("{}", serde_json::to_string(&description)?),
                 Err(error) => return provider_failure(error),
             }
@@ -355,12 +375,19 @@ pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()
                     &id,
                     print_progress,
                     || {
+                        if let Some(pulse) = &watchdog {
+                            let _ = pulse.send(VERIFY_TIMEOUT);
+                        }
                         println!(
                             "{}",
                             json!({"schema_version":1,"event":"local_verification_started"})
                         );
                     },
-                    |_| {},
+                    |_| {
+                        if let Some(pulse) = &watchdog {
+                            let _ = pulse.send(PREPARE_TIMEOUT);
+                        }
+                    },
                 ),
                 Some(id) => openasr_core::prepare_confirmed_backend_provider(
                     &catalog,
@@ -577,13 +604,17 @@ fn provider_failure_record(error: &openasr_core::BackendActivationError) -> serd
         }
         _ => error.to_string(),
     };
-    json!({
+    let mut record = json!({
         "schema_version": 1,
         "event": "failed",
         "class": error.machine_failure_class(),
         "code": error.machine_failure_code(),
         "message": message,
-    })
+    });
+    if error.machine_failure_class() == "unsupported_device" {
+        record["status"] = json!("backend_unavailable");
+    }
+    record
 }
 
 fn print_progress(progress: PullProgress) {
@@ -689,7 +720,19 @@ mod tests {
         });
         assert_eq!(record["class"], "verification");
         assert_eq!(record["code"], "qualification_required");
+        assert!(record.get("status").is_none());
         assert!(!record["message"].as_str().unwrap().contains("gfx1030"));
+    }
+
+    #[test]
+    fn discovery_runtime_integrity_failure_is_not_device_unavailability() {
+        let record = provider_failure_record(&openasr_core::BackendActivationError::DeviceProbe {
+            code: "discovery_runtime_unavailable",
+            message: "unverified dependency".to_string(),
+        });
+        assert_eq!(record["class"], "verification");
+        assert_eq!(record["code"], "discovery_runtime_unavailable");
+        assert!(record.get("status").is_none());
     }
 
     #[test]
@@ -701,5 +744,6 @@ mod tests {
         assert_eq!(record["event"], "failed");
         assert_eq!(record["class"], "unsupported_device");
         assert_eq!(record["code"], "driver_unavailable");
+        assert_eq!(record["status"], "backend_unavailable");
     }
 }

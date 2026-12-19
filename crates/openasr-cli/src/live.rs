@@ -138,6 +138,8 @@ pub(crate) async fn run_live(
             options.model,
             &config,
             &options.consent,
+            Default::default(),
+            false,
         )?;
     }
     let model_source = resolve_live_model_source(
@@ -202,7 +204,7 @@ pub(crate) async fn run_live(
         .default_input_config()
         .with_context(|| format!("Could not query default input config for {device_label}"))?;
     let sample_format = supported_config.sample_format();
-    let stream_config: StreamConfig = supported_config.clone().into();
+    let stream_config: StreamConfig = supported_config.into();
     let normalizer = LiveAudioNormalizer::new(
         stream_config.sample_rate,
         stream_config.channels,
@@ -2734,7 +2736,7 @@ mod tests {
         let bytes = fs::read(&staged).unwrap();
         fs::remove_dir_all(&scratch).unwrap();
 
-        let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
+        let digest = hex::encode(sha2::Sha256::digest(&bytes));
         let pack_path = models.join("objects/sha256").join(&digest).join("content");
         fs::create_dir_all(pack_path.parent().unwrap()).unwrap();
         fs::write(&pack_path, &bytes).unwrap();

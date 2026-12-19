@@ -62,7 +62,7 @@ curl -fsSL https://dl.openasr.org/install.sh | sh
 # Option B: grab a prebuilt binary from Releases
 # https://github.com/chameleon-ai/openasr/releases
 
-# Transcribe a file (first run offers to download a model — you confirm first)
+# Use your default or an installed model. Review missing packs before download.
 openasr transcribe recording.wav
 
 # Live mic captions

@@ -43,6 +43,33 @@ Prerequisite: the `openasr` binary must be on `PATH` (`cargo install
 --path crates/openasr-cli` from a source checkout, or a released binary).
 The Skill itself does not install OpenASR.
 
+- Start with `openasr transcribe recording.wav --offline -f verbose_json`.
+  Add `--diarize` for speakers. A saved default takes priority over automatic
+  local selection. Use `--model ID:QUANT` to override it for this run.
+- Exit 4 with a resolvable plan includes one `missing_packs` JSON line on
+  stderr for JSON and verbose JSON formats. Read `packs` and `download_bytes`
+  together and ask for permission before pulling. A license that requires
+  acceptance needs separate approval. If the catalog or a saved default is
+  unavailable, follow the diagnostic and ask before changing the selection.
+- `openasr list --json` returns installed pack records (an array, including
+  `model_id` and quantized `pull`). Empty is `[]`.
+- `openasr show ID --json` returns one exact catalog/registry ID. An unknown
+  ID fails with a nonzero status. Catalog-specific fields are null for
+  registry-only cards. Before proposing a download, inspect
+  `update_required_to` (null when no update is required) and
+  `requires_license_acceptance` with `license_url`. In an offline workflow
+  set `OPENASR_OFFLINE=1` for all discovery commands. A remote catalog
+  override uses its verified local cache; a fresh home can still use the
+  built-in signed catalog for the official source. Use `search` for partial names and plain `show PATH`
+  for inspecting a local pack.
+- With `OPENASR_OFFLINE=1`, `openasr pull REF --from /path/to/model.oasr`
+  checks the file against a local verified catalog without fetching metadata.
+  An explicit remote catalog also requires its verified cache. A pull without
+  `--from` exits with code 4 while offline, even with automatic consent enabled.
+- `openasr skill workflows`, `openasr skill devices` and `openasr skill http`
+  print the extended guides. The CLI reports its version at both ends. Use
+  `openasr skill --help` to check available topics on earlier builds.
+
 ### Optional Windows GPU plugins
 
 Check `openasr backend status --json` for host mode and saved selection.
@@ -64,6 +91,15 @@ Check a new CLI process and an actual transcription to confirm execution.
 The shared DLL can include multiple GPU targets. A signed `local-trial`
 entry permits a local test with an installed model and a bundled recording.
 Obtain consent and add `--allow-local-verification` to the reviewed command.
+The check picks the smallest eligible installed pack by byte size, independently
+of the default model. It does not download a smaller model. Both routes run
+one cold pass and three warm passes. The GPU worker has 90 seconds in total.
+The CPU worker has 90 seconds to finish its first pass and another 90 seconds
+after each validated pass, up to six minutes total. A hung pass still times out.
+A positive `OPENASR_GGML_CPU_THREADS` override applies to GGML on both routes,
+capped at available parallelism. This does not limit all process threads or
+force a fresh benchmark on a valid cache hit.
+
 A successful local check does not certify other devices. Changes to the
 artifact, device or driver require verification again. Inert and revoked
 entries cannot use this path. A previously selected Vulkan backend can

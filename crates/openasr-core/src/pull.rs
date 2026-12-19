@@ -1209,10 +1209,9 @@ fn migrate_one_legacy_record(
         });
     }
 
-    let mut reclaimed_bytes = remove_file_reporting_size(&legacy.path)?;
-
-    // Content is durable before the ref that names it exists.
+    // Preserve the old bytes until the new ref is durable.
     write_installed_record(&target, &paths)?;
+    let mut reclaimed_bytes = remove_file_reporting_size(&legacy.path)?;
     // Keep the exact verified admission lease alive until the durable logical
     // reference is visible. No later path-based validation is substituted.
     let (_validated_lease, _verified_pack, _, _, _) = admitted.into_parts();
@@ -1350,76 +1349,136 @@ pub fn remove_model_pack_with_execution_services(
     let Some(pack) = find_installed_pack(home, reference)? else {
         return Ok(None);
     };
-    if let Some(ref_path) = content_addressed_ref_path(home, &pack) {
-        // Content objects are immutable and may be referenced by another
-        // model/quant. Removing a model deletes its ref first, and only then
-        // collects the object once no surviving ref names the same digest.
-        let root = models_root(home);
-        let ref_parent = ref_path.parent().expect("ref has parent");
-        ensure_safe_directory_under_root(&root, ref_parent)?;
-        reject_symlink(&ref_path)?;
-        match fs::remove_file(&ref_path) {
-            Ok(()) => {}
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(PullError::Io {
-                    path: ref_path,
-                    source,
-                });
+    let _lock = lock_installed_pack(home, &pack)?;
+    remove_locked(home, pack, execution_services, || Ok(()))
+}
+
+/// Use the installer's per-quant lock. A ref resolved before acquisition
+/// may already have been replaced by another process.
+pub(crate) fn lock_installed_pack(
+    home: &Path,
+    pack: &InstalledPack,
+) -> Result<PullLock, PullError> {
+    for value in [&pack.model_id, &pack.quant] {
+        validate_safe_relative_path("installed identity", value).map_err(|reason| {
+            PullError::InvalidTarget {
+                field: "installed identity",
+                reason,
             }
-        }
-        atomic_file::sync_parent_dir_best_effort(&ref_path);
-        let _ = fs::remove_dir(ref_parent);
-        // Installs still create the legacy `<models>/<model>/<quant>/` skeleton;
-        // prune it here while it is empty so uninstall leaves nothing behind.
-        let legacy_quant_dir = root.join(&pack.model_id).join(&pack.quant);
-        let _ = fs::remove_dir(&legacy_quant_dir);
-        let _ = fs::remove_dir(legacy_quant_dir.parent().expect("legacy quant has parent"));
-        let still_referenced = list_installed_packs_without_gc(home)?
-            .iter()
-            .any(|candidate| candidate.sha256 == pack.sha256);
-        content_store::remove_object_if_unreferenced(&root, &pack.sha256, still_referenced)?;
-        evict_resident_runtime_caches_for_content_id(
-            execution_services,
-            &crate::models::runtime_cache_coordinator::content_id_from_sha256_hex(&pack.sha256),
-        );
-        return Ok(Some(pack));
-    }
-    // Legacy per-quant layout: the pack file lives inside its own directory, so
-    // the whole directory is the unit of removal.
-    if let Some(quant_dir) = pack.path.parent() {
-        fs::remove_dir_all(quant_dir).map_err(|source| PullError::Io {
-            path: quant_dir.to_path_buf(),
-            source,
         })?;
-        // The quant dir just removed lives at <models>/<model_id>/<quant>/. If
-        // that was the only installed quant, <models>/<model_id>/ is now an
-        // empty leftover; clean it up too. `remove_dir` only ever deletes an
-        // *empty* directory, so a sibling quant (or any other file a caller
-        // left behind) is never touched -- we just swallow the "not empty"
-        // and "already gone" outcomes as expected, non-error states.
-        if let Some(model_dir) = quant_dir.parent() {
-            match fs::remove_dir(model_dir) {
-                Ok(()) => {}
-                Err(source)
-                    if matches!(
-                        source.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                    ) => {}
-                Err(source) => {
-                    return Err(PullError::Io {
-                        path: model_dir.to_path_buf(),
-                        source,
-                    });
-                }
-            }
+        if Path::new(value).file_name() != Some(value.as_ref()) {
+            return Err(PullError::UnsafeStoragePath {
+                path: PathBuf::from(value),
+            });
         }
+    }
+    let root = models_root(home);
+    let dir = root.join("staging");
+    ensure_safe_directory_under_root(&root, &dir)?;
+    let lock = PullLock::acquire(&dir.join(format!("{}-{}.lock", pack.model_id, pack.quant)))?;
+    if !list_installed_packs_without_gc(home)?
+        .iter()
+        .any(|current| {
+            current.model_id == pack.model_id
+                && current.quant == pack.quant
+                && current.sha256 == pack.sha256
+                && current.size_bytes == pack.size_bytes
+                && current.path == pack.path
+        })
+    {
+        return Err(PullError::InvalidTarget {
+            field: "installed identity",
+            reason: "the installed pack changed during selection or removal".into(),
+        });
+    }
+    Ok(lock)
+}
+
+pub(crate) fn remove_locked<E: From<PullError>>(
+    home: &Path,
+    pack: InstalledPack,
+    execution_services: Option<&crate::NativeExecutionServices>,
+    commit_selection: impl FnOnce() -> Result<(), E>,
+) -> Result<Option<InstalledPack>, E> {
+    // InstalledModelStore reads only refs. Losing a ref is never permission
+    // to recursively remove the directory of a shared object.
+    let ref_path =
+        content_addressed_ref_path(home, &pack).ok_or_else(|| PullError::UnsafeStoragePath {
+            path: pack.path.clone(),
+        })?;
+    let root = models_root(home);
+    let ref_parent = ref_path.parent().expect("ref has parent");
+    ensure_safe_directory_under_root(&root, ref_parent)?;
+    reject_symlink(&ref_path)?;
+    let io_error = |source| PullError::Io {
+        path: ref_path.clone(),
+        source,
+    };
+    let original = fs::read(&ref_path).map_err(io_error)?;
+    fs::remove_file(&ref_path).map_err(io_error)?;
+    // Keep the object until the authoritative default has committed. The
+    // per-quant lock excludes updates while restoring a failed transaction.
+    if let Err(error) = commit_selection() {
+        atomic_file::write_file_atomically(&ref_path, &original).map_err(io_error)?;
+        return Err(error);
+    }
+    atomic_file::sync_parent_dir_best_effort(&ref_path);
+    let _ = fs::remove_dir(ref_parent);
+    // Installs still create the legacy `<models>/<model>/<quant>/` skeleton;
+    // prune it here while it is empty so uninstall leaves nothing behind.
+    let legacy_model = root.join(&pack.model_id);
+    let legacy_quant = legacy_model.join(&pack.quant);
+    if reject_symlink(&legacy_model).is_ok() && reject_symlink(&legacy_quant).is_ok() {
+        let _ = fs::remove_dir(&legacy_quant);
+        let _ = fs::remove_dir(&legacy_model);
+    }
+    // The logical removal has committed. A busy or uncertain object must
+    // remain for model-store GC without suppressing live runtime eviction.
+    if collect_after_uninstall(home, &root, &pack).is_err() {
+        eprintln!("openasr: model removed; deferred object cleanup to model-store GC");
     }
     evict_resident_runtime_caches_for_content_id(
         execution_services,
         &crate::models::runtime_cache_coordinator::content_id_from_sha256_hex(&pack.sha256),
     );
     Ok(Some(pack))
+}
+
+// The per-quant locks cannot serialize two different refs for one digest.
+// Share a short commit lock with writers, never held during a download.
+fn object_commit_lock(staging: &Path, digest: &str) -> Result<PullLock, PullError> {
+    PullLock::acquire(&staging.join(format!("ref.{digest}.lock")))
+}
+
+fn collect_after_uninstall(
+    home: &Path,
+    root: &Path,
+    pack: &InstalledPack,
+) -> Result<(), PullError> {
+    let staging = root.join("staging");
+    reject_symlink(&staging)?;
+    let commit = object_commit_lock(&staging, &pack.sha256)?;
+    let own = staging.join(format!("{}-{}.lock", pack.model_id, pack.quant));
+    let io = |source| PullError::Io {
+        path: staging.clone(),
+        source,
+    };
+    for entry in fs::read_dir(&staging).map_err(io)? {
+        let path = entry.map_err(io)?.path();
+        if path.extension().is_some_and(|ext| ext == "lock") && path != own && path != commit.path {
+            return Ok(());
+        }
+    }
+    let store = crate::InstalledModelStore::read(home)?;
+    if !store.diagnostics().is_empty() {
+        return Ok(());
+    }
+    let shared = store
+        .packs()
+        .iter()
+        .any(|candidate| candidate.sha256 == pack.sha256);
+    content_store::remove_object_if_unreferenced(root, &pack.sha256, shared)?;
+    Ok(())
 }
 
 /// Packs still visible on disk, read without the legacy migration that
@@ -1677,6 +1736,15 @@ fn source_targets(
             continue;
         };
         ensure_https_url(&url)?;
+        // Use the resolved request chain, not a process-wide locale. Preserve
+        // both the signed identity and the international fallback.
+        if *source == DownloadSource::Weights
+            && sources.first() == Some(&DownloadSource::ModelScope)
+            && let Some(path) = url.strip_prefix(http::WEIGHTS_ENDPOINT)
+            && path.starts_with("/chameleon-ai/")
+        {
+            targets.push(base_target.with_url(format!("{}{path}", http::CHINA_WEIGHTS_ENDPOINT)));
+        }
         targets.push(base_target.with_url(url));
     }
     if targets.is_empty() {
@@ -1916,7 +1984,7 @@ fn download_response(
         source,
     })?;
 
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = hex::encode(hasher.finalize());
     write_partial_meta(
         &paths.partial_meta_path,
         &PartialMeta::for_target(target, response.etag, bytes_done),
@@ -3180,6 +3248,19 @@ fn write_installed_record(
     target: &PullTarget,
     paths: &PullPaths,
 ) -> Result<InstalledPack, PullError> {
+    // Admission can precede the per-quant lock for local imports. If GC
+    // won that race, never publish a ref to a missing object.
+    let _commit = object_commit_lock(&paths.dir, &target.sha256)?;
+    reject_symlink(&paths.final_path)?;
+    let metadata = fs::symlink_metadata(&paths.final_path).map_err(|source| PullError::Io {
+        path: paths.final_path.clone(),
+        source,
+    })?;
+    if !metadata.is_file() || metadata.len() != target.size_bytes {
+        return Err(PullError::UnsafeStoragePath {
+            path: paths.final_path.clone(),
+        });
+    }
     let pack = InstalledPack {
         model_id: target.model_id.clone(),
         display_name: target.display_name.clone(),
@@ -3855,7 +3936,7 @@ pub(crate) fn file_size_and_sha256(path: &Path) -> Result<(u64, String), PullErr
         path: path.to_path_buf(),
         source,
     })?;
-    Ok((total, format!("{:x}", hasher.finalize())))
+    Ok((total, hex::encode(hasher.finalize())))
 }
 
 fn hash_file_range(file: &mut File, hasher: &mut Sha256, max: Option<u64>) -> io::Result<u64> {
@@ -4033,7 +4114,7 @@ impl PartialMeta {
     }
 }
 
-struct PullLock {
+pub(crate) struct PullLock {
     path: PathBuf,
 }
 
@@ -4513,7 +4594,11 @@ fn mirror_endpoint_for_current_url(current: &str) -> Option<String> {
     //   the direct Hf source here.
     if matches!(
         host,
-        "huggingface.co" | "modelscope.cn" | "www.modelscope.cn" | "weights.openasr.org"
+        "huggingface.co"
+            | "modelscope.cn"
+            | "www.modelscope.cn"
+            | "weights.openasr.org"
+            | "weights.openasr.cn"
     ) {
         return None;
     }
@@ -4683,6 +4768,11 @@ pub fn preflight_backend_file(path: &Path, format: BackendFileFormat) -> Result<
         path: path.to_path_buf(),
         source,
     })?;
+    let head = backend_head(path, file)?;
+    check_backend_head(path, format, &head)
+}
+
+fn backend_head(path: &Path, file: impl Read) -> Result<Vec<u8>, PullError> {
     let mut head = Vec::with_capacity(BACKEND_PREFLIGHT_HEAD_BYTES as usize);
     file.take(BACKEND_PREFLIGHT_HEAD_BYTES)
         .read_to_end(&mut head)
@@ -4690,9 +4780,36 @@ pub fn preflight_backend_file(path: &Path, format: BackendFileFormat) -> Result<
             path: path.to_path_buf(),
             source,
         })?;
+    Ok(head)
+}
+
+// Read the header from the very same stream as the signed digest. Keep
+// verification independent on every activation, including after locking.
+fn hashed_backend_image(path: &Path) -> Result<(u64, String, Vec<u8>), PullError> {
+    let io = |source| PullError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = File::open(path).map_err(io)?;
+    let head = backend_head(path, &mut file)?;
+    let mut hasher = Sha256::new();
+    hasher.update(&head);
+    let rest = hash_file_range(&mut file, &mut hasher, None).map_err(io)?;
+    Ok((
+        rest.saturating_add(head.len() as u64),
+        hex::encode(hasher.finalize()),
+        head,
+    ))
+}
+
+fn check_backend_head(
+    path: &Path,
+    format: BackendFileFormat,
+    head: &[u8],
+) -> Result<(), PullError> {
     let recognized = match format {
-        BackendFileFormat::NativeLibrary => is_native_shared_library(&head),
-        BackendFileFormat::ZipArchive => is_zip_archive(&head),
+        BackendFileFormat::NativeLibrary => is_native_shared_library(head),
+        BackendFileFormat::ZipArchive => is_zip_archive(head),
     };
     if recognized {
         return Ok(());
@@ -5058,7 +5175,7 @@ pub fn backend_artifact_fingerprint(resolved: &ResolvedCatalogBackendPull) -> St
         hasher.update(file.size_bytes.to_le_bytes());
         hasher.update([backend_file_role_tag(file.role)]);
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 pub(crate) fn backend_pack_install_dir(
@@ -5146,7 +5263,7 @@ fn materialized_tree_sha256(files: &[InstalledBackendMaterializedFile]) -> Strin
         hasher.update(file.size_bytes.to_le_bytes());
         hasher.update(file.sha256.as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 pub(crate) fn installed_backend_relative_path(
@@ -5280,6 +5397,28 @@ fn should_hash_installed_backend_file(
     }
 }
 
+/// Only for a display hint. No path from a local marker is used.
+pub(crate) fn backend_install_hint_present(home: &Path, pack: &ResolvedCatalogBackendPull) -> bool {
+    let Ok(dir) = backend_pack_install_dir(home, pack) else {
+        return false;
+    };
+    dir.join("backend.json").is_file()
+        && pack.files.iter().all(|file| {
+            let path = match file.role {
+                CatalogBackendFileRole::Plugin => dir.join(&file.filename),
+                CatalogBackendFileRole::Runtime | CatalogBackendFileRole::Archive => {
+                    let object = backend_content_object_dir(home, file);
+                    if !object.join("object.json").is_file() || !object.join("payload").is_dir() {
+                        return false;
+                    }
+                    object.join("source").join(&file.filename)
+                }
+                CatalogBackendFileRole::Unknown => return false,
+            };
+            fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == file.size_bytes)
+        })
+}
+
 fn backend_content_object_dir(home: &Path, file: &CatalogBackendFile) -> PathBuf {
     backend_content_object_dir_in(&home.join("backends").join("_objects"), file)
 }
@@ -5320,9 +5459,9 @@ fn backend_file_matches(path: &Path, file: &CatalogBackendFile) -> bool {
     })
 }
 
-/// A shared plugin can be present under a different target fingerprint.
-/// Reuse only its signed bytes, never the other pack's marker or activation.
-fn matching_sibling_plugin(install_dir: &Path, file: &CatalogBackendFile) -> Option<PathBuf> {
+/// A signed plugin may be reusable after a repair or from another target.
+/// Reuse only its signed bytes, never a marker or activation.
+fn matching_installed_plugin(install_dir: &Path, file: &CatalogBackendFile) -> Option<PathBuf> {
     let root = install_dir.parent()?;
     if Path::new(&file.filename).file_name()? != file.filename.as_str() {
         return None;
@@ -5330,22 +5469,30 @@ fn matching_sibling_plugin(install_dir: &Path, file: &CatalogBackendFile) -> Opt
     for directory in root.ancestors().take(3) {
         reject_symlink(directory).ok()?;
     }
-    // A local cache miss is preferable to scanning an unbounded directory.
-    fs::read_dir(root)
-        .ok()?
-        .take(64)
-        .flatten()
-        .find_map(|entry| {
-            let dir = entry.path();
-            let id = dir.file_name()?.to_str()?;
-            if dir == install_dir || id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            reject_symlink(&dir).ok()?;
-            let source = dir.join(&file.filename);
-            reject_qualification_file_links(&source).ok()?;
-            backend_file_matches(&source, file).then_some(source)
-        })
+    let checked = |dir: &Path| {
+        reject_symlink(dir).ok()?;
+        let source = dir.join(&file.filename);
+        reject_qualification_file_links(&source).ok()?;
+        backend_file_matches(&source, file).then_some(source)
+    };
+    // Check this target first even when the bounded sibling scan would miss it.
+    checked(install_dir).or_else(|| {
+        fs::read_dir(root)
+            .ok()?
+            .take(64)
+            .flatten()
+            .find_map(|entry| {
+                let dir = entry.path();
+                let id = dir.file_name()?.to_str()?;
+                if dir == install_dir
+                    || id.len() != 64
+                    || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return None;
+                }
+                checked(&dir)
+            })
+    })
 }
 
 fn backend_partial_paths(dest: &Path) -> Result<(PathBuf, PathBuf), PullError> {
@@ -5400,7 +5547,7 @@ pub fn backend_pack_download_plan(
     home: impl AsRef<Path>,
     resolved: &ResolvedCatalogBackendPull,
 ) -> Result<BackendPackDownloadPlan, PullError> {
-    backend_download_plan(home.as_ref(), resolved, None)
+    backend_download_plan(home.as_ref(), resolved, None, None)
 }
 
 /// Display a whole-object bound for a partial. An HTTP server can decline a
@@ -5409,6 +5556,7 @@ pub(crate) fn backend_download_plan(
     home: &Path,
     resolved: &ResolvedCatalogBackendPull,
     mut consent: Option<&mut BTreeSet<String>>,
+    shared_runtime_bytes: Option<u64>,
 ) -> Result<BackendPackDownloadPlan, PullError> {
     let mut plan = BackendPackDownloadPlan {
         total_bytes: 0,
@@ -5437,21 +5585,33 @@ pub(crate) fn backend_download_plan(
     }
 
     let install_dir = backend_pack_install_dir(home, resolved)?;
-    if read_and_verify_installed_backend(&install_dir, resolved).is_ok() {
+    // If discovery already checked the common runtime, count only missing
+    // plugin bytes. This is a transfer estimate, never an installation receipt.
+    if let Some(required) = shared_runtime_bytes {
+        plan.required_vendor_bytes = required;
+        plan.required_download_bytes = required;
+    } else if read_and_verify_installed_backend(&install_dir, resolved).is_ok() {
         return Ok(plan);
     }
     let pack_staging = backend_pack_staging_dir(home, resolved)?;
     for file in &resolved.files {
         let dest = match file.role {
             CatalogBackendFileRole::Plugin => {
-                if matching_sibling_plugin(&install_dir, file).is_some() {
+                // A linked DLL may belong to a valid installation even when
+                // it cannot be used as a copy source for a repair.
+                if matching_installed_plugin(&install_dir, file).is_some()
+                    || (shared_runtime_bytes.is_some()
+                        && install_dir.join("backend.json").is_file()
+                        && read_and_verify_installed_backend(&install_dir, resolved).is_ok())
+                {
                     continue;
                 }
                 pack_staging.join(&file.filename)
             }
             CatalogBackendFileRole::Runtime | CatalogBackendFileRole::Archive => {
-                if verify_backend_content_object(&backend_content_object_dir(home, file), file)
-                    .is_ok()
+                if shared_runtime_bytes.is_some()
+                    || verify_backend_content_object(&backend_content_object_dir(home, file), file)
+                        .is_ok()
                 {
                     continue;
                 }
@@ -5786,6 +5946,71 @@ pub fn verify_installed_backend(
     verify_installed_backend_with_scope(dir, installed, resolved, InstalledBackendVerifyScope::Full)
 }
 
+fn verify_materialized_backend_file(
+    dir: &Path,
+    materialized: &InstalledBackendMaterializedFile,
+    role: CatalogBackendFileRole,
+) -> Result<(), PullError> {
+    let mut image_head = None;
+    let path = dir.join(&materialized.relative_path);
+    let (actual_size, actual_sha256) = if matches!(
+        role,
+        CatalogBackendFileRole::Plugin | CatalogBackendFileRole::Runtime
+    ) {
+        let (size, digest, head) = hashed_backend_image(&path)?;
+        image_head = Some(head);
+        (size, digest)
+    } else {
+        file_size_and_sha256(&path)?
+    };
+    if actual_size != materialized.size_bytes {
+        return Err(PullError::SizeMismatch {
+            path,
+            expected: materialized.size_bytes,
+            actual: actual_size,
+        });
+    }
+    if !actual_sha256.eq_ignore_ascii_case(&materialized.sha256) {
+        return Err(PullError::ShaMismatch {
+            path,
+            expected: materialized.sha256.clone(),
+            actual: actual_sha256,
+        });
+    }
+    if let Some(head) = image_head {
+        check_backend_head(&path, backend_file_format(role)?, &head)?;
+    }
+    Ok(())
+}
+
+// HIP ships several large, independent DLLs. Keep this pool local and bounded:
+// activation can run before inference thread configuration. Never reuse hashes
+// across the image lock. Finish every worker before returning the first error
+// in manifest order or allowing the subsequent directory walk and load.
+fn verify_hip_load_images(
+    dir: &Path,
+    images: &[(&InstalledBackendMaterializedFile, CatalogBackendFileRole)],
+) -> Result<(), PullError> {
+    use rayon::prelude::*;
+    let verify = |&(file, role): &(&InstalledBackendMaterializedFile, CatalogBackendFileRole)| {
+        verify_materialized_backend_file(dir, file, role)
+    };
+    let workers = images
+        .len()
+        .min(4)
+        .min(std::thread::available_parallelism().map_or(1, usize::from));
+    // A caller already on Rayon could execute unrelated tasks while waiting
+    // for another pool, re-entering the backend initialization OnceLock.
+    if workers > 1
+        && rayon::current_thread_index().is_none()
+        && let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(workers).build()
+    {
+        let results = pool.install(|| images.par_iter().map(verify).collect::<Vec<_>>());
+        return results.into_iter().collect();
+    }
+    images.iter().try_for_each(verify)
+}
+
 pub fn verify_installed_backend_with_scope(
     dir: &Path,
     installed: &InstalledBackend,
@@ -5826,6 +6051,9 @@ pub fn verify_installed_backend_with_scope(
             reason: "installed plugin does not match the signed catalog entry".to_string(),
         });
     }
+    let parallel_images = scope == InstalledBackendVerifyScope::LoadImages
+        && resolved.vendor == CatalogBackendVendor::Hip;
+    let mut images = Vec::new();
     let mut allowed_relative_paths = BTreeSet::from(["backend.json".to_string()]);
     for (installed_file, catalog_file) in installed.files.iter().zip(&resolved.files) {
         if installed_file.materialized_files.is_empty() {
@@ -5858,21 +6086,10 @@ pub fn verify_installed_backend_with_scope(
             ) {
                 continue;
             }
-            let path = dir.join(&materialized.relative_path);
-            let (actual_size, actual_sha256) = file_size_and_sha256(&path)?;
-            if actual_size != materialized.size_bytes {
-                return Err(PullError::SizeMismatch {
-                    path,
-                    expected: materialized.size_bytes,
-                    actual: actual_size,
-                });
-            }
-            if !actual_sha256.eq_ignore_ascii_case(&materialized.sha256) {
-                return Err(PullError::ShaMismatch {
-                    path,
-                    expected: materialized.sha256.clone(),
-                    actual: actual_sha256,
-                });
+            if parallel_images {
+                images.push((materialized, catalog_file.role));
+            } else {
+                verify_materialized_backend_file(dir, materialized, catalog_file.role)?;
             }
         }
         match catalog_file.role {
@@ -5892,10 +6109,16 @@ pub fn verify_installed_backend_with_scope(
                         ),
                     });
                 }
-                preflight_backend_file(
-                    &dir.join(&catalog_file.filename),
-                    backend_file_format(catalog_file.role)?,
-                )?;
+                if !should_hash_installed_backend_file(
+                    &catalog_file.filename,
+                    &installed.plugin_filename,
+                    scope,
+                ) {
+                    preflight_backend_file(
+                        &dir.join(&catalog_file.filename),
+                        backend_file_format(catalog_file.role)?,
+                    )?;
+                }
             }
             CatalogBackendFileRole::Archive => {
                 let expected_tree = catalog_file.extracted_tree_sha256.as_deref().ok_or(
@@ -5924,36 +6147,22 @@ pub fn verify_installed_backend_with_scope(
             }
         }
     }
-    match scope {
-        InstalledBackendVerifyScope::Full => {
-            // Installed packs are a closed file set. Windows LoadLibraryEx with
-            // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR will load unsigned sibling DLLs
-            // that never appear in the signed materialized list.
-            for actual in collect_materialized_files(dir)? {
-                if !allowed_relative_paths.contains(&actual.relative_path) {
-                    return Err(PullError::UnexpectedInstalledBackendFile {
-                        path: dir.join(&actual.relative_path),
-                    });
-                }
-            }
-        }
-        InstalledBackendVerifyScope::LoadImages => {
-            // Activation only has to refuse extra mapped images. Extra Tensile
-            // objects are not a DllMain TOCTOU; hashing or enumerating them as
-            // unexpected files is the install-path job.
-            walk_installed_backend_files(dir, |path, relative_path| {
-                if is_backend_load_image_relative_path(relative_path)
-                    && !allowed_relative_paths.contains(relative_path)
-                {
-                    return Err(PullError::UnexpectedInstalledBackendFile {
-                        path: path.to_path_buf(),
-                    });
-                }
-                Ok(())
-            })?;
-        }
+    if parallel_images {
+        verify_hip_load_images(dir, &images)?;
     }
-    Ok(())
+    // Declared files were hashed above. Check the directory for extra files
+    // without hashing the same bytes again. Activation guards load images only.
+    walk_installed_backend_files(dir, |path, relative_path| {
+        if (matches!(scope, InstalledBackendVerifyScope::Full)
+            || is_backend_load_image_relative_path(relative_path))
+            && !allowed_relative_paths.contains(relative_path)
+        {
+            return Err(PullError::UnexpectedInstalledBackendFile {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(())
+    })
 }
 
 fn read_and_verify_installed_backend_with_scope(
@@ -6806,7 +7015,7 @@ fn install_backend_pack_with_client_locked<C: DownloadClient>(
             CatalogBackendFileRole::Plugin => {
                 let dest = staging_dir.join(&file.filename);
                 if !backend_file_matches(&dest, file)
-                    && let Some(source) = matching_sibling_plugin(&dir, file)
+                    && let Some(source) = matching_installed_plugin(&dir, file)
                 {
                     // Create a separate inode. Mutating one target must not
                     // change a DLL already verified for a different target.
@@ -7988,7 +8197,7 @@ fn download_backend_file_attempt<C: DownloadClient>(
     })?;
     drop(out);
     write_backend_partial_meta(partial_meta, file, expected_etag.clone(), bytes_done)?;
-    let actual = format!("{:x}", hasher.finalize());
+    let actual = hex::encode(hasher.finalize());
     if actual != file.sha256 {
         discard_backend_partial(partial, partial_meta);
         *expected_etag = None;

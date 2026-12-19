@@ -132,6 +132,7 @@ for line in (dest / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
 gh_release.download_assets(tag, [name for name in subjects if name not in metadata], dest, repository=repository)
 gh_release.download_assets(tag, [f"openasr-{version}-build-provenance.bundle.json"], dest, repository=repository)
 gh_release.download_qualifications(tag, dest, repository=repository, signed=True)
+release_completeness.require_backend_packs(dest, packs)
 PY
 
 shopt -s nullglob
