@@ -10313,7 +10313,12 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         if let Some(lease) = self.step_buffer_pool.as_ref()
             && let Ok(mut pool) = lease.shared.pool.try_lock()
         {
-            return bind_ctx_tensors_grow_to_fit(self.context, self.backend, &mut pool);
+            return bind_ctx_tensors_grow_to_fit(
+                self.context,
+                self.backend,
+                &mut pool,
+                self.execution_graph_id,
+            );
         }
         let buffer = GgmlBackendBufferGuard::allocate(self.context, self.backend)?;
         self.buffer = Some(buffer);
@@ -12793,23 +12798,68 @@ fn ensure_backend_device_present(backend: NonNull<c_void>) -> Result<(), GgmlCpu
     }
 }
 
+/// Attribution for one step-buffer bind: how many context tensors the bump
+/// allocator is about to bind, their summed allocation size, and the largest
+/// single tensor. The log line already carries the total; this adds the shape
+/// of what makes it up so a graph can be identified (encoder vs decoder) and
+/// the dominant tensor named without a debugger.
+fn step_buffer_tensor_stats(
+    context: NonNull<c_void>,
+    buft: NonNull<c_void>,
+) -> (usize, usize, Option<(String, usize)>) {
+    let mut count = 0usize;
+    let mut total = 0usize;
+    let mut largest: Option<(String, usize)> = None;
+    let mut tensor_raw = unsafe { ffi::ggml_get_first_tensor(context.as_ptr()) };
+    while let Some(tensor) = NonNull::new(tensor_raw) {
+        let layout = unsafe { *(tensor.as_ptr() as *const ffi::GgmlTensorAllocPrefix) };
+        if layout.data.is_null() && layout.view_src.is_null() {
+            let bytes =
+                unsafe { openasr_ggml_backend_buft_get_alloc_size(buft.as_ptr(), tensor.as_ptr()) };
+            count += 1;
+            total = total.saturating_add(bytes);
+            if largest.as_ref().is_none_or(|(_, max)| bytes > *max) {
+                let name = unsafe { cstr_lossy(ffi::ggml_get_name(tensor.as_ptr())) };
+                // Op results are usually unnamed; the shape still identifies
+                // the tensor family (e.g. the 131072-wide logits matrix).
+                let label = if name.is_empty() {
+                    format!(
+                        "[{}x{}x{}x{}]",
+                        layout.ne[0], layout.ne[1], layout.ne[2], layout.ne[3]
+                    )
+                } else {
+                    name
+                };
+                largest = Some((label, bytes));
+            }
+        }
+        tensor_raw = unsafe { ffi::ggml_get_next_tensor(context.as_ptr(), tensor.as_ptr()) };
+    }
+    (count, total, largest)
+}
+
 /// Binds every not-yet-allocated tensor in `context` to backend memory,
 /// reusing `pool`'s existing buffer when it already has enough capacity for
 /// this step and only growing (by doubling) it when the step needs more. This
-/// is the CPU per-token `ensure_backend_buffer` path's grow-to-fit
-/// replacement for always calling `ggml_backend_alloc_ctx_tensors` (which
-/// allocates a brand-new buffer, sized exactly for this step, every time).
+/// is the grow-to-fit replacement for always calling
+/// `ggml_backend_alloc_ctx_tensors` (which allocates a brand-new buffer, sized
+/// exactly for this step, every time); it serves the CPU no-scheduler decode
+/// path and the shared GPU scheduler path.
 ///
-/// Scoped by the caller to `GgmlCpuGraphBackend::Cpu` with no scheduler: the
-/// CPU buffer type's `get_max_size` is unbounded (see ggml-backend.cpp), so a
-/// single buffer can always hold the whole step -- the multi-buffer chunking
-/// `ggml_backend_alloc_ctx_tensors_from_buft_impl` performs for buffer types
-/// with a bounded `max_size` does not apply here and is intentionally not
-/// replicated.
+/// The caller must not reach here after the graph has been prepared: a
+/// prepared graph owns its tensors through the graph allocator, and binding
+/// the whole metadata context first would defeat that liveness reuse (see
+/// `encoder_graph::encode_graph`, which prepares before uploading inputs).
+///
+/// The CPU buffer type's `get_max_size` is unbounded (see ggml-backend.cpp),
+/// so a single buffer can always hold the whole step there -- the
+/// multi-buffer chunking `ggml_backend_alloc_ctx_tensors_from_buft_impl`
+/// performs for buffer types with a bounded `max_size` is not replicated.
 fn bind_ctx_tensors_grow_to_fit(
     context: NonNull<c_void>,
     backend: NonNull<c_void>,
     pool: &mut GgmlStepBufferPool,
+    graph_id: u64,
 ) -> Result<(), GgmlCpuGraphError> {
     ensure_backend_device_present(backend)?;
     let buft = unsafe { ffi::ggml_backend_get_default_buffer_type(backend.as_ptr()) };
@@ -12849,12 +12899,24 @@ fn bind_ctx_tensors_grow_to_fit(
     };
     // OPENASR_TIMING=1 attribution: the retained step buffer is the one
     // per-graph allocation the scheduler does not own, so its high-water is
-    // what the admission budget should be sized from.
+    // what the admission budget should be sized from. The tensor breakdown is
+    // only walked when the detail tier is on: it is pure diagnostics on top
+    // of the allocation the pool is about to make.
+    let (tensor_count, quoted_total, largest_tensor) = if crate::stage_timing::detail_enabled() {
+        step_buffer_tensor_stats(context, buft)
+    } else {
+        (0, 0, None)
+    };
+    let largest_tensor = match &largest_tensor {
+        Some((name, bytes)) => format!(" largest_tensor={name}:{bytes}"),
+        None => String::new(),
+    };
     crate::stage_timing::log_detail_event(
         "ggml_runtime",
         format_args!(
-            "stage=step_buffer_arena action={action} required_bytes={required} \
-             capacity_bytes={} high_water_bytes={}",
+            "stage=step_buffer_arena graph_id={graph_id} action={action} \
+             tensors={tensor_count} required_bytes={required} quoted_bytes={quoted_total} \
+             capacity_bytes={} high_water_bytes={}{largest_tensor}",
             pool.capacity_bytes, pool.high_water_bytes
         ),
     );
@@ -20283,7 +20345,7 @@ mod tests {
             let tensor =
                 unsafe { ffi::ggml_new_tensor_1d(context_raw, ffi::GGML_TYPE_F32, elements) };
             assert!(!tensor.is_null(), "test tensor must allocate");
-            bind_ctx_tensors_grow_to_fit(context.raw, backend.raw, pool)
+            bind_ctx_tensors_grow_to_fit(context.raw, backend.raw, pool, 0)
                 .expect("step buffer admission must succeed");
         };
 
@@ -20326,6 +20388,40 @@ mod tests {
             GgmlStepBufferLease::acquire(&shared).is_some(),
             "the arena is reusable once the graph that held it is gone"
         );
+    }
+
+    #[test]
+    fn uploads_after_prepare_write_into_scheduler_storage() {
+        // The nemotron encoder prepares its graph before uploading inputs.
+        // Once prepared, uploads must land in the allocator's storage (not
+        // force a metadata-context bind) and a second prepare must be a
+        // no-op. This pins the ordering contract; the VRAM reduction itself
+        // is verified by the `step_buffer_arena` log on hardware.
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _scope =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.use_scheduler = true;
+        let mut runner =
+            GgmlCpuGraphRunner::new(config).expect("scheduler cpu graph runner should initialize");
+
+        let mut graph = runner.start_graph();
+        let input = graph
+            .new_tensor_1d_f32(64, "probe_input")
+            .expect("input tensor");
+        let output = graph.sqr(input).expect("sqr");
+        graph.set_output(output).expect("set output");
+        graph
+            .prepare_outputs_for_upload(&[output])
+            .expect("prepare before upload");
+        graph
+            .prepare_outputs_for_upload(&[output])
+            .expect("prepare is idempotent");
+        graph
+            .set_f32_slice(input, &[3.0; 64], "probe_input")
+            .expect("upload into the prepared graph");
+        let values = graph.compute_output_f32(output, 64).expect("compute");
+        assert_eq!(values, vec![9.0; 64]);
     }
 
     #[test]

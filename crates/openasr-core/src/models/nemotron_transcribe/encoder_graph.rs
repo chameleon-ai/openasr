@@ -905,14 +905,23 @@ impl NemotronTranscribeEncoderRuntime {
         graph
             .set_output(probs)
             .map_err(ggml_err("set_output(probs10)"))?;
+        // Prepare before uploading: gallocr is this graph's allocator, and its
+        // liveness plan reuses storage across tensors (the measured live set is
+        // ~17 MiB at 30 s versus a multi-GiB bump sum of every tensor). An
+        // upload first would bind the whole metadata context into the step
+        // buffer and leave gallocr nothing to reuse.
+        let probe_outputs: Vec<GgmlCpuTensor<'_>> =
+            taps.iter().map(|(tensor, _)| *tensor).collect();
+        graph
+            .prepare_outputs_for_upload(&probe_outputs)
+            .map_err(ggml_err(if reserve_only {
+                "arena_probe"
+            } else {
+                "prepare_encoder"
+            }))?;
         if reserve_only {
             // The arena probe stops here: preparing the graph is what commits
             // the one admission, and the inputs carry no data to upload.
-            let probe_outputs: Vec<GgmlCpuTensor<'_>> =
-                taps.iter().map(|(tensor, _)| *tensor).collect();
-            graph
-                .prepare_outputs_for_upload(&probe_outputs)
-                .map_err(ggml_err("arena_probe"))?;
             return Ok(None);
         }
         graph
