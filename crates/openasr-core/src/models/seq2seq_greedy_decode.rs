@@ -355,6 +355,23 @@ pub(crate) trait Seq2SeqGreedyDecodeStepExecutor {
         input: Seq2SeqGreedyDecodeStepInput<'_>,
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError>;
 
+    /// Optional multi-token capability: return several already-verified target
+    /// rows for this step instead of one. The default keeps the historical
+    /// single-token path, so only executors with a speculative drafter
+    /// implement it.
+    ///
+    /// `rows` are in selection order: `rows[i]` is compared against
+    /// `drafted[i]`, and the final row is the bonus row (never compared). The
+    /// driver still owns argmax, suppression, stop tokens and the repeat
+    /// guard, and feeds every row through them in order; it stops consuming
+    /// the batch at the first row whose selection differs from its draft.
+    fn decode_step_speculative(
+        &mut self,
+        _input: Seq2SeqGreedyDecodeStepInput<'_>,
+    ) -> Result<Option<Seq2SeqGreedyDecodeSpeculativeBatch>, Seq2SeqGreedyDecodeError> {
+        Ok(None)
+    }
+
     /// Text-only adapters can omit token confidence scores. Token choice and
     /// execution receipts always use the same decoder output.
     fn needs_token_probabilities(&self) -> bool {
@@ -367,6 +384,15 @@ pub(crate) trait Seq2SeqGreedyDecodeStepExecutor {
     fn take_compute_evidence(&mut self) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
         None
     }
+}
+
+/// One speculative verify batch from a step executor.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Seq2SeqGreedyDecodeSpeculativeBatch {
+    /// Target logit rows in selection order; the last row is the bonus.
+    pub rows: Vec<Seq2SeqGreedyDecodeStepLogitsOutput>,
+    /// Draft tokens `rows[i]` is checked against, for `i < drafted.len()`.
+    pub drafted: Vec<u32>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -440,7 +466,7 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
     on_topk: &mut dyn FnMut(usize, &[f32]),
     control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<&WorkProgressObserver>,
-    mut on_generated_tokens: Option<&mut dyn FnMut(&[u32])>,
+    on_generated_tokens: Option<&mut dyn FnMut(&[u32])>,
 ) -> Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError> {
     if config.initial_prompt_tokens.is_empty() {
         return Err(Seq2SeqGreedyDecodeError::EmptyInitialPrompt);
@@ -453,21 +479,12 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
     }
 
     let stop_token_ids = build_seq2seq_greedy_stop_token_ids(config);
-    let mut generated = Vec::new();
-    let mut generated_probabilities = Vec::new();
     let score_tokens = step_executor.needs_token_probabilities();
-    let mut stop_reason: Option<Seq2SeqGreedyDecodeStopReason> = None;
-    let mut guard_trip_ngram_len: Option<usize> = None;
-    // Budget-tracked state for a family-declared repeat-guard relaxation
-    // (see [`Seq2SeqRepeatGuardRelaxation`]): the first step whose trailing
-    // cycle sits past ANY relaxed tier's default bound opens the relaxed
-    // window, and the window's length is the number of extra steps spent
-    // inside it. Once the budget is spent the default bounds resume for the
-    // rest of the decode.
-    let relaxation = config.repeat_guard_relaxation;
-    let mut relaxed_window_start: Option<usize> = None;
+    let mut cursor = Seq2SeqGreedyDecodeCursor::new(config.repeat_guard_relaxation);
+    let mut on_generated_tokens = on_generated_tokens;
+    let mut step_index = 0usize;
 
-    for step_index in 0..config.max_generated_tokens {
+    'decode: while step_index < config.max_generated_tokens {
         // L1 cooperative cancel: poll the request's control before each
         // decoder step so cancel lands at a token boundary instead of waiting
         // for the long-form slice boundary (L0). Pause is not blocked here --
@@ -478,71 +495,279 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
         }
         let step_input = Seq2SeqGreedyDecodeStepInput {
             initial_prompt_tokens: &config.initial_prompt_tokens,
-            generated_tokens: &generated,
+            generated_tokens: &cursor.generated,
             step_index,
         };
-        let step_logits = step_executor.decode_step_logits(step_input)?;
+        if let Some(batch) = step_executor.decode_step_speculative(step_input.clone())? {
+            let Seq2SeqGreedyDecodeSpeculativeBatch { rows, drafted } = batch;
+            if rows.is_empty() || drafted.len() + 1 != rows.len() {
+                return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
+                    reason: format!(
+                        "speculative batch at step {step_index} must carry drafts + 1 rows, got {} rows and {} drafts",
+                        rows.len(),
+                        drafted.len()
+                    ),
+                });
+            }
+            for (row_offset, row) in rows.into_iter().enumerate() {
+                // One graph execution mints one evidence ref: attach it to the
+                // first committed row of the batch.
+                let compute_evidence = if row_offset == 0 {
+                    step_executor.take_compute_evidence()
+                } else {
+                    None
+                };
+                let logits_for_receipt = row.logits.clone();
+                let receipt =
+                    crate::models::native_execution_services::current_execution_receipt_collector()
+                        .map(|collector| (collector, logits_for_receipt));
+                let result = cursor.consume_row(
+                    config,
+                    step_index,
+                    row,
+                    stop_token_ids.as_slice(),
+                    score_tokens,
+                    on_topk,
+                    trace_token,
+                    &mut on_generated_tokens,
+                    decode_text_token_ids,
+                )?;
+                if let Some((receipt, logits_for_receipt)) = receipt {
+                    receipt.commit_decode_step(
+                        compute_evidence,
+                        result.selection.token_id,
+                        result.selection.reached_eot,
+                        &logits_for_receipt,
+                    );
+                }
+                if let Some(observer) = decode_work_progress {
+                    observer.report(step_index + 1, config.max_generated_tokens);
+                }
+                step_index += 1;
+                let rejected =
+                    row_offset < drafted.len() && result.selection.token_id != drafted[row_offset];
+                if matches!(result.outcome, Seq2SeqGreedyRowOutcome::Stop) {
+                    // A stop token or a guard trip ends the whole decode, not
+                    // just this batch.
+                    break 'decode;
+                }
+                if rejected {
+                    // The correction token is already generated; the next step
+                    // feeds it through the single-token path.
+                    break;
+                }
+                if step_index >= config.max_generated_tokens {
+                    // The batch may carry more rows than the generation budget.
+                    break;
+                }
+            }
+            continue;
+        }
+        let row = step_executor.decode_step_logits(step_input)?;
         let compute_evidence = step_executor.take_compute_evidence();
+        let logits_for_receipt = row.logits.clone();
         let receipt =
             crate::models::native_execution_services::current_execution_receipt_collector()
-                .map(|collector| (collector, step_logits.logits.clone()));
-        let selection = select_step_token(
+                .map(|collector| (collector, logits_for_receipt));
+        let result = cursor.consume_row(
             config,
-            &generated,
             step_index,
-            step_logits,
+            row,
             stop_token_ids.as_slice(),
             score_tokens,
             on_topk,
+            trace_token,
+            &mut on_generated_tokens,
+            decode_text_token_ids,
         )?;
         if let Some((receipt, logits_for_receipt)) = receipt {
             receipt.commit_decode_step(
                 compute_evidence,
-                selection.token_id,
-                selection.reached_eot,
+                result.selection.token_id,
+                result.selection.reached_eot,
                 &logits_for_receipt,
             );
         }
-        trace_token(step_index, selection.token_id, selection.reached_eot);
         if let Some(observer) = decode_work_progress {
             observer.report(step_index + 1, config.max_generated_tokens);
         }
+        step_index += 1;
+        if matches!(result.outcome, Seq2SeqGreedyRowOutcome::Stop) {
+            break;
+        }
+    }
+
+    let Seq2SeqGreedyDecodeCursor {
+        generated,
+        generated_probabilities,
+        stop_reason,
+        guard_trip_ngram_len,
+        ..
+    } = cursor;
+    let Some(stop_reason) = stop_reason else {
+        return Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
+            max_generated_tokens: config.max_generated_tokens,
+            generated_tokens: generated,
+            generated_probabilities,
+        });
+    };
+
+    let text = decode_text_token_ids(&generated)?;
+    Ok(Seq2SeqGreedyDecodeResult {
+        generated_tokens: generated,
+        generated_probabilities,
+        text,
+        stop_reason,
+        guard_trip_ngram_len,
+    })
+}
+
+/// Mutable state the shared step loop carries across rows, single-token or
+/// speculative. Keeping it in one place lets a speculative batch run the exact
+/// same selection/stop/guard path once per row.
+struct Seq2SeqGreedyDecodeCursor {
+    generated: Vec<u32>,
+    generated_probabilities: Vec<f32>,
+    stop_reason: Option<Seq2SeqGreedyDecodeStopReason>,
+    guard_trip_ngram_len: Option<usize>,
+    /// Budget-tracked state for a family-declared repeat-guard relaxation
+    /// (see [`Seq2SeqRepeatGuardRelaxation`]): the first step whose trailing
+    /// cycle sits past ANY relaxed tier's default bound opens the relaxed
+    /// window, and the window's length is the number of extra steps spent
+    /// inside it. Once the budget is spent the default bounds resume for the
+    /// rest of the decode.
+    relaxed_window_start: Option<usize>,
+}
+
+enum Seq2SeqGreedyRowOutcome {
+    Continue,
+    Stop,
+}
+
+struct Seq2SeqGreedyRowResult {
+    selection: Seq2SeqGreedyStepSelection,
+    outcome: Seq2SeqGreedyRowOutcome,
+}
+
+impl Seq2SeqGreedyDecodeCursor {
+    fn new(_relaxation: Option<Seq2SeqRepeatGuardRelaxation>) -> Self {
+        Self {
+            generated: Vec::new(),
+            generated_probabilities: Vec::new(),
+            stop_reason: None,
+            guard_trip_ngram_len: None,
+            relaxed_window_start: None,
+        }
+    }
+
+    /// Run one target row through selection, stop-token handling, the
+    /// generated-token hook and the degenerate-repeat guard.
+    #[allow(clippy::too_many_arguments)]
+    fn consume_row(
+        &mut self,
+        config: &Seq2SeqGreedyDecodeConfig,
+        step_index: usize,
+        step_logits: Seq2SeqGreedyDecodeStepLogitsOutput,
+        stop_token_ids: &[u32],
+        score_tokens: bool,
+        on_topk: &mut dyn FnMut(usize, &[f32]),
+        trace_token: &mut dyn FnMut(usize, u32, bool),
+        on_generated_tokens: &mut Option<&mut dyn FnMut(&[u32])>,
+        decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
+    ) -> Result<Seq2SeqGreedyRowResult, Seq2SeqGreedyDecodeError> {
+        let selection = select_step_token(
+            config,
+            &self.generated,
+            step_index,
+            step_logits,
+            stop_token_ids,
+            score_tokens,
+            on_topk,
+        )?;
+        trace_token(step_index, selection.token_id, selection.reached_eot);
         if selection.reached_eot {
             // A stop token with no content behind it is not a completed
             // transcript: `generated` is empty exactly when the first selected
             // token already stopped the decode, so keep that distinct from a
             // clean stop instead of labeling an empty decode `StopToken`.
-            stop_reason = if generated.is_empty() {
-                Some(Seq2SeqGreedyDecodeStopReason::StopTokenBeforeContent)
+            self.stop_reason = Some(if self.generated.is_empty() {
+                Seq2SeqGreedyDecodeStopReason::StopTokenBeforeContent
             } else {
-                Some(Seq2SeqGreedyDecodeStopReason::StopToken)
-            };
-            break;
+                Seq2SeqGreedyDecodeStopReason::StopToken
+            });
+            return Ok(Seq2SeqGreedyRowResult {
+                selection,
+                outcome: Seq2SeqGreedyRowOutcome::Stop,
+            });
         }
-        generated.push(selection.token_id);
+        self.generated.push(selection.token_id);
         if score_tokens {
-            generated_probabilities.push(selection.probability);
+            self.generated_probabilities.push(selection.probability);
         }
         if let Some(hook) = on_generated_tokens.as_mut() {
-            hook(&generated);
+            hook(&self.generated);
         }
 
-        // Degenerate greedy loops (the same short phrase emitted back to back
-        // forever - "gugugu", or a phrase repeated 5+ times) are not honest
-        // transcription. When the tail turns into such a loop, keep a single
-        // occurrence of the cycle and finish here instead of letting argmax
-        // spin to the token cap. Unreachable on healthy decodes (golden_diff),
-        // so the log below fires only on a real field loop.
-        //
-        // A family-declared relaxation (see [`Seq2SeqRepeatGuardRelaxation`])
-        // widens the declared tiers while its extra-step budget lasts: on an
-        // unbounded loop the trip only arrives later with a byte-identical
-        // transcript, and once the budget is spent the default bounds resume,
-        // so the relaxation can never let a runaway loop run away. The window
-        // opens at the first step whose generated tail holds enough tokens
-        // for any relaxed tier to sit past its default bound (there the
-        // relaxed bound is the only thing that can still trip); the window's
-        // length is the number of extra steps spent inside it.
+        // Degenerate greedy loops (the same short phrase emitted back to
+        // back forever - "gugugu", or a phrase repeated 5+ times) are not
+        // honest transcription. When the tail turns into such a loop, keep a
+        // single occurrence of the cycle and finish here instead of letting
+        // argmax spin to the token cap.
+        if let Some(loop_hit) = self.detect_degenerate_repeat(config, step_index) {
+            if std::env::var_os("OPENASR_SEQ2SEQ_GUARD_TRIP_DUMP").is_some() {
+                let head_to = self.generated.len().min(60);
+                if let Ok(head_text) = decode_text_token_ids(&self.generated[..head_to]) {
+                    eprintln!(
+                        "openasr_seq2seq_greedy_decode stage=greedy_decode event=guard_trip_head text={head_text:?}"
+                    );
+                }
+                let dump_from = self.generated.len().saturating_sub(120);
+                if let Ok(full_text) = decode_text_token_ids(&self.generated[dump_from..]) {
+                    eprintln!(
+                        "openasr_seq2seq_greedy_decode stage=greedy_decode event=guard_trip_full_tail text={full_text:?}"
+                    );
+                }
+            }
+            self.generated.truncate(loop_hit.keep_len);
+            self.generated_probabilities.truncate(loop_hit.keep_len);
+            if let Some(hook) = on_generated_tokens.as_mut() {
+                hook(&self.generated);
+            }
+            // Reported as its own stop reason, never as a stop token: the
+            // decode ends here, but the audio past the loop was never
+            // transcribed and callers must be able to see that.
+            self.stop_reason = Some(Seq2SeqGreedyDecodeStopReason::DegenerateRepeatGuard);
+            self.guard_trip_ngram_len = Some(loop_hit.ngram_len);
+            return Ok(Seq2SeqGreedyRowResult {
+                selection,
+                outcome: Seq2SeqGreedyRowOutcome::Stop,
+            });
+        }
+        Ok(Seq2SeqGreedyRowResult {
+            selection,
+            outcome: Seq2SeqGreedyRowOutcome::Continue,
+        })
+    }
+
+    /// Degenerate greedy loops (the same short phrase emitted back to back
+    /// forever - "gugugu", or a phrase repeated 5+ times) are not honest
+    /// transcription. When the tail turns into such a loop, keep a single
+    /// occurrence of the cycle and finish here instead of letting argmax spin
+    /// to the token cap. Unreachable on healthy decodes (golden_diff), so the
+    /// log below fires only on a real field loop.
+    ///
+    /// A family-declared relaxation (see [`Seq2SeqRepeatGuardRelaxation`])
+    /// widens the declared tiers while its extra-step budget lasts: on an
+    /// unbounded loop the trip only arrives later with a byte-identical
+    /// transcript, and once the budget is spent the default bounds resume, so
+    /// the relaxation can never let a runaway loop run away.
+    fn detect_degenerate_repeat(
+        &mut self,
+        config: &Seq2SeqGreedyDecodeConfig,
+        step_index: usize,
+    ) -> Option<DegenerateNgramRepeat> {
+        let generated_len = self.generated.len();
+        let relaxation = config.repeat_guard_relaxation;
         let default_three_plus = default_max_consecutive_ngram_repeats(3);
         let relaxed_three_plus = relaxation
             .filter(|r| r.max_consecutive_repeats > default_three_plus)
@@ -576,90 +801,47 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
                 .flatten()
                 .min();
             if let Some(open_at) = open_at
-                && generated.len() >= open_at
+                && generated_len >= open_at
             {
-                let start = *relaxed_window_start.get_or_insert(generated.len());
-                let extra_steps_spent = generated.len().saturating_sub(start);
+                let start = *self.relaxed_window_start.get_or_insert(generated_len);
+                let extra_steps_spent = generated_len.saturating_sub(start);
                 if extra_steps_spent < max_extra {
                     if let (Some(relaxed), Some(open_at)) = (relaxed_single, single_open_at)
-                        && generated.len() >= open_at
+                        && generated_len >= open_at
                     {
                         single_bound = relaxed;
                     }
                     if let (Some(relaxed), Some(open_at)) = (relaxed_two, two_open_at)
-                        && generated.len() >= open_at
+                        && generated_len >= open_at
                     {
                         two_bound = relaxed;
                     }
                     if let (Some(relaxed), Some(open_at)) = (relaxed_three_plus, three_plus_open_at)
-                        && generated.len() >= open_at
+                        && generated_len >= open_at
                     {
                         three_plus_bound = relaxed;
                     }
                 }
             }
         }
-        if let Some(loop_hit) = detect_degenerate_ngram_repeat(
-            &generated,
-            MAX_REPEAT_NGRAM,
-            |ngram_len| match ngram_len {
-                1 => single_bound,
-                2 => two_bound,
-                3.. => three_plus_bound,
-                _ => default_max_consecutive_ngram_repeats(ngram_len),
-            },
-        ) {
-            eprintln!(
-                "openasr_seq2seq_greedy_decode stage=greedy_decode event=degenerate_ngram_repeat status=tripped step_index={step_index} ngram_len={} repeats={} kept_tokens={} dropped_tokens={}",
-                loop_hit.ngram_len,
-                loop_hit.repeats,
-                loop_hit.keep_len,
-                generated.len().saturating_sub(loop_hit.keep_len),
-            );
-            if std::env::var_os("OPENASR_SEQ2SEQ_GUARD_TRIP_DUMP").is_some() {
-                let head_to = generated.len().min(60);
-                if let Ok(head_text) = decode_text_token_ids(&generated[..head_to]) {
-                    eprintln!(
-                        "openasr_seq2seq_greedy_decode stage=greedy_decode event=guard_trip_head text={head_text:?}"
-                    );
+        let loop_hit =
+            detect_degenerate_ngram_repeat(&self.generated, MAX_REPEAT_NGRAM, |ngram_len| {
+                match ngram_len {
+                    1 => single_bound,
+                    2 => two_bound,
+                    3.. => three_plus_bound,
+                    _ => default_max_consecutive_ngram_repeats(ngram_len),
                 }
-                let dump_from = generated.len().saturating_sub(120);
-                if let Ok(full_text) = decode_text_token_ids(&generated[dump_from..]) {
-                    eprintln!(
-                        "openasr_seq2seq_greedy_decode stage=greedy_decode event=guard_trip_full_tail text={full_text:?}"
-                    );
-                }
-            }
-            generated.truncate(loop_hit.keep_len);
-            generated_probabilities.truncate(loop_hit.keep_len);
-            if let Some(hook) = on_generated_tokens.as_mut() {
-                hook(&generated);
-            }
-            // Reported as its own stop reason, never as a stop token: the
-            // decode ends here, but the audio past the loop was never
-            // transcribed and callers must be able to see that.
-            stop_reason = Some(Seq2SeqGreedyDecodeStopReason::DegenerateRepeatGuard);
-            guard_trip_ngram_len = Some(loop_hit.ngram_len);
-            break;
-        }
+            })?;
+        eprintln!(
+            "openasr_seq2seq_greedy_decode stage=greedy_decode event=degenerate_ngram_repeat status=tripped step_index={step_index} ngram_len={} repeats={} kept_tokens={} dropped_tokens={}",
+            loop_hit.ngram_len,
+            loop_hit.repeats,
+            loop_hit.keep_len,
+            generated_len.saturating_sub(loop_hit.keep_len),
+        );
+        Some(loop_hit)
     }
-
-    let Some(stop_reason) = stop_reason else {
-        return Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens: config.max_generated_tokens,
-            generated_tokens: generated,
-            generated_probabilities,
-        });
-    };
-
-    let text = decode_text_token_ids(&generated)?;
-    Ok(Seq2SeqGreedyDecodeResult {
-        generated_tokens: generated,
-        generated_probabilities,
-        text,
-        stop_reason,
-        guard_trip_ngram_len,
-    })
 }
 
 pub(crate) fn select_seq2seq_greedy_step_token(
@@ -2651,5 +2833,267 @@ mod tests {
             *observed.lock().expect("unstable observations"),
             vec!["he".to_string(), "hello".to_string()]
         );
+    }
+    #[test]
+    fn speculative_batches_never_exceed_the_generation_budget() {
+        let target = vec![1, 2, 3, 4, 5, 7, 7, 7];
+        let mut executor = SyntheticSpeculativeExecutor {
+            target,
+            vocab_size: 16,
+            draft_len: 3,
+            corrupt_at: None,
+            logits_calls: 0,
+            speculative_calls: 0,
+        };
+        let config = speculative_config(16, 3);
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([
+            (1, "a"),
+            (2, "b"),
+            (3, "c"),
+            (4, "d"),
+            (5, "e"),
+        ]));
+        let mut no_token_trace = |_: usize, _: u32, _: bool| {};
+        let mut no_topk_trace = |_: usize, _: &[f32]| {};
+        let error = run_seq2seq_greedy_decode_loop_v0(
+            &config,
+            &mut executor,
+            &token_decoder,
+            &mut no_token_trace,
+            &mut no_topk_trace,
+            &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
+            None,
+            None,
+        )
+        .expect_err("budget must end the decode");
+        match error {
+            Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
+                generated_tokens, ..
+            } => assert_eq!(generated_tokens.len(), 3),
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    fn speculative_rows_trip_the_same_guard_as_scalar_steps() {
+        // A degenerate single-token loop must be cut at the same length whether
+        // the rows arrive one at a time or in a verified batch: the guard sees
+        // every accepted token in order either way.
+        let sequence = vec![5u32; 40];
+        let config = speculative_config(16, 40);
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(5, "gu")]));
+        let mut no_token_trace = |_: usize, _: u32, _: bool| {};
+        let mut no_topk_trace = |_: usize, _: &[f32]| {};
+        let control = std::sync::Arc::new(crate::api::backend::TranscriptionControl::new());
+
+        let mut scalar = SyntheticStepExecutor {
+            vocab_size: 16,
+            sequence: sequence.clone(),
+            logits_calls: 0,
+        };
+        let scalar_output = run_seq2seq_greedy_decode_loop_v0(
+            &config,
+            &mut scalar,
+            &token_decoder,
+            &mut no_token_trace,
+            &mut no_topk_trace,
+            &control,
+            None,
+            None,
+        )
+        .expect("scalar decode");
+
+        let mut speculative = SyntheticSpeculativeExecutor {
+            target: sequence,
+            vocab_size: 16,
+            draft_len: 2,
+            corrupt_at: None,
+            logits_calls: 0,
+            speculative_calls: 0,
+        };
+        let speculative_output = run_seq2seq_greedy_decode_loop_v0(
+            &config,
+            &mut speculative,
+            &token_decoder,
+            &mut no_token_trace,
+            &mut no_topk_trace,
+            &control,
+            None,
+            None,
+        )
+        .expect("speculative decode");
+
+        assert_eq!(
+            scalar_output.generated_tokens,
+            speculative_output.generated_tokens
+        );
+        assert_eq!(scalar_output.stop_reason, speculative_output.stop_reason);
+        assert_eq!(
+            scalar_output.guard_trip_ngram_len,
+            speculative_output.guard_trip_ngram_len
+        );
+        assert!(speculative.speculative_calls > 0);
+    }
+
+    /// Speculative executor for the driver tests: each round proposes the next
+    /// `draft_len` tokens of `target` and hands back one target row per
+    /// proposal plus the bonus row. `corrupt_at` makes one proposed token
+    /// disagree with its row so the rejection path is exercised.
+    struct SyntheticSpeculativeExecutor {
+        target: Vec<u32>,
+        vocab_size: usize,
+        draft_len: usize,
+        corrupt_at: Option<usize>,
+        logits_calls: usize,
+        speculative_calls: usize,
+    }
+
+    impl SyntheticSpeculativeExecutor {
+        fn one_hot(&self, token: u32) -> Seq2SeqGreedyDecodeStepLogitsOutput {
+            let mut logits = vec![-1000.0_f32; self.vocab_size];
+            logits[token as usize] = 1000.0;
+            Seq2SeqGreedyDecodeStepLogitsOutput {
+                logits,
+                greedy_token_hint: None,
+            }
+        }
+    }
+
+    impl Seq2SeqGreedyDecodeStepExecutor for SyntheticSpeculativeExecutor {
+        fn decode_step_logits(
+            &mut self,
+            input: Seq2SeqGreedyDecodeStepInput<'_>,
+        ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
+            self.logits_calls += 1;
+            let token = self.target[input.generated_tokens.len()];
+            Ok(self.one_hot(token))
+        }
+
+        fn decode_step_speculative(
+            &mut self,
+            input: Seq2SeqGreedyDecodeStepInput<'_>,
+        ) -> Result<Option<Seq2SeqGreedyDecodeSpeculativeBatch>, Seq2SeqGreedyDecodeError> {
+            if input.generated_tokens.is_empty() {
+                // No pending row to draft from on the very first step.
+                return Ok(None);
+            }
+            self.speculative_calls += 1;
+            let start = input.generated_tokens.len();
+            let mut drafted = Vec::new();
+            let mut rows = Vec::new();
+            for offset in 0..self.draft_len {
+                let token = self.target[start + offset];
+                drafted.push(token);
+                rows.push(self.one_hot(token));
+            }
+            // The bonus row is the target's next token after the drafts.
+            rows.push(self.one_hot(self.target[start + self.draft_len]));
+            if self.speculative_calls == 1
+                && let Some(index) = self.corrupt_at
+                && index < drafted.len()
+            {
+                // The row disagrees with its draft: the driver rejects it.
+                rows[index] = self.one_hot(10);
+            }
+            Ok(Some(Seq2SeqGreedyDecodeSpeculativeBatch { rows, drafted }))
+        }
+    }
+
+    fn speculative_config(
+        vocab_size: usize,
+        max_generated_tokens: usize,
+    ) -> Seq2SeqGreedyDecodeConfig {
+        Seq2SeqGreedyDecodeConfig {
+            initial_prompt_tokens: vec![40, 41],
+            eot_token_id: 7,
+            stop_token_ids: Vec::new(),
+            vocab_size,
+            max_generated_tokens,
+            suppress_first_step_token_ids: Vec::new(),
+            suppress_token_ids: Vec::new(),
+            phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
+        }
+    }
+
+    #[test]
+    fn speculative_batch_generates_every_accepted_row() {
+        let target = vec![1, 2, 3, 4, 5, 7, 7, 7, 7, 7];
+        let mut executor = SyntheticSpeculativeExecutor {
+            target: target.clone(),
+            vocab_size: 16,
+            draft_len: 2,
+            corrupt_at: None,
+            logits_calls: 0,
+            speculative_calls: 0,
+        };
+        let config = speculative_config(16, 8);
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([
+            (1, "a"),
+            (2, "b"),
+            (3, "c"),
+            (4, "d"),
+            (5, "e"),
+        ]));
+        let mut no_token_trace = |_: usize, _: u32, _: bool| {};
+        let mut no_topk_trace = |_: usize, _: &[f32]| {};
+        let output = run_seq2seq_greedy_decode_loop_v0(
+            &config,
+            &mut executor,
+            &token_decoder,
+            &mut no_token_trace,
+            &mut no_topk_trace,
+            &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
+            None,
+            None,
+        )
+        .expect("speculative decode");
+        assert_eq!(output.generated_tokens, vec![1, 2, 3, 4, 5]);
+        assert_eq!(output.stop_reason, Seq2SeqGreedyDecodeStopReason::StopToken);
+        // One prefill-style single step (the empty-prompt guard) plus rounds.
+        assert!(
+            executor.speculative_calls >= 2,
+            "rounds {}",
+            executor.speculative_calls
+        );
+    }
+
+    #[test]
+    fn speculative_rejection_stops_the_batch_and_keeps_the_correction() {
+        // The row for the second draft selects 10 instead of the proposed 3.
+        let target = vec![1, 2, 3, 4, 5, 7, 7, 7, 7, 7];
+        let mut executor = SyntheticSpeculativeExecutor {
+            target: target.clone(),
+            vocab_size: 16,
+            draft_len: 2,
+            corrupt_at: Some(1),
+            logits_calls: 0,
+            speculative_calls: 0,
+        };
+        let config = speculative_config(16, 8);
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([
+            (1, "a"),
+            (2, "b"),
+            (3, "c"),
+            (4, "d"),
+            (5, "e"),
+            (10, "x"),
+        ]));
+        let mut no_token_trace = |_: usize, _: u32, _: bool| {};
+        let mut no_topk_trace = |_: usize, _: &[f32]| {};
+        let output = run_seq2seq_greedy_decode_loop_v0(
+            &config,
+            &mut executor,
+            &token_decoder,
+            &mut no_token_trace,
+            &mut no_topk_trace,
+            &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
+            None,
+            None,
+        )
+        .expect("speculative decode");
+        // 1 accepted, then the correction 10 (the draft 3 is dropped); the
+        // single-token path resumes from the correction.
+        assert_eq!(output.generated_tokens, vec![1, 2, 10, 4, 5]);
     }
 }

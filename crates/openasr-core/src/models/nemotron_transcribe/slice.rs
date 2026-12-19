@@ -222,7 +222,8 @@ pub(crate) fn runtime_slice_seconds(
     backend: GgmlCpuGraphBackend,
     tensor_index: &crate::ggml_runtime::GgufTensorIndex,
 ) -> Option<u64> {
-    let pack_bytes = super::offload::pack_weight_bytes(tensor_index);
+    let pack_bytes =
+        super::offload::pack_weight_bytes(tensor_index, super::offload::MtpResidency::Disabled);
     match backend {
         GgmlCpuGraphBackend::Cpu => crate::host::host_available_memory_bytes()
             .map(|available| slice_seconds_from_budget(available, pack_bytes)),

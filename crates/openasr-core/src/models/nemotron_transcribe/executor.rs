@@ -741,6 +741,10 @@ struct NemotronTranscribeUnifiedRuntimeCacheKey {
     content: PackContentKey,
     lane: ExecutionLaneKey,
     required_span: usize,
+    /// The MTP residency tier changes the loaded weight set (dense block 52
+    /// bound or not, experts resident or offloaded) and the KV topology, so a
+    /// cached actor must never be reused across tiers.
+    mtp: super::offload::MtpResidency,
 }
 
 /// Resident device/host runtime: the already-uploaded encoder and decoder
@@ -896,6 +900,7 @@ impl NemotronTranscribePreparedRuntime {
         backend: GgmlCpuGraphBackend,
         decoder_span: usize,
         scratch_arena_t_mel: usize,
+        residency: &super::offload::HostResidencySpec,
     ) -> Result<Self, NemotronTranscribeGgmlExecutorError> {
         let metadata = &preflight.metadata;
         let tokenizer =
@@ -926,13 +931,8 @@ impl NemotronTranscribePreparedRuntime {
         // hand the same spec to every runner: encoder, decoder, and CTC head
         // coalesce onto one pack-wide weight owner, so three distinct specs
         // would alias or double the residency.
-        let host_offload =
-            match crate::models::native_execution_services::current_execution_placement() {
-                Some(crate::device::execution_policy::ExecutionPlacement::Hybrid) => {
-                    super::offload::compute_host_offload_spec(backend, &preflight.tensor_index)
-                }
-                _ => None,
-            };
+        let host_offload = residency.offload.clone();
+        let mtp = residency.mtp;
         // The scratch arena is only useful while the encoder keeps its
         // scheduler working set across slices; with retention off the
         // per-slice release would drop it again immediately. The CPU lane
@@ -944,12 +944,14 @@ impl NemotronTranscribePreparedRuntime {
             backend,
             host_offload.clone(),
             scratch_arena_t_mel,
+            mtp,
         )?;
         let decoder = NemotronTranscribeDecoderRuntime::new_from_preflight(
             preflight,
             decoder_span,
             backend,
             host_offload.clone(),
+            mtp,
         )?;
         // The CTC head and its aligner tokenizer ship in every pack. Fail
         // closed if the SPM metadata or its vocabulary is missing/invalid.
@@ -969,7 +971,7 @@ impl NemotronTranscribePreparedRuntime {
                 reason: error.to_string(),
             }
         })?;
-        let ctc_head = CtcHeadRuntime::new_from_preflight(preflight, backend, host_offload)?;
+        let ctc_head = CtcHeadRuntime::new_from_preflight(preflight, backend, host_offload, mtp)?;
         Ok(Self {
             tokenizer,
             embed_table,
@@ -1445,12 +1447,14 @@ impl NemotronTranscribeGgmlExecutor {
         backend: GgmlCpuGraphBackend,
         required_span: usize,
         scratch_arena_t_mel: usize,
+        residency: super::offload::HostResidencySpec,
     ) -> Result<NemotronTranscribeUnifiedRuntimeActor, NemotronTranscribeGgmlExecutorError> {
         let stable_span = stable_kv_span(required_span);
         let key = NemotronTranscribeUnifiedRuntimeCacheKey {
             content: PackContentKey::for_runtime_source(&preflight.runtime_source),
             lane: current_execution_lane_key(backend),
             required_span: stable_span,
+            mtp: residency.mtp,
         };
         let quote_preflight = preflight.clone();
         self.unified_runtimes.checkout_or_try_build_with(
@@ -1458,15 +1462,22 @@ impl NemotronTranscribeGgmlExecutor {
             move || {
                 Ok((
                     0,
-                    (quote_preflight, stable_span, backend, scratch_arena_t_mel),
+                    (
+                        quote_preflight,
+                        stable_span,
+                        backend,
+                        scratch_arena_t_mel,
+                        residency,
+                    ),
                 ))
             },
-            move |(preflight, decoder_span, backend, scratch_arena_t_mel)| {
+            move |(preflight, decoder_span, backend, scratch_arena_t_mel, residency)| {
                 NemotronTranscribePreparedRuntime::build(
                     &preflight,
                     backend,
                     decoder_span,
                     scratch_arena_t_mel,
+                    &residency,
                 )
                 .map(|prepared| {
                     SystemMemoryOwner::without_allocation(NemotronTranscribeUnifiedRuntime {
@@ -1548,7 +1559,25 @@ impl NemotronTranscribeGgmlExecutor {
         let diar_mel = pad_mel(&features, frames, t_padded);
 
         // --- resident unified runtime (lane-keyed, reused across requests) ---
-        let actor = self.checkout_unified_runtime(preflight, backend, required_span, t_padded)?;
+        // The same residency plan feeds the loader, the KV topology and the
+        // runtime cache key, so the MTP bit can never disagree between them.
+        // The MTP tier is a device-memory decision on any GPU lane; the host
+        // offload split only applies to the scheduler-backed Hybrid placement.
+        let residency = if backend.is_gpu_class() {
+            let mut residency =
+                super::offload::compute_host_residency(backend, &preflight.tensor_index);
+            if !matches!(
+                crate::models::native_execution_services::current_execution_placement(),
+                Some(crate::device::execution_policy::ExecutionPlacement::Hybrid)
+            ) {
+                residency.offload = None;
+            }
+            residency
+        } else {
+            super::offload::HostResidencySpec::default()
+        };
+        let actor =
+            self.checkout_unified_runtime(preflight, backend, required_span, t_padded, residency)?;
         let control = Arc::clone(&request.execution_context.control);
         let decode_work_progress = request
             .execution_context

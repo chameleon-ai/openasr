@@ -305,6 +305,10 @@ pub(crate) const GGML_TYPE_Q4_K: c_int = 12;
 pub(crate) const GGML_TYPE_Q5_K: c_int = 13;
 pub(crate) const GGML_TYPE_Q6_K: c_int = 14;
 pub(crate) const GGML_TYPE_I32: c_int = 26;
+/// `GGML_TYPE_BF16 = 30` in the vendored ggml enum. Only the MTP router weight
+/// uses it in this family, and `mul_mat` has no BF16 kernel, so the decoder
+/// casts it to F32 in-graph before the router projection.
+pub(crate) const GGML_TYPE_BF16: c_int = 30;
 pub(crate) const GGML_TYPE_Q2_0: c_int = 42;
 /// IQ4_NL (type 20): used by the nemotron-transcribe AD tiers' routed experts.
 /// Not in the shared mul_mat allowlist yet; bound only where a family's graph

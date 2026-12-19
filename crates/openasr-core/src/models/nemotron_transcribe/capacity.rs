@@ -1,8 +1,8 @@
 //! Persistent decoder-state topology for the nemotron-transcribe hybrid.
 //!
 //! The only token-scaled persistent state is the attention blocks' KV
-//! (7 blocks: 5, 12, 19, 26, 33, 42, plus the blk.52 MTP head which plain
-//! greedy decode never enters). The 23 Mamba-2 blocks carry fixed-size
+//! (6 trunk blocks: 5, 12, 19, 26, 33, 42, plus the blk.52 MTP head when the
+//! residency plan enables the drafter). The 23 Mamba-2 blocks carry fixed-size
 //! conv (3 x 6144 f32) and SSM (128 x 4096 f32) state that does not scale
 //! with sequence length, so the shared token-scaled planner does not model
 //! it; the executor quotes those bytes in the prepared runtime instead.
@@ -24,9 +24,13 @@ const SELF_KV_STATE_ID: &str = "nemotron-transcribe.decoder.self_kv";
 
 pub(crate) const NEMOTRON_TRANSCRIBE_SELF_KV_STATE_ID: &str = SELF_KV_STATE_ID;
 
-/// Number of attention blocks in the trunk (5, 12, 19, 26, 33, 42) plus the
-/// blk.52 MTP head, which plain greedy decode never executes.
+/// Number of attention blocks in the trunk (5, 12, 19, 26, 33, 42).
 pub(crate) const NEMOTRON_TRANSCRIBE_TRUNK_ATTENTION_LAYERS: usize = 6;
+
+/// The MTP drafter's own attention sub-layer (block 52). Counted in the KV
+/// topology only when the residency plan enables the drafter, because the
+/// runtime only allocates its KV pair then.
+pub(crate) const NEMOTRON_TRANSCRIBE_MTP_ATTENTION_LAYERS: usize = 1;
 
 /// `kv_heads` and `head_dim` for the attention blocks (GQA 32:2).
 pub(crate) const NEMOTRON_TRANSCRIBE_ATTENTION_KV_HEADS: usize = 2;
@@ -44,9 +48,13 @@ pub(crate) const NEMOTRON_TRANSCRIBE_DECODER_STATE_STREAMS:
     ),
 ];
 
-fn resident_kv_bytes(positions: usize, sequences: usize) -> Result<StateBytes, TopologyError> {
+fn resident_kv_bytes(
+    positions: usize,
+    sequences: usize,
+    attention_layers: usize,
+) -> Result<StateBytes, TopologyError> {
     let geometry = crate::capacity::KvGeometry {
-        n_layers: NEMOTRON_TRANSCRIBE_TRUNK_ATTENTION_LAYERS,
+        n_layers: attention_layers,
         kv_heads: NEMOTRON_TRANSCRIBE_ATTENTION_KV_HEADS,
         head_dim: NEMOTRON_TRANSCRIBE_ATTENTION_HEAD_DIM,
     };
@@ -134,6 +142,19 @@ fn plan_nemotron_transcribe_decoder_state_with_components(
 ) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
     let family = "nemotron-transcribe";
     let _ = metadata;
+    // The KV topology must match what the decoder runtime actually allocates:
+    // block 52's KV pair exists only when the residency plan enabled the MTP
+    // drafter. Resolving the same plan here keeps the two in lockstep.
+    let mtp =
+        super::offload::resolve_discrete_residency(input.backend, &input.preflight.tensor_index)
+            .map(|plan| plan.mtp)
+            .unwrap_or_default();
+    let attention_layers = NEMOTRON_TRANSCRIBE_TRUNK_ATTENTION_LAYERS
+        + if mtp.loads_dense() {
+            NEMOTRON_TRANSCRIBE_MTP_ATTENTION_LAYERS
+        } else {
+            0
+        };
     // Size the topology from the envelope's maximum invocation, not the exact
     // slice. The topology feeds both the logical and the reserve demand, and
     // the family runtime pool keys its resident actor on the reserve span:
@@ -150,7 +171,8 @@ fn plan_nemotron_transcribe_decoder_state_with_components(
         suffix_positions,
     )
     .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })?;
-    let topology = NemotronTranscribeDecoderStateTopology::new(prompt_positions, budget);
+    let topology =
+        NemotronTranscribeDecoderStateTopology::new(prompt_positions, budget, attention_layers);
     crate::capacity::topology::DecoderStatePlan::build(&topology, input.invocation, input.envelope)
         .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })
 }
@@ -159,16 +181,21 @@ fn plan_nemotron_transcribe_decoder_state_with_components(
 pub(crate) struct NemotronTranscribeDecoderStateTopology {
     logical_prompt_positions: usize,
     max_generated_positions: usize,
+    /// Trunk attention layers plus the MTP head when the residency plan keeps
+    /// it (6, or 7 with the drafter).
+    attention_layers: usize,
 }
 
 impl NemotronTranscribeDecoderStateTopology {
     pub(crate) const fn new(
         logical_prompt_positions: usize,
         max_generated_positions: usize,
+        attention_layers: usize,
     ) -> Self {
         Self {
             logical_prompt_positions,
             max_generated_positions,
+            attention_layers,
         }
     }
 }
@@ -194,7 +221,7 @@ impl DecoderStateTopology for NemotronTranscribeDecoderStateTopology {
             StateKind::SelfAttentionKv,
             positions,
             NEMOTRON_TRANSCRIBE_ENGINE_MAX_CONTEXT,
-            resident_kv_bytes(positions, sequences)?,
+            resident_kv_bytes(positions, sequences, self.attention_layers)?,
             PositionBoundProof::Conservative {
                 basis: "prompt rows are the frontend's integer frame ceiling plus the served \
                         prompt token span; generation budget is the served 6 tokens/s rule",

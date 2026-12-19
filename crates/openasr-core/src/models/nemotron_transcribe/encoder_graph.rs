@@ -558,13 +558,14 @@ impl NemotronTranscribeEncoderRuntime {
         backend: GgmlCpuGraphBackend,
         host_offload: Option<crate::ggml_runtime::HostWeightOffloadSpec>,
         scratch_arena_t_mel: Option<usize>,
+        mtp: super::offload::MtpResidency,
     ) -> Result<Self, NemotronTranscribeEncoderError> {
         let graph_config = encoder_graph_config(backend);
         let mut runner = GgmlCpuGraphRunner::new(graph_config).map_err(ggml_err("runner_init"))?;
         if let Some(spec) = host_offload {
             runner.set_host_weight_offload(spec);
         }
-        let skipped = super::offload::skipped_weight_names(&preflight.tensor_index);
+        let skipped = super::offload::skipped_weight_names(&preflight.tensor_index, mtp);
         if !skipped.is_empty() {
             runner.set_loaded_weight_skip(crate::ggml_runtime::LoadedWeightSkipSpec::new(skipped));
         }

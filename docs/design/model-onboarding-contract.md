@@ -149,6 +149,12 @@ receipt as an in-process execution capability.
   `run_seq2seq_greedy_decode_loop_v0` (invoked via
   `run_builtin_seq2seq_decode_policy` in
   `crates/openasr-core/src/models/seq2seq_greedy_decode.rs`).
+- The step trait has one optional extension, `decode_step_speculative`, for
+  families with a speculative drafter. It hands back verified target rows plus
+  the drafts they are checked against; the shared driver still owns argmax,
+  suppression, stop tokens and the repeat guard, and consumes the rows in
+  order (stopping at the first rejected draft). The default is the historical
+  single-token path, so families without a drafter are unchanged.
 - CTC / non-autoregressive families use
   `crates/openasr-core/src/models/ctc_greedy_decode.rs`'s `ctc_greedy_decode`.
 - Eligible batched serving goes through the shared serve-batch policy and owner

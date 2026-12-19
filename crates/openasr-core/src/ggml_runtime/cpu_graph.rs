@@ -5376,6 +5376,39 @@ impl GgmlStaticTensorArena {
         )
     }
 
+    /// Read a static arena tensor back into `out`. Used to snapshot the Mamba
+    /// recurrent state before a speculative verify batch so a rejected draft
+    /// can restore it (the SSM/conv state is not reversible).
+    pub(crate) fn get_f32_slice(
+        &self,
+        tensor: GgmlStaticTensor,
+        out: &mut [f32],
+        _tensor_name: &'static str,
+    ) -> Result<(), GgmlCpuGraphError> {
+        let expected_nbytes =
+            out.len()
+                .checked_mul(F32_WIDTH_BYTES)
+                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
+                    reason: "tensor byte width overflow",
+                })?;
+        let actual_nbytes = unsafe { ffi::ggml_nbytes(tensor.raw.as_ptr()) };
+        if actual_nbytes != expected_nbytes {
+            return Err(GgmlCpuGraphError::OutputByteSizeMismatch {
+                expected: expected_nbytes,
+                actual: actual_nbytes,
+            });
+        }
+        let status = unsafe {
+            read_tensor_bytes(
+                tensor.raw.as_ptr(),
+                out.as_mut_ptr().cast::<c_void>(),
+                0,
+                expected_nbytes,
+            )
+        };
+        map_compute_status(status)
+    }
+
     pub(crate) fn set_i32_slice(
         &mut self,
         tensor: GgmlStaticTensor,
@@ -7125,6 +7158,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             &[
                 ffi::GGML_TYPE_F16,
                 ffi::GGML_TYPE_F32,
+                ffi::GGML_TYPE_BF16,
                 ffi::GGML_TYPE_Q8_0,
                 ffi::GGML_TYPE_Q4_K,
             ],
@@ -7133,6 +7167,19 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.ensure_supported_storage_type(target_type, "ggml_cast target")?;
         let raw = unsafe { ffi::ggml_cast(self.context.as_ptr(), input.raw.as_ptr(), target_type) };
         self.new_tensor_checked(raw, "ggml_cast")
+    }
+
+    /// Cast a weight to F32 when it is not already F32. The MTP router is the
+    /// one BF16 weight this family binds; `mul_mat` has no BF16 kernel, so it
+    /// is converted in-graph (a no-op for every F32 trunk router).
+    pub(crate) fn cast_to_f32(
+        &self,
+        input: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        if self.tensor_type(input) == ffi::GGML_TYPE_F32 {
+            return Ok(input);
+        }
+        self.cast(input, ffi::GGML_TYPE_F32)
     }
 
     /// `cast` specialized to an F16 target, exposed so callers outside this
@@ -19969,6 +20016,35 @@ mod tests {
             .compute_outputs_f32(&[(weight_read, 2), (state_read, 2)])
             .expect("both persistent arenas should be readable");
         assert_eq!(outputs, vec![vec![2.0, 3.0], vec![5.0, 7.0]]);
+    }
+
+    #[test]
+    fn state_tensor_arena_round_trips_f32_rows() {
+        let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
+            .expect("cpu graph runner should initialize");
+        let mut state = runner
+            .start_state_tensor_arena(1024 * 1024)
+            .expect("state arena should initialize");
+        let tensor = state
+            .new_tensor_3d_f32(2, 3, 1, "snapshot_state")
+            .expect("state tensor should allocate");
+        let written = [1.5f32, -2.0, 0.25, 4.0, -0.5, 3.0];
+        state
+            .set_f32_slice(tensor, &written, "snapshot_state")
+            .expect("state tensor should upload");
+        let mut snapshot = [0.0f32; 6];
+        state
+            .get_f32_slice(tensor, &mut snapshot, "snapshot_state")
+            .expect("state tensor should read back");
+        assert_eq!(snapshot, written);
+        // A mismatched read length fails closed instead of reading past the
+        // tensor (the MTP snapshot path relies on this).
+        let mut too_long = [0.0f32; 8];
+        assert!(
+            state
+                .get_f32_slice(tensor, &mut too_long, "snapshot_state")
+                .is_err()
+        );
     }
 
     #[test]

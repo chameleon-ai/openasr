@@ -79,14 +79,91 @@ const CONTEXT_AND_STATE_FOOTPRINT_BYTES: u64 = 1024 * 1024 * 1024;
 /// the 40% rule calibrated on gfx1151 is untouched.
 const ADMISSION_SAFETY_MARGIN_BYTES: u64 = 512 * 1024 * 1024;
 
-/// MoE block indices in offload-priority order: the MTP drafter first, then
-/// the Q2_0 trunk layers earliest-first, then the IQ4_NL trunk layers
-/// earliest-first. Block 52 is not part of the 52-block trunk
-/// (`decoder_graph::BLOCK_TYPES`) but its tensors are in the pack and bound
-/// at load time.
+/// MoE block indices in offload-priority order when the MTP drafter is not
+/// resident: the MTP drafter first, then the Q2_0 trunk layers earliest-first,
+/// then the IQ4_NL trunk layers earliest-first. Block 52 is not part of the
+/// 52-block trunk (`decoder_graph::BLOCK_TYPES`) but its tensors are in the
+/// pack and bound at load time.
 const MOE_BLOCK_OFFLOAD_ORDER: [usize; 24] = [
     52, 1, 3, 6, 8, 10, 13, 15, 17, 20, 22, 24, 27, 29, 31, 34, 36, 38, 40, 43, 45, 47, 49, 51,
 ];
+
+/// Same order with the MTP drafter last: once the drafter is resident its
+/// expert tensors must be the *last* thing given up, never the first.
+const MOE_BLOCK_OFFLOAD_ORDER_MTP_RESIDENT: [usize; 24] = [
+    1, 3, 6, 8, 10, 13, 15, 17, 20, 22, 24, 27, 29, 31, 34, 36, 38, 40, 43, 45, 47, 49, 51, 52,
+];
+
+/// How much of the MTP/NextN drafter (block 52) the residency plan can keep on
+/// the device. Ordered by increasing footprint; the solver picks the highest
+/// tier that fits without changing the trunk plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum MtpResidency {
+    /// Today: dense `blk.52.*` unbound, experts offloaded first, block inert.
+    #[default]
+    Disabled,
+    /// Dense MTP weights + its KV pair + draft graph resident; the two expert
+    /// tensors stay host-side (offloaded like today).
+    DenseOnly,
+    /// Dense MTP weights and both expert tensors resident.
+    Resident,
+}
+
+impl MtpResidency {
+    /// Whether the dense block-52 tensors are bound (the drafter can run even
+    /// when its experts are host-offloaded).
+    pub(crate) fn loads_dense(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::DenseOnly => "dense_only",
+            Self::Resident => "resident",
+        }
+    }
+
+    fn offload_order(self) -> &'static [usize] {
+        match self {
+            Self::Resident => &MOE_BLOCK_OFFLOAD_ORDER_MTP_RESIDENT,
+            Self::Disabled | Self::DenseOnly => &MOE_BLOCK_OFFLOAD_ORDER,
+        }
+    }
+}
+
+/// Speculation currently requires the drafter's experts on the device. In
+/// `DenseOnly` the MTP MoE reads ~718 MB from host memory per draft pass, far
+/// more than the trunk pass a draft can save, so the tier is never selected by
+/// the default policy (it stays expressible for graph bring-up and tests).
+const MTP_SPECULATION_REQUIRES_RESIDENT_EXPERTS: bool = true;
+
+/// Environment name for an experiment-only MTP tier override. The default is
+/// always the budget-derived decision; this exists so an A/B can measure the
+/// drafter on a card where the conservative reserve keeps it off. It never
+/// changes the trunk offload plan and is logged loudly when set.
+const MTP_RESIDENCY_OVERRIDE_ENV: &str = "OPENASR_NEMOTRON_MTP_OVERRIDE";
+
+fn mtp_residency_override() -> Option<MtpResidency> {
+    let raw = std::env::var(MTP_RESIDENCY_OVERRIDE_ENV).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => None,
+        "disabled" | "off" | "0" => Some(MtpResidency::Disabled),
+        "dense_only" | "dense-only" | "dense" => Some(MtpResidency::DenseOnly),
+        "resident" | "on" | "1" => Some(MtpResidency::Resident),
+        _ => None,
+    }
+}
+
+/// KV bytes per position for the MTP attention sub-layer: k and v, 2 kv heads
+/// x 128 head dim x 4 B each.
+const MTP_KV_BYTES_PER_POSITION: u64 =
+    2 * 2 * super::capacity::NEMOTRON_TRANSCRIBE_ATTENTION_HEAD_DIM as u64 * 4;
+
+/// Conservative MTP graph activation bound. One attention block plus one MoE
+/// block at `t = 1` is far below a trunk step; the admission margin covers
+/// the rest.
+const MTP_GRAPH_FOOTPRINT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Live `(total, free)` VRAM from the ggml backend the runner binds, `None`
 /// when the class is not a discrete GPU device or the device reports no total.
@@ -155,53 +232,56 @@ pub(crate) fn binding_ceiling(total_vram_bytes: u64, free_vram_bytes: u64) -> Op
 /// `token_embd.weight` is consumed by `MappedTokenEmbeddingTable`, which gathers
 /// rows straight from the mapped GGUF and uploads the resulting vectors as a
 /// graph input; the graph never looks the weight up. `blk.52.*` is the
-/// MTP/NextN speculative drafter, outside the 52-block trunk. Its expert
+/// MTP/NextN speculative drafter, outside the 52-block trunk: its dense tensors
+/// are skipped only while the residency plan keeps MTP disabled. Its expert
 /// tensors stay in the offload candidate list because offloading them is free,
-/// but its dense tensors are never executed.
-pub(crate) fn skipped_weight_names(tensor_index: &GgufTensorIndex) -> Vec<String> {
+/// unless the plan made the drafter resident.
+pub(crate) fn skipped_weight_names(
+    tensor_index: &GgufTensorIndex,
+    mtp: MtpResidency,
+) -> Vec<String> {
     tensor_index
         .tensors()
         .iter()
-        .filter(|tensor| {
-            tensor.name == "token_embd.weight"
-                || (tensor.name.starts_with("blk.52.")
-                    && !tensor.name.ends_with("ffn_up_exps.weight")
-                    && !tensor.name.ends_with("ffn_down_exps.weight"))
-        })
+        .filter(|tensor| tensor_is_skipped(tensor, mtp))
         .map(|tensor| tensor.name.clone())
         .collect()
 }
 
-fn skipped_weight_bytes(tensor_index: &GgufTensorIndex) -> u64 {
+fn tensor_is_skipped(tensor: &crate::ggml_runtime::GgufTensorMetadata, mtp: MtpResidency) -> bool {
+    tensor.name == "token_embd.weight"
+        || (!mtp.loads_dense()
+            && tensor.name.starts_with("blk.52.")
+            && !tensor.name.ends_with("ffn_up_exps.weight")
+            && !tensor.name.ends_with("ffn_down_exps.weight"))
+}
+
+fn skipped_weight_bytes(tensor_index: &GgufTensorIndex, mtp: MtpResidency) -> u64 {
     tensor_index
         .tensors()
         .iter()
-        .filter(|tensor| {
-            tensor.name == "token_embd.weight"
-                || (tensor.name.starts_with("blk.52.")
-                    && !tensor.name.ends_with("ffn_up_exps.weight")
-                    && !tensor.name.ends_with("ffn_down_exps.weight"))
-        })
+        .filter(|tensor| tensor_is_skipped(tensor, mtp))
         .fold(0u64, |sum, tensor| sum.saturating_add(tensor.size_bytes))
 }
 
 /// Payload bytes the runtime actually has to find room for: every pack tensor
-/// except the family's dead weights. Used by the slice policy to reserve
-/// device/host memory before deriving the encoder graph budget.
-pub(crate) fn pack_weight_bytes(tensor_index: &GgufTensorIndex) -> u64 {
+/// except the family's dead weights for this MTP tier. Used by the slice policy
+/// to reserve device/host memory before deriving the encoder graph budget.
+pub(crate) fn pack_weight_bytes(tensor_index: &GgufTensorIndex, mtp: MtpResidency) -> u64 {
     let total = tensor_index
         .tensors()
         .iter()
         .fold(0u64, |sum, tensor| sum.saturating_add(tensor.size_bytes));
-    total.saturating_sub(skipped_weight_bytes(tensor_index))
+    total.saturating_sub(skipped_weight_bytes(tensor_index, mtp))
 }
 
-/// Picks whole MoE layers, in `MOE_BLOCK_OFFLOAD_ORDER`, until their expert
+/// Picks whole MoE layers, in the given priority order, until their expert
 /// bytes cover `budget_bytes`. Pure over the per-layer byte lookup so the
 /// tiering logic is testable without a pack; a layer whose tensors are absent
 /// from the pack is skipped, never fatal.
 fn plan_offload_layers(
     budget_bytes: u64,
+    order: &[usize],
     layer_bytes: &dyn Fn(usize) -> Option<u64>,
 ) -> Vec<usize> {
     let mut chosen = Vec::new();
@@ -209,7 +289,7 @@ fn plan_offload_layers(
         return chosen;
     }
     let mut freed = 0u64;
-    for &block in &MOE_BLOCK_OFFLOAD_ORDER {
+    for &block in order {
         let Some(bytes) = layer_bytes(block) else {
             continue;
         };
@@ -230,23 +310,44 @@ fn layer_bytes_of(tensor_index: &GgufTensorIndex, block: usize) -> Option<u64> {
     Some(up.size_bytes.saturating_add(down.size_bytes))
 }
 
-/// Build the offload spec for a byte budget. The loader's in-order walk binds
-/// exactly the layers `plan_offload_layers` selects for that budget.
-fn spec_for_budget(budget: u64, tensor_index: &GgufTensorIndex) -> Option<HostWeightOffloadSpec> {
-    if budget == 0 {
-        return None;
-    }
-    let layer_bytes = |block: usize| layer_bytes_of(tensor_index, block);
-    let blocks = plan_offload_layers(budget, &layer_bytes);
+/// Dense `blk.52.*` bytes (everything except the two expert tensors and the
+/// embeddings, which the skip set never touches here).
+fn mtp_dense_bytes(tensor_index: &GgufTensorIndex) -> u64 {
+    tensor_index
+        .tensors()
+        .iter()
+        .filter(|tensor| {
+            tensor.name.starts_with("blk.52.")
+                && !tensor.name.ends_with("ffn_up_exps.weight")
+                && !tensor.name.ends_with("ffn_down_exps.weight")
+        })
+        .fold(0u64, |sum, tensor| sum.saturating_add(tensor.size_bytes))
+}
+
+/// Build the offload spec for an explicit set of blocks. The loader's in-order
+/// walk binds exactly these layers, so a resident MTP drafter can be excluded
+/// by construction instead of by budget arithmetic.
+fn spec_for_blocks(
+    blocks: &[usize],
+    tensor_index: &GgufTensorIndex,
+) -> Option<HostWeightOffloadSpec> {
     if blocks.is_empty() {
         return None;
     }
+    let layer_bytes = |block: usize| layer_bytes_of(tensor_index, block);
     let mut candidates = Vec::with_capacity(blocks.len() * 2);
-    for block in &blocks {
+    let mut budget_bytes = 0u64;
+    for block in blocks {
+        let Some(bytes) = layer_bytes(*block) else {
+            continue;
+        };
+        budget_bytes = budget_bytes.saturating_add(bytes);
         candidates.push(format!("blk.{block}.ffn_up_exps.weight"));
         candidates.push(format!("blk.{block}.ffn_down_exps.weight"));
     }
-    let budget_bytes: u64 = blocks.iter().filter_map(|block| layer_bytes(*block)).sum();
+    if candidates.is_empty() {
+        return None;
+    }
     Some(HostWeightOffloadSpec::new(budget_bytes, candidates))
 }
 
@@ -314,12 +415,56 @@ fn resolve_slice_seconds(explicit_target: Option<u64>, cap: u64) -> u64 {
         .min(super::slice::SLICE_CAP_SECONDS)
 }
 
-/// The resolved discrete plan: offload budget and the slice length that fits
-/// alongside it. Both the longform slice policy and the weight loader call
-/// this once so they cannot disagree about residency vs. graph size.
+/// The resolved discrete plan: offload budget, the slice length that fits
+/// alongside it, and the MTP drafter residency tier. Both the longform slice
+/// policy and the weight loader call this once so they cannot disagree about
+/// residency vs. graph size.
 pub(crate) struct DiscreteResidencyPlan {
     pub offload_budget_bytes: u64,
     pub slice_seconds: u64,
+    pub mtp: MtpResidency,
+    /// Device bytes the MTP tier keeps resident (dense + KV + graph, plus the
+    /// expert tensors at `Resident`); zero when disabled.
+    pub mtp_bytes: u64,
+}
+
+/// Price the MTP tiers against the slack left by the trunk plan. Pure so the
+/// 10/12/16/112 GiB table is testable without a device.
+///
+/// The trunk plan is never changed to fund MTP: a tier is enabled only when
+/// its bytes fit under the ceiling *and* the memory-derived slice cap still
+/// funds the already-chosen slice. Tiers are tried highest first.
+fn resolve_mtp_residency(
+    ceiling: u64,
+    slice_seconds: u64,
+    resident_trunk_bytes: u64,
+    dense_mtp_bytes: u64,
+    expert_mtp_bytes: u64,
+    mtp_kv_bytes: u64,
+) -> (MtpResidency, u64) {
+    let trunk_overhead = CONTEXT_AND_STATE_FOOTPRINT_BYTES
+        .saturating_add(graph_footprint_bytes(slice_seconds))
+        .saturating_add(ADMISSION_SAFETY_MARGIN_BYTES);
+    let mtp_overhead = mtp_kv_bytes.saturating_add(MTP_GRAPH_FOOTPRINT_BYTES);
+    for (tier, weights_extra) in [
+        (
+            MtpResidency::Resident,
+            dense_mtp_bytes.saturating_add(expert_mtp_bytes),
+        ),
+        (MtpResidency::DenseOnly, dense_mtp_bytes),
+    ] {
+        if MTP_SPECULATION_REQUIRES_RESIDENT_EXPERTS && tier == MtpResidency::DenseOnly {
+            continue;
+        }
+        let resident_weights = resident_trunk_bytes.saturating_add(weights_extra);
+        let required = resident_weights
+            .saturating_add(trunk_overhead)
+            .saturating_add(mtp_overhead);
+        if required <= ceiling && headroom_slice_cap(ceiling, resident_weights) >= slice_seconds {
+            return (tier, weights_extra.saturating_add(mtp_overhead));
+        }
+    }
+    (MtpResidency::Disabled, 0)
 }
 
 /// Resolve the discrete plan in one pass:
@@ -341,9 +486,46 @@ pub(crate) fn resolve_discrete_residency(
     tensor_index: &GgufTensorIndex,
 ) -> Option<DiscreteResidencyPlan> {
     let (total, free) = device_vram_bytes(backend)?;
+    let plan = resolve_discrete_plan(
+        total,
+        free,
+        pack_weight_bytes(tensor_index, MtpResidency::Disabled),
+        mtp_dense_bytes(tensor_index),
+        layer_bytes_of(tensor_index, 52).unwrap_or(0),
+        &|block| layer_bytes_of(tensor_index, block),
+        super::slice::discrete_target_slice_override(),
+    )?;
+    // OPENASR_TIMING=1 attribution: the one residency/slice decision the
+    // discrete lane makes, so a run can be checked against its VRAM profile.
+    crate::stage_timing::log_detail_event(
+        "nemotron_offload",
+        format_args!(
+            "stage=discrete_residency slice_seconds={} pack_bytes={} ceiling_bytes={} \
+             offload_budget_bytes={} mtp_residency={} mtp_bytes={} total_bytes={total} \
+             free_bytes={free}",
+            plan.slice_seconds,
+            pack_weight_bytes(tensor_index, MtpResidency::Disabled),
+            binding_ceiling(total, free).unwrap_or(0),
+            plan.offload_budget_bytes,
+            plan.mtp.as_str(),
+            plan.mtp_bytes,
+        ),
+    );
+    Some(plan)
+}
+
+/// Pure core of [`resolve_discrete_residency`]: all device inputs are
+/// explicit, so the 10/12/16/112 GiB plan table is unit-testable.
+fn resolve_discrete_plan(
+    total: u64,
+    free: u64,
+    pack: u64,
+    dense_mtp: u64,
+    expert_mtp: u64,
+    layer_bytes: &dyn Fn(usize) -> Option<u64>,
+    explicit_target: Option<u64>,
+) -> Option<DiscreteResidencyPlan> {
     let ceiling = binding_ceiling(total, free)?;
-    let pack = pack_weight_bytes(tensor_index);
-    let explicit_target = super::slice::discrete_target_slice_override();
     // The provisional budget is priced at the explicit target, or at the 30 s
     // default when deriving the slice. It only decides the starting
     // residency; the final budget is re-priced at the chosen slice below.
@@ -356,11 +538,8 @@ pub(crate) fn resolve_discrete_residency(
         ADMISSION_SAFETY_MARGIN_BYTES,
         pricing_slice,
     )?;
-    let chosen = plan_offload_layers(provisional, &|block| layer_bytes_of(tensor_index, block));
-    let offloaded: u64 = chosen
-        .iter()
-        .filter_map(|block| layer_bytes_of(tensor_index, *block))
-        .sum();
+    let chosen = plan_offload_layers(provisional, &MOE_BLOCK_OFFLOAD_ORDER, layer_bytes);
+    let offloaded: u64 = chosen.iter().filter_map(|block| layer_bytes(*block)).sum();
     let resident = pack.saturating_sub(offloaded);
     let cap = headroom_slice_cap(ceiling, resident);
     let slice_seconds = resolve_slice_seconds(explicit_target, cap);
@@ -371,30 +550,120 @@ pub(crate) fn resolve_discrete_residency(
         ADMISSION_SAFETY_MARGIN_BYTES,
         slice_seconds,
     )?;
-    // OPENASR_TIMING=1 attribution: the one residency/slice decision the
-    // discrete lane makes, so a run can be checked against its VRAM profile.
-    crate::stage_timing::log_detail_event(
-        "nemotron_offload",
-        format_args!(
-            "stage=discrete_residency slice_seconds={slice_seconds} pack_bytes={pack} \
-             ceiling_bytes={ceiling} offload_budget_bytes={budget} offloaded_bytes={offloaded} \
-             resident_bytes={resident} total_bytes={total} free_bytes={free}"
-        ),
-    );
-    Some(DiscreteResidencyPlan {
-        offload_budget_bytes: budget,
+
+    // Final trunk layer set at the chosen slice, still with the historical
+    // order (block 52 first). The MTP tier is priced against this exact set so
+    // enabling it can never change how many trunk layers are offloaded.
+    let trunk_chosen = plan_offload_layers(budget, &MOE_BLOCK_OFFLOAD_ORDER, layer_bytes);
+    let trunk_only_chosen_bytes: u64 = trunk_chosen
+        .iter()
+        .filter(|block| **block != 52)
+        .filter_map(|block| layer_bytes(*block))
+        .sum();
+    // Footprint of the trunk plan with block 52's experts treated as
+    // non-resident: the baseline every MTP tier prices against. `pack` includes
+    // the expert bytes, so subtract the trunk-only offload and then the experts
+    // themselves (whether or not the trunk plan already offloaded them).
+    let resident_without_mtp_experts = pack
+        .saturating_sub(trunk_only_chosen_bytes)
+        .saturating_sub(expert_mtp);
+    let (mut mtp, mut mtp_bytes) = resolve_mtp_residency(
+        ceiling,
         slice_seconds,
+        resident_without_mtp_experts,
+        dense_mtp,
+        expert_mtp,
+        // Price the drafter's KV at the engine cap: this resolver also runs
+        // during capacity planning, before the request's span exists, and the
+        // two call sites must reach the same tier. 144 MiB at the cap is a
+        // conservative bound (a normal slice span is a few MiB).
+        MTP_KV_BYTES_PER_POSITION
+            .saturating_mul(super::capacity::NEMOTRON_TRANSCRIBE_ENGINE_MAX_CONTEXT as u64),
+    );
+    if let Some(forced) = mtp_residency_override() {
+        mtp = forced;
+        mtp_bytes =
+            match forced {
+                MtpResidency::Disabled => 0,
+                MtpResidency::DenseOnly => dense_mtp
+                    .saturating_add(MTP_KV_BYTES_PER_POSITION.saturating_mul(
+                        super::capacity::NEMOTRON_TRANSCRIBE_ENGINE_MAX_CONTEXT as u64,
+                    ))
+                    .saturating_add(MTP_GRAPH_FOOTPRINT_BYTES),
+                MtpResidency::Resident => dense_mtp
+                    .saturating_add(expert_mtp)
+                    .saturating_add(MTP_KV_BYTES_PER_POSITION.saturating_mul(
+                        super::capacity::NEMOTRON_TRANSCRIBE_ENGINE_MAX_CONTEXT as u64,
+                    ))
+                    .saturating_add(MTP_GRAPH_FOOTPRINT_BYTES),
+            };
+        crate::stage_timing::log_detail_event(
+            "nemotron_offload",
+            format_args!(
+                "stage=mtp_residency_override tier={} bytes={mtp_bytes}",
+                mtp.as_str()
+            ),
+        );
+    }
+    let final_blocks: Vec<usize> = match mtp {
+        MtpResidency::Disabled => trunk_chosen,
+        MtpResidency::DenseOnly => {
+            let mut blocks = vec![52];
+            blocks.extend(trunk_chosen.into_iter().filter(|block| *block != 52));
+            blocks
+        }
+        MtpResidency::Resident => trunk_chosen
+            .into_iter()
+            .filter(|block| *block != 52)
+            .collect(),
+    };
+    let offload_budget_bytes: u64 = final_blocks
+        .iter()
+        .filter_map(|block| layer_bytes(*block))
+        .sum();
+    Some(DiscreteResidencyPlan {
+        offload_budget_bytes,
+        slice_seconds,
+        mtp,
+        mtp_bytes,
     })
 }
 
-/// Computes the host offload spec for one prepared runtime. On a discrete GPU
-/// the plan is resolved once and shared with the longform slice policy.
-pub(crate) fn compute_host_offload_spec(
+/// Computes the host residency for one prepared runtime: the offload spec (if
+/// any expert tensors must leave the device) and the MTP drafter tier. On a
+/// discrete GPU the plan is resolved once and shared with the longform slice
+/// policy.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HostResidencySpec {
+    pub offload: Option<HostWeightOffloadSpec>,
+    pub mtp: MtpResidency,
+}
+
+pub(crate) fn compute_host_residency(
     backend: GgmlCpuGraphBackend,
     tensor_index: &GgufTensorIndex,
+) -> HostResidencySpec {
+    match resolve_discrete_residency(backend, tensor_index) {
+        Some(plan) => HostResidencySpec {
+            offload: spec_for_budget_with_mtp(plan.offload_budget_bytes, tensor_index, plan.mtp),
+            mtp: plan.mtp,
+        },
+        None => HostResidencySpec::default(),
+    }
+}
+
+/// Build the spec matching a resolved plan. Uses the plan's MTP tier so the
+/// loader's in-order walk binds exactly the resident/dense/expert set the
+/// planner priced.
+fn spec_for_budget_with_mtp(
+    budget: u64,
+    tensor_index: &GgufTensorIndex,
+    mtp: MtpResidency,
 ) -> Option<HostWeightOffloadSpec> {
-    let plan = resolve_discrete_residency(backend, tensor_index)?;
-    spec_for_budget(plan.offload_budget_bytes, tensor_index)
+    let blocks = plan_offload_layers(budget, mtp.offload_order(), &|block| {
+        layer_bytes_of(tensor_index, block)
+    });
+    spec_for_blocks(&blocks, tensor_index)
 }
 
 #[cfg(test)]
@@ -442,14 +711,21 @@ mod tests {
         index.push_for_test(tensor("blk.52.attn_q.weight", 52));
         index.push_for_test(tensor("blk.52.ffn_up_exps.weight", 718));
         assert_eq!(
-            skipped_weight_names(&index),
+            skipped_weight_names(&index, MtpResidency::Disabled),
             vec![
                 "token_embd.weight".to_owned(),
                 "blk.52.attn_q.weight".to_owned()
             ]
         );
         // Expert tensors stay in the offload budget; dead weights do not.
-        assert_eq!(pack_weight_bytes(&index), 818);
+        assert_eq!(pack_weight_bytes(&index, MtpResidency::Disabled), 818);
+        // With the MTP drafter enabled its dense tensors are loaded too; only
+        // the mmap-served embedding table stays skipped.
+        assert_eq!(
+            skipped_weight_names(&index, MtpResidency::Resident),
+            vec!["token_embd.weight".to_owned()]
+        );
+        assert_eq!(pack_weight_bytes(&index, MtpResidency::Resident), 870);
     }
 
     #[test]
@@ -481,7 +757,7 @@ mod tests {
 
     #[test]
     fn zero_budget_offloads_nothing() {
-        assert!(plan_offload_layers(0, &recon_layer_bytes).is_empty());
+        assert!(plan_offload_layers(0, &MOE_BLOCK_OFFLOAD_ORDER, &recon_layer_bytes).is_empty());
     }
 
     #[test]
@@ -550,14 +826,15 @@ mod tests {
     #[test]
     fn recon_deficit_is_covered_by_the_mtp_block_alone() {
         // nemotron-offloading.md 2.3: 715,875,943 B deficit.
-        let chosen = plan_offload_layers(715_875_943, &recon_layer_bytes);
+        let chosen = plan_offload_layers(715_875_943, &MOE_BLOCK_OFFLOAD_ORDER, &recon_layer_bytes);
         assert_eq!(chosen, vec![52]);
     }
 
     #[test]
     fn next_tier_is_the_earliest_q2_0_layers() {
         // A ~1 GiB budget covers blk.52 plus the first two Q2_0 trunk layers.
-        let chosen = plan_offload_layers(1_085_165_671, &recon_layer_bytes);
+        let chosen =
+            plan_offload_layers(1_085_165_671, &MOE_BLOCK_OFFLOAD_ORDER, &recon_layer_bytes);
         assert_eq!(chosen, vec![52, 1, 3]);
     }
 
@@ -592,7 +869,7 @@ mod tests {
         let budget =
             resolve_offload_budget(total, free, pack, ADMISSION_SAFETY_MARGIN_BYTES, seconds)
                 .expect("budget");
-        let chosen = plan_offload_layers(budget, &recon_layer_bytes);
+        let chosen = plan_offload_layers(budget, &MOE_BLOCK_OFFLOAD_ORDER, &recon_layer_bytes);
         assert!(!chosen.is_empty(), "some experts must remain offloaded");
         assert!(
             chosen.len() < MOE_BLOCK_OFFLOAD_ORDER.len(),
@@ -627,7 +904,7 @@ mod tests {
         let budget =
             resolve_offload_budget(total, free, pack, ADMISSION_SAFETY_MARGIN_BYTES, seconds)
                 .expect("budget");
-        let chosen = plan_offload_layers(budget, layer_bytes);
+        let chosen = plan_offload_layers(budget, &MOE_BLOCK_OFFLOAD_ORDER, layer_bytes);
         let offloaded: u64 = chosen.iter().filter_map(|b| layer_bytes(*b)).sum();
         assert!(offloaded > 0);
         let resident = pack.saturating_sub(offloaded);
@@ -705,7 +982,8 @@ mod tests {
     fn iq4_nl_layers_only_after_every_q2_0_layer() {
         // blk.52 + all 17 Q2_0 layers = 6,824,853,504 B; one byte more takes
         // the first IQ4_NL trunk layer (40), not any earlier layer.
-        let chosen = plan_offload_layers(6_824_853_505, &recon_layer_bytes);
+        let chosen =
+            plan_offload_layers(6_824_853_505, &MOE_BLOCK_OFFLOAD_ORDER, &recon_layer_bytes);
         assert_eq!(
             chosen,
             vec![
@@ -716,7 +994,7 @@ mod tests {
 
     #[test]
     fn impossible_budget_offloads_every_expert_layer() {
-        let chosen = plan_offload_layers(u64::MAX, &recon_layer_bytes);
+        let chosen = plan_offload_layers(u64::MAX, &MOE_BLOCK_OFFLOAD_ORDER, &recon_layer_bytes);
         assert_eq!(chosen.len(), MOE_BLOCK_OFFLOAD_ORDER.len());
         assert_eq!(chosen[0], 52);
         assert_eq!(*chosen.last().expect("non-empty"), 51);
@@ -726,9 +1004,108 @@ mod tests {
     fn absent_blocks_are_skipped_not_fatal() {
         // Only the MTP drafter present: any positive budget takes it and
         // stops, even if the budget is far larger.
-        let chosen = plan_offload_layers(u64::MAX, &|block| {
+        let chosen = plan_offload_layers(u64::MAX, &MOE_BLOCK_OFFLOAD_ORDER, &|block| {
             (block == 52).then_some(IQ4_NL_LAYER_BYTES)
         });
         assert_eq!(chosen, vec![52]);
+    }
+
+    /// Phase-1 plan table: the MTP tier at 10/12/16/112 GiB. The strict
+    /// trunk-first rule must keep MTP off on the 16 GiB card (its reported
+    /// deficit is larger than the drafter's dense + KV + graph bytes) and on
+    /// the 10 GiB card, while the 112 GiB APU keeps everything resident.
+    #[test]
+    fn mtp_residency_plan_table() {
+        // A realistic free reading is total minus the ~0.72 GiB desktop baseline.
+        let free_of = |total: u64| total.saturating_sub(773_000_000);
+        // Pack payload the runtime must place: full Q2 pack minus the
+        // embedding table and the dense block-52 tensors.
+        const DENSE_MTP: u64 = 62_157_824;
+        const EXPERT_MTP: u64 = 718_405_632;
+        let pack = Q2_PACK - 374_341_632 - DENSE_MTP;
+        let plan = |gib: u64| {
+            let total = gib * GIB;
+            resolve_discrete_plan(
+                total,
+                free_of(total),
+                pack,
+                DENSE_MTP,
+                EXPERT_MTP,
+                &recon_layer_bytes,
+                None,
+            )
+            .expect("plan")
+        };
+        assert_eq!(plan(10).mtp, MtpResidency::Disabled, "10 GiB card");
+        assert_eq!(plan(16).mtp, MtpResidency::Disabled, "16 GiB card");
+        let apu = plan(112);
+        assert_eq!(apu.mtp, MtpResidency::Resident, "112 GiB APU");
+        assert_eq!(apu.offload_budget_bytes, 0, "APU keeps every expert");
+        // Whatever the 12 GiB card decides, enabling MTP may never shorten
+        // the slice or push a further trunk layer off.
+        let twelve = plan(12);
+        let twelve_without_mtp = resolve_discrete_plan(
+            12 * GIB,
+            free_of(12 * GIB),
+            pack,
+            0,
+            0,
+            &recon_layer_bytes,
+            None,
+        )
+        .expect("plan");
+        assert_eq!(twelve.slice_seconds, twelve_without_mtp.slice_seconds);
+        assert!(twelve.offload_budget_bytes >= twelve_without_mtp.offload_budget_bytes);
+    }
+
+    /// Enabling MTP must move block 52 to the end of the offload order and
+    /// leave the trunk layers alone.
+    #[test]
+    fn resident_mtp_is_offloaded_last() {
+        let chosen = plan_offload_layers(
+            Q2_0_LAYER_BYTES + 1,
+            MtpResidency::Resident.offload_order(),
+            &recon_layer_bytes,
+        );
+        assert_eq!(chosen, vec![1, 3]);
+        let chosen = plan_offload_layers(
+            u64::MAX,
+            MtpResidency::Resident.offload_order(),
+            &recon_layer_bytes,
+        );
+        assert_eq!(*chosen.last().expect("non-empty"), 52);
+    }
+
+    /// Tier pricing: the highest tier that fits wins, and a tier is never
+    /// chosen when its bytes push the footprint over the ceiling.
+    #[test]
+    fn mtp_tier_pricing_prefers_resident_then_dense_then_disabled() {
+        const MIB: u64 = 1024 * 1024;
+        let slice = 1u64;
+        let trunk_overhead = CONTEXT_AND_STATE_FOOTPRINT_BYTES
+            + graph_footprint_bytes(slice)
+            + ADMISSION_SAFETY_MARGIN_BYTES;
+        let resident_trunk = 100 * MIB;
+        let dense = 5 * MIB;
+        let expert = 30 * MIB;
+        let kv = 2 * MIB;
+        let mtp_overhead = kv + MTP_GRAPH_FOOTPRINT_BYTES;
+        let dense_cost = dense + mtp_overhead;
+        let resident_cost = dense_cost + expert;
+        let base = resident_trunk + trunk_overhead;
+
+        let price =
+            |ceiling: u64| resolve_mtp_residency(ceiling, slice, resident_trunk, dense, expert, kv);
+        // Nothing fits.
+        assert_eq!(price(base + resident_cost - 1), (MtpResidency::Disabled, 0));
+        // The dense-only footprint alone would fit, but speculation needs the
+        // experts resident (MTP_SPECULATION_REQUIRES_RESIDENT_EXPERTS).
+        assert!(dense_cost < resident_cost);
+        assert_eq!(price(base + dense_cost), (MtpResidency::Disabled, 0));
+        // Resident fits and is preferred.
+        assert_eq!(
+            price(base + resident_cost),
+            (MtpResidency::Resident, resident_cost)
+        );
     }
 }
