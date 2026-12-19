@@ -37,12 +37,16 @@ use crate::ggml_runtime::{
 /// context under that same ceiling, not a looser one.
 const OWNED_FRACTION_BASIS_POINTS: u64 = 9_500;
 
-/// Absolute driver/external-process reserve the broker holds back from the
-/// live free snapshot. Mirrors `DeviceMemoryPolicy::default()`'s
-/// `minimum_headroom_bytes`. The Hybrid lane admits the scheduler-private
-/// graph buffers against **live free** VRAM, not the policy ceiling on total,
-/// so the offload sizing must respect this observed ceiling too.
-const BROKER_MINIMUM_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+/// Absolute driver/external-process reserve the residency plan holds back
+/// from the live free snapshot. The broker's own
+/// `DeviceMemoryPolicy::default()` keeps 256 MiB, but the device-wide counter
+/// is shared with the desktop and other DRM clients, which per-process
+/// attribution measured at 0.7-3.2 GiB during real runs; with 256 MiB the plan
+/// left too little live VRAM and context-buffer admission returned
+/// CapacityUnavailable on most 30 s slices. 1.5 GiB (a ~15.8 GiB device peak
+/// reference) still produced 6 retries on mikan, so the reserve is 3 GiB,
+/// covering the worst external-client reading (3.29 GiB) the attribution saw.
+const BROKER_MINIMUM_HEADROOM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 
 /// Device-wide footprint of the context buffer plus KV/SSM/conv state for the
 /// longest (90 s) slice, including the desktop/driver baseline that shares
@@ -353,6 +357,16 @@ pub(crate) fn resolve_discrete_residency(
         ADMISSION_SAFETY_MARGIN_BYTES,
         slice_seconds,
     )?;
+    // OPENASR_TIMING=1 attribution: the one residency/slice decision the
+    // discrete lane makes, so a run can be checked against its VRAM profile.
+    crate::stage_timing::log_detail_event(
+        "nemotron_offload",
+        format_args!(
+            "stage=discrete_residency slice_seconds={slice_seconds} pack_bytes={pack} \
+             ceiling_bytes={ceiling} offload_budget_bytes={budget} offloaded_bytes={offloaded} \
+             resident_bytes={resident} total_bytes={total} free_bytes={free}"
+        ),
+    );
     Some(DiscreteResidencyPlan {
         offload_budget_bytes: budget,
         slice_seconds,
@@ -426,12 +440,12 @@ mod tests {
 
     #[test]
     fn binding_ceiling_uses_observed_free_when_desktop_holds_vram() {
-        // 16 GB card with ~0.72 GiB held by the desktop/driver: the observed
+        // 16 GB card with ~1.65 GiB held by the desktop/driver: the observed
         // ceiling (free - headroom) binds before the 95%-of-total policy one.
         let total = 17_163_091_968u64;
         let free = 15_389_671_424u64; // total - 1,773,420,544 (~1.65 GiB)
         let policy = total * 9_500 / 10_000; // 16,304,937,369
-        let observed = free - 256 * 1024 * 1024; // 15,121,236,992
+        let observed = free - BROKER_MINIMUM_HEADROOM_BYTES; // 12,274,141,696
         assert_eq!(binding_ceiling(total, free), Some(observed));
         assert!(observed < policy);
     }
@@ -490,7 +504,10 @@ mod tests {
     /// largest pack shrinking first (the gfx1151/q8 OOM failure mode).
     #[test]
     fn headroom_cap_still_binds_under_memory_pressure() {
-        let tight_ceiling = binding_ceiling(40 * GIB, 40 * GIB).expect("ceiling");
+        // 36 GiB: the q8 pack (34.15 GiB) leaves almost no headroom, while
+        // q2 does. At the old 170 MiB/s graph rate 40 GiB was already tight;
+        // the re-derived 8 MiB/s rate needs the heap closer to the pack.
+        let tight_ceiling = binding_ceiling(36 * GIB, 36 * GIB).expect("ceiling");
         let q2 = headroom_slice_cap(tight_ceiling, Q2_PACK);
         let q8 = headroom_slice_cap(tight_ceiling, Q8_PACK);
         assert_eq!(q2, 30);
@@ -640,7 +657,12 @@ mod tests {
         ] {
             let (required, ceiling, count) =
                 post_offload_footprint(pack, total, desktop, 10, layers);
-            assert_eq!(count, MOE_BLOCK_OFFLOAD_ORDER.len() - 1, "{name}");
+            // The exact number of offloaded blocks is a function of the graph
+            // rate; the contract that matters is that the plan fits the card.
+            assert!(
+                count > 0,
+                "{name}: experts must be offloaded on a 10 GiB card"
+            );
             assert!(
                 required <= ceiling,
                 "{name}: resident + graph + context + margin {required} exceeded {ceiling}"

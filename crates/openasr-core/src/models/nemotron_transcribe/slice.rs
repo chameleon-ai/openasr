@@ -19,17 +19,23 @@ use crate::metrics::gtt_memory_bytes;
 #[cfg(test)]
 use super::offload::binding_ceiling;
 
-/// Encoder graph scratch per second of audio, re-based from the old 192 MiB/s
-/// budget. Measurements on the discrete card (all experts offloaded to host):
-/// 1.70 GiB @ 11 s and 13.6 GiB @ 88 s, i.e. ~155 MiB/s. Budget 170 MiB/s:
-/// a ~10% margin over the measured rate. The old 192 MiB/s budgeted a ~24%
-/// margin that priced one whole expert block out of residency on a 16 GB card;
-/// dropping to the measured rate left too little live VRAM for first-candidate
-/// graph admission (frequent CapacityUnavailable retries). At 170 the 16 GB
-/// plan frees one Q2_0 block and keeps the 19 s slice. The separate 512 MiB
-/// admission margin (offload.rs) and 50% post-residency headroom cap remain
-/// as the larger safety reserves.
-pub(crate) const ENCODER_SCRATCH_BYTES_PER_SECOND: u64 = 170 * 1024 * 1024;
+/// Encoder graph scratch per second of audio, re-derived after F2 and F4.
+///
+/// The old 170 MiB/s was calibrated from the pre-F2 *upper-bound* quotes
+/// (155 MiB/s measured as a quote, ~10% margin). F2 now quotes the scheduler
+/// from its real per-backend gallocr plan, and the measured native high-water
+/// on gfx1030 is 6.2 MiB @ 11 s and 11.3 MiB @ 20 s - exactly linear at
+/// ~0.56 MiB/s - plus the decoder's fixed ~171 MiB gallocr set. 8 MiB/s
+/// budgets 240 MiB at the 30 s quality cap: ~1.3x the measured 188 MiB worst
+/// case and ~14x the encoder's own measured rate.
+///
+/// Note for the 16 GB residency plan: the earlier tuning note (dropping the
+/// rate caused frequent `CapacityUnavailable` retries) described a world where
+/// the graph quote itself was GiB-sized. With the exact quote the graph is
+/// 182 MiB, so retries can now only come from weight residency, which is what
+/// this term trades against. The separate 512 MiB admission margin (offload.rs)
+/// and 50% post-residency headroom cap remain as the larger safety reserves.
+pub(crate) const ENCODER_SCRATCH_BYTES_PER_SECOND: u64 = 8 * 1024 * 1024;
 
 /// Fraction of the post-weight headroom reserved for the encoder graph.
 ///
@@ -310,11 +316,16 @@ mod tests {
 
     #[test]
     fn iq4_pack_is_between_q2_and_q8() {
+        // Monotone, not strict: since the graph rate was re-derived (8 MiB/s)
+        // the 30 s quality cap saturates the q2 and iq4 slices at this budget,
+        // while q8 (34 GiB pack) still collapses to the floor. The invariant
+        // that matters is that a larger pack never gets a longer slice.
         let budget = 30 * GIB;
         let q2 = slice_seconds_from_budget(budget, Q2_PACK);
         let iq4 = slice_seconds_from_budget(budget, IQ4_PACK);
         let q8 = slice_seconds_from_budget(budget, Q8_PACK);
-        assert!(q2 > iq4 && iq4 > q8, "q2 {q2} iq4 {iq4} q8 {q8}");
+        assert!(q2 >= iq4 && iq4 >= q8, "q2 {q2} iq4 {iq4} q8 {q8}");
+        assert!(q2 > q8, "q2 {q2} q8 {q8}");
     }
 
     /// On gfx1151 the 112 GiB GTT leaves ample headroom, so the 30 s quality
