@@ -8351,8 +8351,19 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         // pointer order, which is unrelated to that index.
         let scheduler_backends = memory_owner.backend_handles_in_creation_order();
 
+        // The throwaway scheduler that quotes the real split must make the same
+        // placement decisions as this one, and `op_offload` is part of them:
+        // `build_graph_scheduler` disables ggml's offload heuristic for GPU
+        // hybrids.
+        let op_offload = !self.backend_kind.is_gpu_class();
         let plan = match unsafe {
-            SchedulerMemoryPlan::create(scheduler.as_ptr(), graph.as_ptr(), &scheduler_backends)
+            SchedulerMemoryPlan::create(
+                scheduler.as_ptr(),
+                graph.as_ptr(),
+                &scheduler_backends,
+                op_offload,
+                self.graph_size,
+            )
         } {
             Ok(plan) => plan,
             Err(source) => {
@@ -8389,10 +8400,11 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         // gallocr is shared by every graph of a retaining runtime and only
         // ever grows, so a graph is bound into it only when this graph's own
         // measurement is covered by the arena's single admission. The
-        // measurement is a node-byte upper bound for a multi-backend
-        // scheduler, conservative in the safe direction: a graph it rejects
-        // is admitted by the ordinary path after the family releases the
-        // arena (never by growing it in place).
+        // measurement is the exact per-backend gallocr plan when the
+        // scheduler split could be quoted, and the conservative node-byte
+        // upper bound otherwise; either way a graph it rejects is admitted by
+        // the ordinary path after the family releases the arena (never by
+        // growing it in place).
         let arena_state = memory_owner.scheduler_arena.clone();
         let established_arena = match &*arena_state.borrow() {
             GgmlSchedulerArenaState::Established(arena) => Some(arena.clone()),
@@ -20055,9 +20067,22 @@ mod tests {
         let graph = unsafe { ffi::ggml_new_graph_custom(context_raw, config.graph_size, false) };
         assert!(!graph.is_null(), "test graph must allocate");
         unsafe { ffi::ggml_build_forward_expand(graph, sum) };
-        let plan =
-            unsafe { super::SchedulerMemoryPlan::create(guard.raw.as_ptr(), graph, &handles) }
-                .expect("two-backend plan must measure");
+        let plan = unsafe {
+            super::SchedulerMemoryPlan::create(
+                guard.raw.as_ptr(),
+                graph,
+                &handles,
+                false,
+                config.graph_size,
+            )
+        }
+        .expect("two-backend plan must measure");
+        let quoted: Vec<u64> = plan
+            .requests()
+            .expect("plan requests must be readable")
+            .iter()
+            .map(|request| request.requested_bytes)
+            .collect();
         plan.commit(identity)
             .expect("two-backend scheduler must commit the graph");
 
@@ -20074,6 +20099,15 @@ mod tests {
         assert_eq!(
             sizes[1], 0,
             "the second backend shares the first's buffer type, so ggml reports 0 at its index"
+        );
+        // F2 quote contract: the plan's per-backend numbers must equal what
+        // the scheduler actually reserved. A quote below the native size
+        // would under-lease the broker; a quote above it is the old upper
+        // bound.
+        assert_eq!(
+            quoted,
+            sizes.iter().map(|size| *size as u64).collect::<Vec<_>>(),
+            "the plan quote must match the committed per-backend gallocr sizes"
         );
     }
 

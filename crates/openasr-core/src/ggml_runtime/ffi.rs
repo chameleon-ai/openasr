@@ -533,6 +533,16 @@ unsafe extern "C" {
         sched: GgmlBackendSchedRaw,
         node: GgmlTensorRaw,
     ) -> GgmlBackendRaw;
+    // Splits `measure_graph` exactly like `sched_alloc_graph` would and
+    // reports the per-buffer-type gallocr high-water without allocating:
+    // `sizes[i]` is what buffer index `i` (creation order) would reserve.
+    // The graph's tensor `src` pointers are rewired to split input copies
+    // during the split, so the caller must restore them afterwards.
+    pub(crate) fn ggml_backend_sched_reserve_size(
+        sched: GgmlBackendSchedRaw,
+        measure_graph: GgmlCgraphRaw,
+        sizes: *mut usize,
+    );
     pub(crate) fn ggml_backend_sched_graph_compute(
         sched: GgmlBackendSchedRaw,
         cgraph: GgmlCgraphRaw,

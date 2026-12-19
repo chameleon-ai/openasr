@@ -1134,6 +1134,8 @@ impl SchedulerMemoryPlan {
         scheduler: ffi::GgmlBackendSchedRaw,
         graph: ffi::GgmlCgraphRaw,
         backends: &[ffi::GgmlBackendRaw],
+        op_offload: bool,
+        scheduler_graph_size: usize,
     ) -> Result<Self, BackendMemoryAbiError> {
         if scheduler.is_null() || graph.is_null() || backends.is_empty() {
             return Err(BackendMemoryAbiError::Status {
@@ -1168,45 +1170,88 @@ impl SchedulerMemoryPlan {
                 status: ffi::GGML_STATUS_FAILED,
             });
         }
-        let measure = unsafe { ffi::ggml_gallocr_new(primary_buft) };
-        if measure.is_null() {
-            return Err(BackendMemoryAbiError::Status {
-                operation: "scheduler_plan/create",
-                status: ffi::GGML_STATUS_FAILED,
-            });
-        }
-        if backends.len() == 1 {
-            let mut measured = [0_usize; 1];
-            // SAFETY: both graph and the fresh gallocr are live; `measured`
-            // has exactly one slot, matching one buffer.
-            unsafe {
-                ffi::ggml_gallocr_reserve_n_size(
-                    measure,
-                    graph,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    measured.as_mut_ptr(),
-                )
-            };
-            sizes[0] = measured[0];
+        // F2: for a multi-backend scheduler, quote the real per-backend
+        // gallocr plan first (see `measure_per_backend_plan`). The
+        // single-backend case is measured exactly below with a plain gallocr,
+        // which is the same number for one buffer type and avoids building a
+        // throwaway scheduler.
+        let measured_plan = if backends.len() > 1 {
+            unsafe { measure_per_backend_plan(graph, backends, op_offload, scheduler_graph_size) }
         } else {
-            // Conservative upper bound: sum of node tensor bytes. The
-            // scheduler never needs more than this for a single-backend
-            // placement of any on-graph tensor, and binaries that place
-            // tensors on a different backend can only move bytes within
-            // the same total (backend-specific workspaces are typically
-            // smaller than payload).
-            let mut total = 0_u64;
-            let n_nodes = unsafe { ffi::ggml_graph_n_nodes(graph) };
-            for index in 0..n_nodes {
-                let node = unsafe { ffi::ggml_graph_node(graph, index) };
-                if !node.is_null() {
-                    total = total.saturating_add(unsafe { ffi::ggml_nbytes(node) } as u64);
-                }
+            None
+        };
+        // OPENASR_TIMING=1 attribution: which quoting mode produced this plan
+        // and the per-backend bytes it settled on. `measured` is F2's real
+        // scheduler split; `upper_bound` is the historical conservative
+        // node-byte sum.
+        crate::stage_timing::log_detail_event(
+            "ggml_runtime",
+            format_args!(
+                "stage=scheduler_plan_quote mode={} backends={} bytes={:?}",
+                if measured_plan.is_some() {
+                    "measured"
+                } else {
+                    "upper_bound"
+                },
+                backends.len(),
+                measured_plan
+                    .as_ref()
+                    .map(|plan| plan.iter().map(|size| *size as u64).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            ),
+        );
+        if let Some(measured) = measured_plan {
+            sizes = measured;
+        } else {
+            // Fallback: measure the footprint with a throwaway gallocr on the
+            // primary backend's buffer type. For the stock-ggml scheduler this is
+            // exact for the single-backend case and an upper bound for
+            // multi-backend (a conservative node-byte sum). Crucially, this never
+            // reserves on the scheduler's own allocator: calling the stock
+            // `ggml_backend_sched_reserve_size` on it leaves `galloc->n_nodes` set
+            // with `buffers == NULL`, which makes the subsequent
+            // `ggml_backend_sched_alloc_graph` skip allocation and dereference a
+            // null buffer (SIGSEGV).
+            let measure = unsafe { ffi::ggml_gallocr_new(primary_buft) };
+            if measure.is_null() {
+                return Err(BackendMemoryAbiError::Status {
+                    operation: "scheduler_plan/create",
+                    status: ffi::GGML_STATUS_FAILED,
+                });
             }
-            sizes[0] = total as usize;
+            if backends.len() == 1 {
+                let mut measured = [0_usize; 1];
+                // SAFETY: both graph and the fresh gallocr are live; `measured`
+                // has exactly one slot, matching one buffer.
+                unsafe {
+                    ffi::ggml_gallocr_reserve_n_size(
+                        measure,
+                        graph,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        measured.as_mut_ptr(),
+                    )
+                };
+                sizes[0] = measured[0];
+            } else {
+                // Conservative upper bound: sum of node tensor bytes. The
+                // scheduler never needs more than this for a single-backend
+                // placement of any on-graph tensor, and binaries that place
+                // tensors on a different backend can only move bytes within
+                // the same total (backend-specific workspaces are typically
+                // smaller than payload).
+                let mut total = 0_u64;
+                let n_nodes = unsafe { ffi::ggml_graph_n_nodes(graph) };
+                for index in 0..n_nodes {
+                    let node = unsafe { ffi::ggml_graph_node(graph, index) };
+                    if !node.is_null() {
+                        total = total.saturating_add(unsafe { ffi::ggml_nbytes(node) } as u64);
+                    }
+                }
+                sizes[0] = total as usize;
+            }
+            unsafe { ffi::ggml_gallocr_free(measure) };
         }
-        unsafe { ffi::ggml_gallocr_free(measure) };
         let requests = backends
             .iter()
             .enumerate()
@@ -1220,6 +1265,11 @@ impl SchedulerMemoryPlan {
                 peer_backend: std::ptr::null_mut(),
                 buft: if index == 0 {
                     primary_buft
+                } else if sizes[index] > 0 {
+                    // A measured non-zero request names its own backend's
+                    // default buffer type (the one the scheduler handed its
+                    // gallocr); zero-byte indices keep the historical null.
+                    unsafe { ffi::ggml_backend_get_default_buffer_type(*backend) }
                 } else {
                     std::ptr::null_mut()
                 },
@@ -1322,6 +1372,125 @@ impl SchedulerMemoryPlan {
             }
         }
         BackendTerminalEvidence::capture(&backends, unavailable_backend_count)
+    }
+}
+
+/// F2: exact per-backend GRAPH_PRIVATE quote for a multi-backend scheduler.
+///
+/// The scheduler's own gallocr is the authority on what `sched_alloc_graph`
+/// reserves, but its split graph and backend id arrays are scheduler-internal.
+/// This runs the same public split on a throwaway scheduler built from the
+/// same backends (same creation order, same default buffer types, same
+/// `op_offload`) and measures it with `ggml_backend_sched_reserve_size`, which
+/// performs `ggml_backend_sched_split_graph` followed by
+/// `ggml_gallocr_reserve_n_size` on the scheduler's graph copy without
+/// allocating a single byte. The real scheduler is never touched: its
+/// allocator, hash set, splits and graph copy all belong to the throwaway
+/// instance.
+///
+/// `ggml_backend_sched_split_graph` rewires the graph's tensor `src` pointers
+/// to split input copies allocated in the scheduler's context, so every src is
+/// saved before and restored after the measurement; the throwaway context (and
+/// its copies) is freed afterwards. (`graph->uid` is also stamped, but it is
+/// write-only and never read.)
+///
+/// Fail-closed: `None` when the graph cannot be walked or a buffer type is
+/// unavailable, in which case the caller keeps the historical upper bound.
+unsafe fn measure_per_backend_plan(
+    graph: ffi::GgmlCgraphRaw,
+    backends: &[ffi::GgmlBackendRaw],
+    op_offload: bool,
+    scheduler_graph_size: usize,
+) -> Option<Vec<usize>> {
+    let n_backends = std::ffi::c_int::try_from(backends.len()).ok()?;
+    let n_nodes = unsafe { ffi::ggml_graph_n_nodes(graph) };
+    if n_nodes <= 0 {
+        return None;
+    }
+    let n_nodes = usize::try_from(n_nodes).ok()?;
+    // SAFETY: `graph` is a live `struct ggml_cgraph *`; the prefix mirrors the
+    // vendored layout (see `GgmlCgraphPrefix`).
+    let n_leafs = usize::try_from(unsafe { (*(graph as *const ffi::GgmlCgraphPrefix)).n_leafs })
+        .ok()
+        .filter(|n_leafs| *n_leafs > 0)
+        .unwrap_or(0);
+
+    // Save every node's src array: the split below rewrites some of them.
+    let mut saved_srcs = Vec::with_capacity(n_nodes);
+    for index in 0..n_nodes {
+        let node = unsafe { ffi::ggml_graph_node(graph, index as std::ffi::c_int) };
+        if node.is_null() {
+            return None;
+        }
+        // SAFETY: `node` is a live tensor; the prefix mirrors its layout.
+        saved_srcs.push(unsafe { (*(node as *const ffi::GgmlTensorAllocPrefix)).src });
+    }
+
+    // The throwaway scheduler must never have a smaller hash set than the
+    // real one, or the split's copy/view insertions could fill it and ggml
+    // aborts (a crash, not a fallback). The real scheduler starts from the
+    // runner's graph capacity and `ggml_backend_sched_fit_graph` doubles it
+    // to `2 n` when the graph does not fit, so this reproduces exactly that
+    // capacity.
+    let graph_capacity = scheduler_graph_size
+        .max(n_nodes.saturating_add(n_leafs).saturating_mul(2))
+        .max(1);
+    let mut handles = backends.to_vec();
+    let measure = unsafe {
+        ffi::ggml_backend_sched_new(
+            handles.as_mut_ptr(),
+            std::ptr::null_mut(),
+            n_backends,
+            graph_capacity,
+            false,
+            op_offload,
+        )
+    };
+    if measure.is_null() {
+        unsafe { restore_graph_srcs(graph, &saved_srcs) };
+        return None;
+    }
+    let mut sizes = vec![0_usize; backends.len()];
+    unsafe { ffi::ggml_backend_sched_reserve_size(measure, graph, sizes.as_mut_ptr()) };
+    // Restore before freeing: the rewritten srcs point into `measure`'s
+    // context, which `ggml_backend_sched_free` releases.
+    unsafe { restore_graph_srcs(graph, &saved_srcs) };
+    unsafe { ffi::ggml_backend_sched_free(measure) };
+
+    // One gallocr buffer per distinct buffer type: `reserve_n_size` reports the
+    // full size at every index sharing a buffer type, but the scheduler
+    // allocates one buffer. Zero the duplicates so the broker quotes the
+    // physical bytes once (the same first-index-owns-the-bytes rule as
+    // `ggml_gallocr_get_buffer_size`). The buffer types are the scheduler's:
+    // `ggml_backend_get_default_buffer_type`, since `ggml_backend_sched_new`
+    // was handed no explicit bufts.
+    let bufts: Vec<ffi::GgmlBackendBufferTypeRaw> = backends
+        .iter()
+        .map(|backend| unsafe { ffi::ggml_backend_get_default_buffer_type(*backend) })
+        .collect();
+    for index in 1..bufts.len() {
+        if bufts[index].is_null() {
+            return None;
+        }
+        if bufts[..index].contains(&bufts[index]) {
+            sizes[index] = 0;
+        }
+    }
+    Some(sizes)
+}
+
+/// Restores the node `src` arrays saved by [`measure_per_backend_plan`].
+unsafe fn restore_graph_srcs(
+    graph: ffi::GgmlCgraphRaw,
+    saved_srcs: &[[*mut std::ffi::c_void; ffi::GGML_MAX_SRC]],
+) {
+    for (index, srcs) in saved_srcs.iter().enumerate() {
+        let node = unsafe { ffi::ggml_graph_node(graph, index as std::ffi::c_int) };
+        if node.is_null() {
+            continue;
+        }
+        // SAFETY: `node` is a live tensor; the prefix mirrors its layout.
+        unsafe { (*(node as *mut ffi::GgmlTensorAllocPrefix)).src = *srcs };
     }
 }
 
