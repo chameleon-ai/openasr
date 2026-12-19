@@ -301,6 +301,13 @@ impl CtcHeadRuntime {
         graph
             .set_output(logits)
             .map_err(ggml_err("set_output(logits)"))?;
+        // Prepare before uploading: gallocr is this graph's allocator and its
+        // liveness plan reuses storage across tensors. An upload first would
+        // bind the whole metadata context into the step buffer and leave
+        // gallocr nothing to reuse.
+        graph
+            .prepare_outputs_for_upload(&[logits])
+            .map_err(ggml_err("prepare_ctc"))?;
         graph
             .set_f32_slice(states_t, asr_states, "ctc_states")
             .map_err(ggml_err("upload_states"))?;

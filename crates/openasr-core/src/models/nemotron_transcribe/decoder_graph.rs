@@ -1196,6 +1196,13 @@ impl NemotronTranscribeDecoderRuntime {
         graph
             .set_output(last_logits)
             .map_err(ggml_err("set_output(logits)"))?;
+        // Prepare before uploading: gallocr is this graph's allocator and its
+        // liveness plan reuses storage across tensors. An upload first would
+        // bind the whole metadata context into the step buffer and leave
+        // gallocr nothing to reuse.
+        graph
+            .prepare_outputs_for_upload(&[last_logits])
+            .map_err(ggml_err("prepare_decoder"))?;
         graph
             .set_f32_slice(embeddings_t, embeddings, "decoder_embeddings")
             .map_err(ggml_err("upload_embeddings"))?;
