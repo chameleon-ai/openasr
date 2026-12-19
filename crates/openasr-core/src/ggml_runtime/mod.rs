@@ -84,10 +84,11 @@ pub(crate) use cpu_graph::{
     GgmlFlashAttentionPrecision, GgmlGraphShapeKey, GgmlLoadedTensor,
     GgmlLoadedWeightBindingIdentity, GgmlLoadedWeightContext, GgmlMatmulPrecision,
     GgmlNativeGqaCapability, GgmlPersistentGraphSession, GgmlRopeExtParams,
-    GgmlSameShapePersistentGraph, GgmlStaticTensor, GgmlStaticTensorArena, HostWeightOffloadSpec,
-    LoadedWeightOwnerCache, LoadedWeightSkipSpec, ResidentDeviceCopyCapability,
-    ResidentHostImportCapability, encoder_same_shape_reuse_is_enabled,
-    exact_discrete_gpu_unified_owner_is_proven, proven_discrete_gpu_provider,
+    GgmlSameShapePersistentGraph, GgmlSharedStepBufferPool, GgmlStaticTensor,
+    GgmlStaticTensorArena, HostWeightOffloadSpec, LoadedWeightOwnerCache, LoadedWeightSkipSpec,
+    ResidentDeviceCopyCapability, ResidentHostImportCapability,
+    encoder_same_shape_reuse_is_enabled, exact_discrete_gpu_unified_owner_is_proven,
+    new_shared_step_buffer_pool, proven_discrete_gpu_provider,
 };
 pub use decode_conformance::{
     DecodeFirstDivergenceClass, DiagnosticDecodeConformanceSuite, DiagnosticDecodeSelection,

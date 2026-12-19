@@ -2066,10 +2066,10 @@ pub struct GgmlCpuGraphRunner {
     weight_skip: Option<LoadedWeightSkipSpec>,
     scheduler: Option<GgmlBackendSchedulerGuard>,
     /// Grow-to-fit backend buffer reused across `start_graph()` calls for the
-    /// CPU, no-scheduler per-token decode path (see `GgmlCpuStepBufferPool`).
+    /// CPU, no-scheduler per-token decode path (see `GgmlStepBufferPool`).
     /// Session-scoped: callers that cache this runner across decode sessions
-    /// MUST call `release_cpu_step_buffer_pool` when a session/slice ends.
-    cpu_step_buffer_pool: GgmlCpuStepBufferPool,
+    /// MUST call `release_step_buffer_pool` when a session/slice ends.
+    step_buffer_pool: std::sync::Arc<GgmlSharedStepBufferPool>,
     last_transient_graph_generation: Option<super::GgmlGraphLifecycleGeneration>,
     last_persistent_graph_generation: Option<super::GgmlGraphLifecycleGeneration>,
 }
@@ -2558,20 +2558,82 @@ impl Drop for GgmlGraphLifecycleState {
 /// convention inspired here, adapted to a buffer that cannot be sized by a
 /// simple formula the way a KV cache can.
 ///
-/// Must be released (`GgmlCpuGraphRunner::release_cpu_step_buffer_pool`) at
+/// Must be released (`GgmlCpuGraphRunner::release_step_buffer_pool`) at
 /// session end -- the runner itself may be cached and reused across decode
 /// sessions/idle-unload, but this buffer must not become process-resident.
-struct GgmlCpuStepBufferPool {
+struct GgmlStepBufferPool {
     buffer: Option<GgmlBackendBufferGuard>,
     capacity_bytes: usize,
+    /// Largest single-graph requirement seen since the pool was last
+    /// released. This is the measurable high-water the admission budget can
+    /// quote instead of a heuristic reserve: once the pool is warm, a graph
+    /// costs no new admission while `required <= capacity_bytes`.
+    high_water_bytes: usize,
 }
 
-impl GgmlCpuStepBufferPool {
+// SAFETY: the pool holds a broker-accounted backend buffer plus plain
+// bookkeeping. The ggml backend handles and the process-wide memory broker are
+// thread-agnostic, and every access is serialized by the `Mutex` in
+// `GgmlSharedStepBufferPool`, so moving the pool between the actor threads that
+// share it cannot race.
+unsafe impl Send for GgmlStepBufferPool {}
+
+impl GgmlStepBufferPool {
     const fn new() -> Self {
         Self {
             buffer: None,
             capacity_bytes: 0,
+            high_water_bytes: 0,
         }
+    }
+}
+
+/// Executor-scoped step-buffer arena shared by every runner of one executor.
+///
+/// The unified runtime actor pool is keyed by KV-span bucket, so a growing
+/// context checks out several runtime instances over one request; a per-runner
+/// pool admits the same step buffer again for each of them (the measured
+/// 3.03 GiB transient). One shared arena lets them reuse a single admission.
+/// `in_use` is the exclusivity guarantee: a graph holds a lease for its whole
+/// lifetime (bind through output readback), and a runner that cannot take one
+/// -- a concurrently checked-out actor -- falls back to a private per-graph
+/// allocation instead of rebinding under a live graph.
+pub(crate) struct GgmlSharedStepBufferPool {
+    pool: std::sync::Mutex<GgmlStepBufferPool>,
+    in_use: std::sync::atomic::AtomicBool,
+}
+
+pub(crate) fn new_shared_step_buffer_pool() -> std::sync::Arc<GgmlSharedStepBufferPool> {
+    std::sync::Arc::new(GgmlSharedStepBufferPool {
+        pool: std::sync::Mutex::new(GgmlStepBufferPool::new()),
+        in_use: std::sync::atomic::AtomicBool::new(false),
+    })
+}
+
+/// Exclusive use of the shared step arena for one graph's lifetime.
+struct GgmlStepBufferLease {
+    shared: std::sync::Arc<GgmlSharedStepBufferPool>,
+}
+
+impl GgmlStepBufferLease {
+    fn acquire(shared: &std::sync::Arc<GgmlSharedStepBufferPool>) -> Option<Self> {
+        if shared
+            .in_use
+            .swap(true, std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        Some(Self {
+            shared: std::sync::Arc::clone(shared),
+        })
+    }
+}
+
+impl Drop for GgmlStepBufferLease {
+    fn drop(&mut self) {
+        self.shared
+            .in_use
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -3117,7 +3179,7 @@ pub(crate) struct GgmlCpuGraphBuilder<'a> {
     /// keep that single buffer for the session) and for scheduler-driven
     /// backends (Metal/GPU), which already get grow-to-fit allocation from
     /// the scheduler's own internal `ggml_gallocr`.
-    step_buffer_pool: Option<&'a mut GgmlCpuStepBufferPool>,
+    step_buffer_pool: Option<GgmlStepBufferLease>,
     /// True once this builder has bound its tensors to backend memory (either
     /// via `buffer` or via `step_buffer_pool`) -- no further tensor creation
     /// is allowed past this point. Tracked separately from `buffer` because
@@ -3557,7 +3619,7 @@ impl GgmlCpuGraphRunner {
             host_offload: None,
             weight_skip: None,
             scheduler,
-            cpu_step_buffer_pool: GgmlCpuStepBufferPool::new(),
+            step_buffer_pool: new_shared_step_buffer_pool(),
             last_transient_graph_generation: None,
             last_persistent_graph_generation: None,
         })
@@ -3871,12 +3933,21 @@ impl GgmlCpuGraphRunner {
                     memory_owner,
                     graph: None,
                 });
-        // Grow-to-fit CPU step buffer only applies to the plain per-token
-        // rebuild path (no scheduler); Metal/GPU already get the equivalent
-        // behavior from the scheduler's own `ggml_gallocr`.
+        // Grow-to-fit step buffer: the plain per-token rebuild path on CPU,
+        // and hybrid GPU schedulers for graphs that are not prepared. The
+        // scheduler's gallocr only covers the tensors of the graph it
+        // allocates; a per-slice graph's metadata-context tensors were
+        // otherwise bound into a fresh buffer admitted and freed on every
+        // slice -- the transient admission that returned CapacityUnavailable
+        // under memory pressure. A prepared persistent graph never reaches
+        // the pool (`ensure_backend_buffer` returns early). Metal keeps its
+        // existing path: the pool has only been validated on CPU and the
+        // discrete HIP lane.
         let step_buffer_pool = (scheduler.is_none()
-            && matches!(self.backend_kind, GgmlCpuGraphBackend::Cpu))
-        .then_some(&mut self.cpu_step_buffer_pool);
+            && matches!(self.backend_kind, GgmlCpuGraphBackend::Cpu)
+            || scheduler.is_some() && matches!(self.backend_kind, GgmlCpuGraphBackend::Gpu))
+        .then(|| GgmlStepBufferLease::acquire(&self.step_buffer_pool))
+        .flatten();
         let lifecycle = super::current_graph_lifecycle_collector()
             .map(|collector| GgmlGraphLifecycleState::created(&self.execution_identity, collector));
         if let Some(lifecycle) = lifecycle.as_ref() {
@@ -3931,8 +4002,38 @@ impl GgmlCpuGraphRunner {
     /// done, before the runner goes back into the cache -- otherwise the
     /// grown buffer would outlive the session it grew for and become a
     /// process-resident allocation instead.
-    pub(crate) fn release_cpu_step_buffer_pool(&mut self) {
-        self.cpu_step_buffer_pool = GgmlCpuStepBufferPool::new();
+    pub(crate) fn release_step_buffer_pool(&mut self) {
+        if self
+            .step_buffer_pool
+            .in_use
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            // A live graph holds the arena; its lease keeps the buffer until
+            // it drops and a later release retries.
+            return;
+        }
+        let Ok(mut pool) = self.step_buffer_pool.pool.try_lock() else {
+            return;
+        };
+        if pool.capacity_bytes > 0 {
+            crate::stage_timing::log_detail_event(
+                "ggml_runtime",
+                format_args!(
+                    "stage=step_buffer_arena action=release capacity_bytes={} high_water_bytes={}",
+                    pool.capacity_bytes, pool.high_water_bytes
+                ),
+            );
+        }
+        *pool = GgmlStepBufferPool::new();
+    }
+
+    /// Points this runner at the executor-scoped step arena so every runtime
+    /// instance of one executor reuses a single step-buffer admission.
+    pub(crate) fn share_step_buffer_pool(
+        &mut self,
+        pool: std::sync::Arc<GgmlSharedStepBufferPool>,
+    ) {
+        self.step_buffer_pool = pool;
     }
 
     /// After any persistent graph session has been dropped, release scheduler
@@ -3941,7 +4042,7 @@ impl GgmlCpuGraphRunner {
     /// stay. Callers must drop `GgmlPersistentGraphSession` first or this
     /// returns [`GgmlCpuGraphError::PersistentGraphSessionActive`].
     pub(crate) fn release_request_compute_residency(&mut self) -> Result<(), GgmlCpuGraphError> {
-        self.release_cpu_step_buffer_pool();
+        self.release_step_buffer_pool();
         self.release_transient_scheduler_working_set()
     }
 
@@ -4309,7 +4410,7 @@ impl Drop for GgmlCpuGraphRunner {
         // backend. Release them while that backend and its memory-evidence ABI
         // are still live; declaration-order field drop would otherwise free
         // the backend before the step pool.
-        self.release_cpu_step_buffer_pool();
+        self.release_step_buffer_pool();
         // The scheduler references every backend passed to its constructor and
         // owns its gallocr buffers. Drop the runner's handle before Rust drops
         // its backend handles. A persistent session retains shared scheduler
@@ -10209,8 +10310,10 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         if self.scheduler.is_some() && self.prepared_graph.is_some() {
             return Ok(());
         }
-        if let Some(pool) = self.step_buffer_pool.as_deref_mut() {
-            return bind_ctx_tensors_grow_to_fit(self.context, self.backend, pool);
+        if let Some(lease) = self.step_buffer_pool.as_ref()
+            && let Ok(mut pool) = lease.shared.pool.try_lock()
+        {
+            return bind_ctx_tensors_grow_to_fit(self.context, self.backend, &mut pool);
         }
         let buffer = GgmlBackendBufferGuard::allocate(self.context, self.backend)?;
         self.buffer = Some(buffer);
@@ -12706,7 +12809,7 @@ fn ensure_backend_device_present(backend: NonNull<c_void>) -> Result<(), GgmlCpu
 fn bind_ctx_tensors_grow_to_fit(
     context: NonNull<c_void>,
     backend: NonNull<c_void>,
-    pool: &mut GgmlCpuStepBufferPool,
+    pool: &mut GgmlStepBufferPool,
 ) -> Result<(), GgmlCpuGraphError> {
     ensure_backend_device_present(backend)?;
     let buft = unsafe { ffi::ggml_backend_get_default_buffer_type(backend.as_ptr()) };
@@ -12721,11 +12824,18 @@ fn bind_ctx_tensors_grow_to_fit(
         // already-allocated side effects) -- leave any pooled buffer as-is.
         return Ok(());
     }
-    if pool.capacity_bytes < required {
+    pool.high_water_bytes = pool.high_water_bytes.max(required);
+    let action = if pool.capacity_bytes < required {
         // Doubling growth amortizes the allocation count to O(log steps)
         // across a session whose required size grows step over step, instead
         // of the O(steps) alloc+free churn this pool replaces.
         let new_capacity = required.max(pool.capacity_bytes.saturating_mul(2));
+        // Free the old buffer BEFORE admitting the new one: on a device
+        // buffer the two would otherwise have to fit side by side, which is
+        // exactly the capacity failure this pool exists to avoid. A failed
+        // growth leaves an empty pool, which the next step retries cleanly.
+        pool.buffer = None;
+        pool.capacity_bytes = 0;
         let buffer = GgmlBackendBufferGuard::allocate_sized(buft, backend, new_capacity)?;
         // ggml may round `new_capacity` up internally (allocator alignment);
         // track what it actually committed so a later step's capacity check
@@ -12733,7 +12843,21 @@ fn bind_ctx_tensors_grow_to_fit(
         pool.capacity_bytes =
             unsafe { ffi::ggml_backend_buffer_get_size(buffer.raw().as_ptr()) }.max(new_capacity);
         pool.buffer = Some(buffer);
-    }
+        "grow"
+    } else {
+        "reuse"
+    };
+    // OPENASR_TIMING=1 attribution: the retained step buffer is the one
+    // per-graph allocation the scheduler does not own, so its high-water is
+    // what the admission budget should be sized from.
+    crate::stage_timing::log_detail_event(
+        "ggml_runtime",
+        format_args!(
+            "stage=step_buffer_arena action={action} required_bytes={required} \
+             capacity_bytes={} high_water_bytes={}",
+            pool.capacity_bytes, pool.high_water_bytes
+        ),
+    );
     let buffer = pool
         .buffer
         .as_ref()
@@ -17962,12 +18086,12 @@ mod tests {
         assert_eq!(output, vec![5.0, 2.0, 4.0]);
     }
 
-    // Coverage for the CPU per-token step-buffer pool (`GgmlCpuStepBufferPool`
+    // Coverage for the CPU per-token step-buffer pool (`GgmlStepBufferPool`
     // / `bind_ctx_tensors_grow_to_fit`): a step whose required size fits the
     // current capacity must reuse the same backend buffer object (no
     // alloc/free), a step that needs more must grow it, and releasing the
     // pool must return it to a fresh, empty state.
-    mod cpu_step_buffer_pool {
+    mod step_buffer_pool {
         use super::*;
 
         fn cpu_no_scheduler_runner() -> GgmlCpuGraphRunner {
@@ -17979,7 +18103,10 @@ mod tests {
             runner: &GgmlCpuGraphRunner,
         ) -> Option<std::ptr::NonNull<std::ffi::c_void>> {
             runner
-                .cpu_step_buffer_pool
+                .step_buffer_pool
+                .pool
+                .lock()
+                .unwrap()
                 .buffer
                 .as_ref()
                 .map(|buffer| buffer.raw())
@@ -17991,7 +18118,7 @@ mod tests {
             runner
                 .compute_add_f32(&[1.0, 2.0, 3.0, 4.0], &[1.0, 1.0, 1.0, 1.0])
                 .expect("first (smaller) step should compute");
-            let first_capacity = runner.cpu_step_buffer_pool.capacity_bytes;
+            let first_capacity = runner.step_buffer_pool.pool.lock().unwrap().capacity_bytes;
             let first_buffer_ptr = pool_buffer_ptr(&runner);
             assert!(first_capacity > 0, "first step should have allocated");
 
@@ -18002,7 +18129,8 @@ mod tests {
                 .expect("second (same-size) step should compute");
             assert_eq!(output, vec![6.0, 7.0, 8.0, 9.0]);
             assert_eq!(
-                runner.cpu_step_buffer_pool.capacity_bytes, first_capacity,
+                runner.step_buffer_pool.pool.lock().unwrap().capacity_bytes,
+                first_capacity,
                 "same-size step must not grow the pool"
             );
             assert_eq!(
@@ -18018,8 +18146,7 @@ mod tests {
             runner
                 .compute_add_f32(&[1.0, 2.0], &[1.0, 1.0])
                 .expect("first (smaller) step should compute");
-            let first_capacity = runner.cpu_step_buffer_pool.capacity_bytes;
-            let first_buffer_ptr = pool_buffer_ptr(&runner);
+            let first_capacity = runner.step_buffer_pool.pool.lock().unwrap().capacity_bytes;
 
             // A much larger step must not fit the tiny first allocation, so
             // the pool must grow (and rebind to a new, bigger buffer object).
@@ -18030,23 +18157,36 @@ mod tests {
                 .expect("larger step should compute");
             assert_eq!(output, vec![3.0_f32; 4096]);
             assert!(
-                runner.cpu_step_buffer_pool.capacity_bytes > first_capacity,
+                runner.step_buffer_pool.pool.lock().unwrap().capacity_bytes > first_capacity,
                 "larger step must grow the pool's capacity"
             );
-            assert_ne!(
-                pool_buffer_ptr(&runner),
-                first_buffer_ptr,
-                "growing must rebind to a new buffer object"
+            // Growth frees the old buffer before admitting the new one (so
+            // the two never coexist), which lets the allocator reuse the old
+            // address -- an address check cannot distinguish reuse from
+            // reallocation. The capacity growth above is the observable
+            // contract; the retained high-water is checked here.
+            assert!(
+                runner
+                    .step_buffer_pool
+                    .pool
+                    .lock()
+                    .unwrap()
+                    .high_water_bytes
+                    >= first_capacity,
+                "growing must raise the retained high-water"
             );
 
             // A subsequent step back down to a small size must reuse the
             // now-larger pooled buffer rather than shrinking/reallocating.
-            let grown_capacity = runner.cpu_step_buffer_pool.capacity_bytes;
+            let grown_capacity = runner.step_buffer_pool.pool.lock().unwrap().capacity_bytes;
             let grown_buffer_ptr = pool_buffer_ptr(&runner);
             runner
                 .compute_add_f32(&[9.0, 9.0], &[1.0, 1.0])
                 .expect("small step after growth should compute");
-            assert_eq!(runner.cpu_step_buffer_pool.capacity_bytes, grown_capacity);
+            assert_eq!(
+                runner.step_buffer_pool.pool.lock().unwrap().capacity_bytes,
+                grown_capacity
+            );
             assert_eq!(pool_buffer_ptr(&runner), grown_buffer_ptr);
         }
 
@@ -18056,12 +18196,15 @@ mod tests {
             runner
                 .compute_add_f32(&[1.0, 2.0, 3.0], &[1.0, 1.0, 1.0])
                 .expect("step should compute");
-            assert!(runner.cpu_step_buffer_pool.capacity_bytes > 0);
+            assert!(runner.step_buffer_pool.pool.lock().unwrap().capacity_bytes > 0);
             assert!(pool_buffer_ptr(&runner).is_some());
 
-            runner.release_cpu_step_buffer_pool();
+            runner.release_step_buffer_pool();
 
-            assert_eq!(runner.cpu_step_buffer_pool.capacity_bytes, 0);
+            assert_eq!(
+                runner.step_buffer_pool.pool.lock().unwrap().capacity_bytes,
+                0
+            );
             assert!(pool_buffer_ptr(&runner).is_none());
 
             // The runner must still be usable afterwards (a later session
@@ -18070,7 +18213,7 @@ mod tests {
                 .compute_add_f32(&[4.0, 5.0], &[1.0, 1.0])
                 .expect("step after release should still compute");
             assert_eq!(output, vec![5.0, 6.0]);
-            assert!(runner.cpu_step_buffer_pool.capacity_bytes > 0);
+            assert!(runner.step_buffer_pool.pool.lock().unwrap().capacity_bytes > 0);
         }
 
         #[test]
@@ -18106,14 +18249,17 @@ mod tests {
                     "one-shot graph should recycle the addition chain"
                 );
             }
-            assert_eq!(runner.cpu_step_buffer_pool.capacity_bytes, 0);
+            assert_eq!(
+                runner.step_buffer_pool.pool.lock().unwrap().capacity_bytes,
+                0
+            );
         }
 
         #[test]
         fn metal_or_gpu_backends_never_engage_the_cpu_step_pool() {
             // The pool is only wired up for the CPU, no-scheduler path; a
             // Metal/GPU-configured runner's `start_graph()` must leave
-            // `cpu_step_buffer_pool` untouched even after computing, so this
+            // `step_buffer_pool` untouched even after computing, so this
             // reuse logic can never interact with the already-correct
             // scheduler-driven (`ggml_gallocr`-backed) allocation those
             // backends use.
@@ -18128,7 +18274,10 @@ mod tests {
                 return;
             };
             let _ = runner.compute_add_f32(&[1.0, 2.0], &[1.0, 1.0]);
-            assert_eq!(runner.cpu_step_buffer_pool.capacity_bytes, 0);
+            assert_eq!(
+                runner.step_buffer_pool.pool.lock().unwrap().capacity_bytes,
+                0
+            );
             assert!(pool_buffer_ptr(&runner).is_none());
         }
     }
@@ -20108,6 +20257,74 @@ mod tests {
             quoted,
             sizes.iter().map(|size| *size as u64).collect::<Vec<_>>(),
             "the plan quote must match the committed per-backend gallocr sizes"
+        );
+    }
+
+    #[test]
+    fn step_buffer_pool_reuses_equal_graphs_and_grows_its_high_water() {
+        // The retained step buffer is the arena the admission budget is sized
+        // from: a graph that fits the retained capacity must not admit
+        // anything new, and a larger graph must grow (and raise) the
+        // high-water. Growth frees the old buffer first, so old and new
+        // never coexist.
+        use super::bind_ctx_tensors_grow_to_fit;
+
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _scope =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        let backend = GgmlBackendGuard::cpu().expect("cpu backend");
+        let context =
+            GgmlContextGuard::new(1 << 20, "step-buffer-pool-test").expect("test context");
+        let context_raw = context.raw.as_ptr();
+        let shared = super::new_shared_step_buffer_pool();
+        let mut pool = shared.pool.lock().expect("uncontended pool");
+
+        let bind = |pool: &mut super::GgmlStepBufferPool, elements: i64| {
+            let tensor =
+                unsafe { ffi::ggml_new_tensor_1d(context_raw, ffi::GGML_TYPE_F32, elements) };
+            assert!(!tensor.is_null(), "test tensor must allocate");
+            bind_ctx_tensors_grow_to_fit(context.raw, backend.raw, pool)
+                .expect("step buffer admission must succeed");
+        };
+
+        bind(&mut pool, 64);
+        let first_capacity = pool.capacity_bytes;
+        let first_high_water = pool.high_water_bytes;
+        let first_buffer = pool.buffer.as_ref().expect("buffer populated").raw();
+        assert!(first_high_water > 0);
+        assert!(first_capacity >= first_high_water);
+
+        // Same-size graph: retained buffer, no new admission.
+        unsafe { ffi::ggml_reset(context_raw) };
+        bind(&mut pool, 64);
+        assert_eq!(pool.capacity_bytes, first_capacity);
+        assert_eq!(pool.high_water_bytes, first_high_water);
+        assert_eq!(
+            pool.buffer.as_ref().expect("buffer populated").raw(),
+            first_buffer
+        );
+
+        // Larger graph: grows and raises the high-water.
+        unsafe { ffi::ggml_reset(context_raw) };
+        bind(&mut pool, 4096);
+        assert!(pool.high_water_bytes > first_high_water);
+        assert!(pool.capacity_bytes >= pool.high_water_bytes);
+    }
+
+    #[test]
+    fn step_buffer_arena_lease_serializes_users() {
+        use super::GgmlStepBufferLease;
+
+        let shared = super::new_shared_step_buffer_pool();
+        let first = GgmlStepBufferLease::acquire(&shared).expect("first lease");
+        assert!(
+            GgmlStepBufferLease::acquire(&shared).is_none(),
+            "a second graph must not bind into the arena while the first is live"
+        );
+        drop(first);
+        assert!(
+            GgmlStepBufferLease::acquire(&shared).is_some(),
+            "the arena is reusable once the graph that held it is gone"
         );
     }
 

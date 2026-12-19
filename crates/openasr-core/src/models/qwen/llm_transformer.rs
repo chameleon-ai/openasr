@@ -3112,7 +3112,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         {
             self.reuse = None;
         }
-        self.runner.release_cpu_step_buffer_pool();
+        self.runner.release_step_buffer_pool();
     }
 
     /// Human-readable provider identity for diagnostics only. Executable

@@ -37,24 +37,31 @@ use crate::ggml_runtime::{
 /// context under that same ceiling, not a looser one.
 const OWNED_FRACTION_BASIS_POINTS: u64 = 9_500;
 
+/// Measured high-water of the per-graph step buffer (the metadata-context
+/// tensors bound into a backend buffer), from the step-buffer arena's
+/// `stage=step_buffer_arena` attribution on gfx1030: the decoder graph needs
+/// 3,250,270,720 B (3.03 GiB) and the encoder graph 1,297,610,624 B
+/// (1.21 GiB); with the arena retained they share one buffer, so the
+/// high-water is the decoder figure. This is a real, broker-accounted
+/// allocation, not a guess: quote it as part of the budget.
+const STEP_BUFFER_HIGH_WATER_BYTES: u64 = 3_250_270_720;
+
+/// True system headroom kept beyond the accounted step buffer: driver
+/// workspaces, allocation rounding and desktop/app transients that no
+/// ledger in this process covers. Coherent per-client attribution showed the
+/// desktop itself holds only ~0.1-0.4 GiB and the kernel/driver residual is
+/// <= 0.3 GiB, and the earlier 3+ GiB "external client" readings were
+/// sub-second transients plus read skew during allocation churn - so this
+/// reserve is deliberately small rather than a catch-all.
+const SYSTEM_HEADROOM_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Absolute reserve the residency plan holds back from the live free
-/// snapshot. The broker's own `DeviceMemoryPolicy::default()` keeps 256 MiB.
-///
-/// This is not an allowance for other applications: coherent per-client
-/// attribution (device-wide counter read before and after a walk of every
-/// DRM client) showed the desktop holds only ~0.1-0.4 GiB and the
-/// kernel/driver residual is <= 0.3 GiB. The earlier 3+ GiB "external client"
-/// readings were sub-second transients plus read skew during allocation
-/// churn, not a third-party tenant. What actually consumes the reserve is
-/// this process's own transient churn - prefill/KV growth and gallocr
-/// reallocation (measured at +0.81 GiB over the working set and ~+1.9 GiB
-/// over the inter-slice floor) - plus the context-buffer admission that runs
-/// against the live free heap: with 256 MiB the plan produced 10
-/// `CapacityUnavailable` context-buffer retries on mikan, with 1.5 GiB still
-/// 6, and with 3 GiB none in two consecutive runs. 3 GiB is therefore
-/// empirical transient headroom; revisit it if the transient measurements
-/// change.
-const BROKER_MINIMUM_HEADROOM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+/// snapshot: the measured step-buffer high-water plus 128 MiB of true system
+/// headroom. The broker's own `DeviceMemoryPolicy::default()` keeps a
+/// separate 256 MiB at admission time. Unlike the earlier flat 3 GiB
+/// heuristic, every byte here is either a measured allocation or explicitly
+/// labelled unaccounted headroom.
+const BROKER_MINIMUM_HEADROOM_BYTES: u64 = STEP_BUFFER_HIGH_WATER_BYTES + SYSTEM_HEADROOM_BYTES;
 
 /// Footprint of the context buffer plus KV/SSM/conv state for the longest
 /// slice. The desktop/driver share is small - coherent per-client attribution

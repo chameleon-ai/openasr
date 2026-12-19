@@ -184,7 +184,7 @@ const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
     (
         ResidentSurface::GgmlRuntime,
         "ggml_runtime/cpu_graph.rs",
-        "GgmlCpuStepBufferPool",
+        "GgmlStepBufferPool",
         ResidentSiteStatus::Active,
     ),
     (
@@ -373,7 +373,7 @@ fn resident_symbol_class(symbol: &str) -> Option<&'static str> {
         "BackendMemoryAbi"
             | "GgmlLoadedWeightContext"
             | "LoadedWeightOwnerCache"
-            | "GgmlCpuStepBufferPool"
+            | "GgmlStepBufferPool"
             | "LOADED_WEIGHT_OWNER_SLOTS"
             | "THREAD_BACKEND_CACHE_BY_KIND"
     ) {
@@ -381,7 +381,7 @@ fn resident_symbol_class(symbol: &str) -> Option<&'static str> {
             "BackendMemoryAbi" => "backend-memory",
             "GgmlLoadedWeightContext" => "loaded-weight-context",
             "LoadedWeightOwnerCache" => "resident-owner",
-            "GgmlCpuStepBufferPool" => "step-buffer-pool",
+            "GgmlStepBufferPool" => "step-buffer-pool",
             "LOADED_WEIGHT_OWNER_SLOTS" | "THREAD_BACKEND_CACHE_BY_KIND" => "tls-cache",
             _ => unreachable!(),
         });
