@@ -1290,9 +1290,7 @@ fn strip_leading_language_echo(text: &str) -> &str {
     let trimmed = text.trim_start();
     for echo in LANGUAGE_ECHO_PREFIXES {
         if let Some(rest) = strip_ascii_prefix_ci(trimmed, echo) {
-            let rest = rest
-                .trim_start_matches(['.', ',', ':', ';'])
-                .trim_start();
+            let rest = rest.trim_start_matches(['.', ',', ':', ';']).trim_start();
             if !rest.is_empty() {
                 return rest;
             }
@@ -2594,11 +2592,12 @@ impl NemotronTranscribeGgmlExecutor {
                             // the slice, and the retry ladder below only
                             // shrinks from there.
                             let win_seconds = target_rows as f32 * frame_seconds;
-                            let step_seconds = ladder
+                            let mut step_index = ladder
                                 .iter()
-                                .copied()
-                                .find(|&step| win_seconds >= step)
-                                .unwrap_or(ladder[ladder.len() - 1]);
+                                .position(|&step| win_seconds >= step)
+                                .unwrap_or(ladder.len() - 1);
+                            loop {
+                            let step_seconds = ladder[step_index];
                             let win_rows = ((step_seconds / frame_seconds) as usize)
                                 .min(target_rows)
                                 .max(1);
@@ -2631,6 +2630,7 @@ impl NemotronTranscribeGgmlExecutor {
                                 );
                             }
                             let window_end = win_from + win_rows;
+                            let mut recovered = false;
                             if tail_text.is_empty() {
                                 eprintln!(
                                     "openasr_nemotron_transcribe stage=guard_tail event=empty_window stop_reason={:?} from_frame={win_from} raw={:?}",
@@ -2808,6 +2808,7 @@ impl NemotronTranscribeGgmlExecutor {
                                             // walk jumped straight past window
                                             // 2's audio).
                                             continuation_words.extend(window_words);
+                                            recovered = true;
                                         }
                                         None => {
                                             eprintln!(
@@ -2817,16 +2818,25 @@ impl NemotronTranscribeGgmlExecutor {
                                     }
                                 }
                             }
-                            // Either way the walk moves forward by at least
-                            // the step: an unrecovered window is skipped, not
-                            // retried at a shorter step (the retry shapes --
-                            // ladder rung, fallback prompt, whole-tail pass --
-                            // were all measured on this audio and every one
-                            // collapsed into the same loop; a shorter window
-                            // only re-buys the same pass at a third of the
-                            // audio). The next window picks up the remaining
-                            // tail.
-                            win_from = window_end;
+                            // A rejected window is retried once at the next
+                            // smaller ladder step before the walk moves on:
+                            // the same audio at a shorter window is a
+                            // different decode (the guard is a function of
+                            // the audio the decoder sees), and the onboarding
+                            // probes measured the shorter windows decoding
+                            // cleanly where the full tail collapsed. The
+                            // retry never stalls the walk -- after the
+                            // smallest step it advances by the window.
+                            if recovered || step_index + 1 >= ladder.len() {
+                                win_from = window_end;
+                                break;
+                            }
+                            eprintln!(
+                                "openasr_nemotron_transcribe stage=guard_tail event=window_retry from_frame={win_from} rejected_step={step_seconds:.1} retry_step={:.1}",
+                                ladder[step_index + 1]
+                            );
+                            step_index += 1;
+                            }
                         }
                         // Sort the adopted words once, after the walk
                         // finished; the merge after the head alignment joins
