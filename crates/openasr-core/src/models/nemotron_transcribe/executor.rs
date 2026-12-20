@@ -345,6 +345,14 @@ const NEMOTRON_TRUNCATED_TAIL_MIN_CONFIDENCE: f32 = 0.01;
 /// are safe" 15 s before), so the exemption cannot protect them.
 const NEMOTRON_TRUNCATED_TAIL_BOUNDARY_EXEMPT_SECONDS: f32 = 0.25;
 
+/// Whether `word` is the slice-boundary cut fragment the truncated-tail drop
+/// exempts: it ends within [`NEMOTRON_TRUNCATED_TAIL_BOUNDARY_EXEMPT_SECONDS`]
+/// of the slice end, so a cut may have interrupted real speech there.
+fn is_boundary_cut_fragment(word: &crate::api::backend::WordTimestamp, slice_seconds: f32) -> bool {
+    word.end.is_finite()
+        && word.end >= slice_seconds - NEMOTRON_TRUNCATED_TAIL_BOUNDARY_EXEMPT_SECONDS
+}
+
 /// Drop the trailing low-confidence run of a TRUNCATED slice's words: words
 /// with confidence below [`NEMOTRON_TRUNCATED_TAIL_MIN_CONFIDENCE`] that sit
 /// after the last word at or above it, excluding the mid-phrase cut
@@ -369,10 +377,9 @@ fn drop_truncated_tail_low_confidence(
     // interrupted, not a hallucinated tail. Words are start-sorted, so the
     // boundary run is contiguous at the tail; the drop range stops before
     // its FIRST word (`position`, not `rposition`).
-    let boundary_at = words.iter().position(|word| {
-        word.end.is_finite()
-            && word.end >= slice_seconds - NEMOTRON_TRUNCATED_TAIL_BOUNDARY_EXEMPT_SECONDS
-    });
+    let boundary_at = words
+        .iter()
+        .position(|word| is_boundary_cut_fragment(word, slice_seconds));
     let keep_through = boundary_at.unwrap_or(words.len());
     let keep_from = words
         .iter()
@@ -606,17 +613,98 @@ fn nemotron_recovery_adoptable_with(
         }
 }
 
+/// Minimum uncovered gap between placed word spans that invalidates a
+/// truncated decode's coverage anchor (see [`truncated_coverage_seconds`]).
+/// The same length as the smallest tail worth continuing: a shorter hole is
+/// ordinary speech rhythm, a longer one is audio the transcript skipped.
+const NEMOTRON_COVERAGE_GAP_SECONDS: f32 = NEMOTRON_CONTINUATION_MIN_TAIL_SECONDS;
+
 /// Where a truncated decode's transcript stops describing the slice's audio.
 ///
 /// Nemotron emits intra-decode timestamps (the CTC alignment below), unlike
-/// the families that pass `None` to `into_decode_truncation`: the last placed
-/// word's end is an honest coverage anchor, so `truncated[]` and the
-/// provenance string can report it instead of `?`. No words -- alignment was
-/// unavailable, or the decode stopped before content -- means no honest
-/// anchor, same as the timestamp-less families.
-fn truncated_coverage_seconds(words: &[crate::api::backend::WordTimestamp]) -> Option<f32> {
-    let end = words.iter().map(|word| word.end).fold(0.0_f32, f32::max);
-    (end.is_finite() && end > 0.0).then_some(end)
+/// the families that pass `None` to `into_decode_truncation`: the aligned word
+/// spans are the anchor, so `truncated[]` and the provenance string can report
+/// it instead of `?`. No usable words -- alignment was unavailable, or the
+/// decode stopped before content -- means no honest anchor, same as the
+/// timestamp-less families.
+///
+/// The anchor is NOT simply the last word's end on a truncated decode. A word
+/// placed after a hole says nothing about the audio inside it: one word at the
+/// end of a 30 s slice would otherwise certify the whole slice as covered and
+/// suppress the guard-tail walk (ploomet's budget-cut [406,436] slice: a single
+/// 0.0-confidence "peaceful," at 29.44 s left the 28 s before it undecoded).
+/// Walking the union of the spans in order, the anchor is where the LARGEST
+/// uncovered gap opens, when that gap is at least
+/// [`NEMOTRON_COVERAGE_GAP_SECONDS`]. A leading gap before the first word is
+/// not a hole -- the transcript starts with speech -- and the trailing gap is
+/// the uncovered tail itself, which the anchor must keep pointing at. With no
+/// qualifying gap the last word's end is still the honest anchor.
+///
+/// A CLEAN decode keeps the last word's end: its text is the model's whole
+/// answer and there is no known missing audio between its words. Applying the
+/// gap rule there re-anchors ordinary pauses and lets the early-tail walk
+/// replace a good head with a worse re-decode (measured on bibi's clean [59,88]
+/// slice: a 2 s pause after the third word pulled the walk in, and its adopted
+/// tail replaced 67 correctly decoded words).
+///
+/// `truncated` also drops the trailing low-confidence run from the anchor,
+/// using the same "last confident word" rule as
+/// [`drop_truncated_tail_low_confidence`]: that run is what the drop removes
+/// (the slice-boundary fragments it keeps included -- they are text, not an
+/// anchor). A cut loop's words all sit under the floor, and the aligner spreads
+/// them over whatever frames follow: ploomet's 81-word voice-attribute loop
+/// anchored 21.7 s of its 30 s slice, so the tail walk only saw the last 8 s.
+/// The words stay in the text; only the anchor ignores them.
+fn truncated_coverage_seconds(
+    words: &[crate::api::backend::WordTimestamp],
+    truncated: bool,
+) -> Option<f32> {
+    let credible = if truncated {
+        match words.iter().rposition(|word| {
+            word.confidence.unwrap_or(f32::NEG_INFINITY) >= NEMOTRON_TRUNCATED_TAIL_MIN_CONFIDENCE
+        }) {
+            Some(last_confident) => &words[..=last_confident],
+            None => &[],
+        }
+    } else {
+        words
+    };
+    let mut spans: Vec<(f32, f32)> = credible
+        .iter()
+        .filter(|word| {
+            word.start.is_finite()
+                && word.end.is_finite()
+                && word.end > word.start
+                && word.end > 0.0
+        })
+        .map(|word| (word.start.max(0.0), word.end))
+        .collect();
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let end = spans
+        .iter()
+        .map(|(_, span_end)| *span_end)
+        .fold(0.0_f32, f32::max);
+    if !truncated {
+        return Some(end);
+    }
+    let mut covered = spans[0].1;
+    let mut largest_gap: Option<(f32, f32)> = None;
+    for &(start, span_end) in spans.iter().skip(1) {
+        if start > covered {
+            let gap = start - covered;
+            if largest_gap.is_none_or(|(_, widest)| gap > widest) {
+                largest_gap = Some((covered, gap));
+            }
+        }
+        covered = covered.max(span_end);
+    }
+    match largest_gap {
+        Some((gap_start, gap)) if gap >= NEMOTRON_COVERAGE_GAP_SECONDS => Some(gap_start),
+        _ => Some(end),
+    }
 }
 
 /// CTC word timestamps for one transcript against a *frame range* of the
@@ -2264,6 +2352,7 @@ impl NemotronTranscribeGgmlExecutor {
                             audio_duration_seconds,
                         )
                         .unwrap_or_default(),
+                        true,
                     )
                     .is_none();
                 if budget_cut_placed_no_words {
@@ -2468,7 +2557,12 @@ impl NemotronTranscribeGgmlExecutor {
                         0.0,
                         audio_duration_seconds,
                     )
-                    .and_then(|words| truncated_coverage_seconds(&words))
+                    .and_then(|words| {
+                        truncated_coverage_seconds(
+                            &words,
+                            result.stop_reason.is_truncated(),
+                        )
+                    })
                 } else {
                     None
                 };
@@ -3021,7 +3115,7 @@ impl NemotronTranscribeGgmlExecutor {
                 // segment below. A guard-cut slice whose tail was recovered
                 // anchors at the tail's coverage, not the head's: the slice's
                 // transcript now reaches the recovered tail.
-                let coverage_seconds = truncated_coverage_seconds(&words);
+                let coverage_seconds = truncated_coverage_seconds(&words, slice_truncated);
                 Ok(GgmlAsrExecutionResult {
                     transcription: Transcription {
                         truncated_decodes: Vec::new(),
@@ -3979,30 +4073,100 @@ mod tests {
     }
 
     #[test]
-    fn truncated_coverage_uses_the_last_placed_word_end() {
+    fn truncated_coverage_uses_the_last_placed_word_end_when_continuous() {
         let word = |start: f32, end: f32| crate::api::backend::WordTimestamp {
             word: "word".to_string(),
             start,
             end,
-            confidence: None,
+            confidence: Some(1.0),
         };
+        // The third span is inverted (end < start) and is not a usable word.
         let words = [word(0.0, 1.0), word(2.5, 7.75), word(8.0, 3.0)];
-        assert_eq!(truncated_coverage_seconds(&words), Some(7.75));
+        assert_eq!(truncated_coverage_seconds(&words, false), Some(7.75));
+    }
+
+    /// B-i: on a truncated decode, a word placed after a hole says nothing
+    /// about the audio inside it. The anchor is the start of the largest
+    /// uncovered gap (when it is worth continuing), never a bare `max(end)`.
+    /// A clean decode keeps the last word's end.
+    #[test]
+    fn truncated_coverage_stops_at_the_largest_uncovered_gap() {
+        let word = |start: f32, end: f32| crate::api::backend::WordTimestamp {
+            word: "word".to_string(),
+            start,
+            end,
+            confidence: Some(1.0),
+        };
+        // One word after a long interior hole does not certify the hole.
+        let words = [word(2.0, 5.0), word(28.0, 29.0)];
+        assert_eq!(truncated_coverage_seconds(&words, true), Some(5.0));
+        // Largest, not first: an ordinary pause before a huge hole anchors at
+        // the huge hole's start, keeping the head before the pause.
+        let words = [word(0.0, 5.0), word(8.0, 10.0), word(28.0, 29.0)];
+        assert_eq!(truncated_coverage_seconds(&words, true), Some(10.0));
+        // Short pauses are ordinary speech rhythm: the last word still anchors.
+        let words = [word(0.0, 5.0), word(6.0, 9.0)];
+        assert_eq!(truncated_coverage_seconds(&words, true), Some(9.0));
+        // Leading silence is not a hole -- the transcript starts with speech.
+        let words = [word(10.0, 11.0)];
+        assert_eq!(truncated_coverage_seconds(&words, true), Some(11.0));
+        // A clean decode is trusted as-is: the same hole keeps its last end
+        // (the bibi regression: re-anchoring a clean stop at a pause let the
+        // early-tail walk replace 67 good words).
+        let words = [word(2.0, 5.0), word(28.0, 29.0)];
+        assert_eq!(truncated_coverage_seconds(&words, false), Some(29.0));
+    }
+
+    /// B-ii: the trailing low-confidence run is text, not coverage. Same
+    /// "last confident word" rule as the truncated-tail drop.
+    #[test]
+    fn truncated_coverage_ignores_the_trailing_low_confidence_run() {
+        let word =
+            |start: f32, end: f32, confidence: Option<f32>| crate::api::backend::WordTimestamp {
+                word: "word".to_string(),
+                start,
+                end,
+                confidence,
+            };
+        // ploomet's shape: one 0.0-confidence word at the slice end certifies
+        // nothing on a truncated slice...
+        let words = [word(29.44, 30.0, Some(0.0))];
+        assert_eq!(truncated_coverage_seconds(&words, true), None);
+        // ...but it is still text: on a clean slice it anchors normally...
+        assert_eq!(truncated_coverage_seconds(&words, false), Some(30.0));
+        // ...and a confident boundary word is a real anchor even on a cut.
+        let words = [word(29.44, 30.0, Some(0.8))];
+        assert_eq!(truncated_coverage_seconds(&words, true), Some(30.0));
+        // Everything up to the last confident word still anchors; only the
+        // run after it is ignored (the drop keeps it that way too).
+        let words = [
+            word(0.0, 5.0, Some(0.9)),
+            word(5.0, 6.0, Some(0.0)),
+            word(6.0, 7.0, Some(0.9)),
+            word(7.0, 8.0, Some(0.0)),
+        ];
+        assert_eq!(truncated_coverage_seconds(&words, true), Some(7.0));
+        // A lone low-confidence word is the hallucinated-tail shape: no anchor.
+        let words = [word(10.0, 12.0, Some(0.0))];
+        assert_eq!(truncated_coverage_seconds(&words, true), None);
     }
 
     #[test]
     fn truncated_coverage_without_usable_words_is_unknown() {
-        assert_eq!(truncated_coverage_seconds(&[]), None);
+        assert_eq!(truncated_coverage_seconds(&[], false), None);
         let word = |start: f32, end: f32| crate::api::backend::WordTimestamp {
             word: "word".to_string(),
             start,
             end,
-            confidence: None,
+            confidence: Some(1.0),
         };
         // A failed alignment can leave non-finite or zero-span words; none of
         // them is an honest coverage point.
-        assert_eq!(truncated_coverage_seconds(&[word(0.0, f32::NAN)]), None);
-        assert_eq!(truncated_coverage_seconds(&[word(0.0, 0.0)]), None);
+        assert_eq!(
+            truncated_coverage_seconds(&[word(0.0, f32::NAN)], false),
+            None
+        );
+        assert_eq!(truncated_coverage_seconds(&[word(0.0, 0.0)], false), None);
     }
 
     /// P0 #3: on a TRUNCATED slice, drop the trailing low-confidence run
