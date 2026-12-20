@@ -836,6 +836,27 @@ fn main() {
         } else {
             println!("cargo:rustc-link-lib=dylib=vulkan");
         }
+        // ggml-vulkan links its bundled shaderc privately, so the archive's
+        // symbols are not carried by libggml-vulkan.a and the final Rust link
+        // must name it explicitly. The nested shaderc project writes a
+        // combined archive under vk-shaderc/lib/<config>/; find whichever
+        // config directory the CMake build produced instead of pinning one.
+        let shaderc_archive_name = if is_windows {
+            "shaderc_combined.lib"
+        } else {
+            "libshaderc_combined.a"
+        };
+        let shaderc_dir = std::fs::read_dir(build_dir.join("vk-shaderc").join("lib"))
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|dir| dir.join(shaderc_archive_name).is_file());
+        if let Some(shaderc_dir) = shaderc_dir {
+            println!("cargo:rustc-link-search=native={}", shaderc_dir.display());
+            println!("cargo:rustc-link-lib=static=shaderc_combined");
+        }
         // On android the libvulkan.so loader is in the NDK sysroot, already on the
         // NDK linker's search path; the desktop VULKAN_SDK lib dirs do not apply.
         if !is_android && let Some(path) = vulkan_sdk.as_deref() {

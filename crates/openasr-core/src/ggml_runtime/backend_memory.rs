@@ -1410,20 +1410,43 @@ unsafe fn measure_per_backend_plan(
     let n_nodes = usize::try_from(n_nodes).ok()?;
     // SAFETY: `graph` is a live `struct ggml_cgraph *`; the prefix mirrors the
     // vendored layout (see `GgmlCgraphPrefix`).
-    let n_leafs = usize::try_from(unsafe { (*(graph as *const ffi::GgmlCgraphPrefix)).n_leafs })
-        .ok()
-        .filter(|n_leafs| *n_leafs > 0)
-        .unwrap_or(0);
-
-    // Save every node's src array: the split below rewrites some of them.
-    let mut saved_srcs = Vec::with_capacity(n_nodes);
+    let graph_prefix = graph as *mut ffi::GgmlCgraphPrefix;
+    let n_leafs = unsafe {
+        usize::try_from((*graph_prefix).n_leafs)
+            .ok()
+            .filter(|n_leafs| *n_leafs > 0)
+            .unwrap_or(0)
+    };
+    // Snapshot the caller's graph arrays and every node's src array. The
+    // throwaway split below is not read-only on the graph it is handed: it
+    // rewires src pointers and, as observed on Vulkan, can also reorder the
+    // caller's node array. Restoring by index would then write one node's
+    // sources into another, so the src snapshot is keyed by tensor identity.
+    let mut saved = MeasuredGraphSave {
+        prefix: graph_prefix,
+        nodes_ptr: unsafe { (*graph_prefix).nodes },
+        n_nodes: unsafe { (*graph_prefix).n_nodes },
+        nodes: unsafe { std::slice::from_raw_parts((*graph_prefix).nodes, n_nodes).to_vec() },
+        leafs_ptr: unsafe { (*graph_prefix).leafs },
+        n_leafs: unsafe { (*graph_prefix).n_leafs },
+        leafs: unsafe {
+            if n_leafs == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts((*graph_prefix).leafs, n_leafs).to_vec()
+            }
+        },
+        srcs: Vec::with_capacity(n_nodes),
+    };
     for index in 0..n_nodes {
         let node = unsafe { ffi::ggml_graph_node(graph, index as std::ffi::c_int) };
         if node.is_null() {
             return None;
         }
         // SAFETY: `node` is a live tensor; the prefix mirrors its layout.
-        saved_srcs.push(unsafe { (*(node as *const ffi::GgmlTensorAllocPrefix)).src });
+        saved.srcs.push((node, unsafe {
+            (*(node as *const ffi::GgmlTensorAllocPrefix)).src
+        }));
     }
 
     // The throwaway scheduler must never have a smaller hash set than the
@@ -1447,14 +1470,14 @@ unsafe fn measure_per_backend_plan(
         )
     };
     if measure.is_null() {
-        unsafe { restore_graph_srcs(graph, &saved_srcs) };
+        unsafe { restore_measured_graph(&saved) };
         return None;
     }
     let mut sizes = vec![0_usize; backends.len()];
     unsafe { ffi::ggml_backend_sched_reserve_size(measure, graph, sizes.as_mut_ptr()) };
     // Restore before freeing: the rewritten srcs point into `measure`'s
     // context, which `ggml_backend_sched_free` releases.
-    unsafe { restore_graph_srcs(graph, &saved_srcs) };
+    unsafe { restore_measured_graph(&saved) };
     unsafe { ffi::ggml_backend_sched_free(measure) };
 
     // One gallocr buffer per distinct buffer type: `reserve_n_size` reports the
@@ -1479,18 +1502,40 @@ unsafe fn measure_per_backend_plan(
     Some(sizes)
 }
 
-/// Restores the node `src` arrays saved by [`measure_per_backend_plan`].
-unsafe fn restore_graph_srcs(
-    graph: ffi::GgmlCgraphRaw,
-    saved_srcs: &[[*mut std::ffi::c_void; ffi::GGML_MAX_SRC]],
-) {
-    for (index, srcs) in saved_srcs.iter().enumerate() {
-        let node = unsafe { ffi::ggml_graph_node(graph, index as std::ffi::c_int) };
-        if node.is_null() {
-            continue;
+/// Caller-graph state captured before [`measure_per_backend_plan`] runs the
+/// throwaway split, and put back afterwards.
+struct MeasuredGraphSave {
+    prefix: *mut ffi::GgmlCgraphPrefix,
+    nodes_ptr: *mut ffi::GgmlTensorRaw,
+    n_nodes: std::ffi::c_int,
+    nodes: Vec<ffi::GgmlTensorRaw>,
+    leafs_ptr: *mut ffi::GgmlTensorRaw,
+    n_leafs: std::ffi::c_int,
+    leafs: Vec<ffi::GgmlTensorRaw>,
+    srcs: Vec<(
+        ffi::GgmlTensorRaw,
+        [*mut std::ffi::c_void; ffi::GGML_MAX_SRC],
+    )>,
+}
+
+/// Puts the caller's graph back exactly as it was: node/leaf arrays (pointer,
+/// count and contents) and every node's src array, keyed by tensor identity so
+/// a reordered node array cannot misattribute sources.
+unsafe fn restore_measured_graph(saved: &MeasuredGraphSave) {
+    unsafe {
+        (*saved.prefix).nodes = saved.nodes_ptr;
+        (*saved.prefix).n_nodes = saved.n_nodes;
+        if !saved.nodes.is_empty() {
+            std::ptr::copy_nonoverlapping(saved.nodes.as_ptr(), saved.nodes_ptr, saved.nodes.len());
         }
-        // SAFETY: `node` is a live tensor; the prefix mirrors its layout.
-        unsafe { (*(node as *mut ffi::GgmlTensorAllocPrefix)).src = *srcs };
+        (*saved.prefix).leafs = saved.leafs_ptr;
+        (*saved.prefix).n_leafs = saved.n_leafs;
+        if !saved.leafs.is_empty() {
+            std::ptr::copy_nonoverlapping(saved.leafs.as_ptr(), saved.leafs_ptr, saved.leafs.len());
+        }
+        for (node, srcs) in &saved.srcs {
+            (*(*node as *mut ffi::GgmlTensorAllocPrefix)).src = *srcs;
+        }
     }
 }
 
@@ -1531,6 +1576,96 @@ mod tests {
         assert_eq!(quoted, stats_generation(device, total, total));
         assert_ne!(quoted, UNMEASURABLE_STATS_GENERATION);
         assert_eq!(quoted & 1, 1);
+    }
+
+    /// The throwaway split can reorder the caller's node array; the restore
+    /// must put the array back *and* return each tensor's own sources, not the
+    /// sources that used to live at its index.
+    #[test]
+    fn measured_graph_restore_is_keyed_by_tensor_identity() {
+        fn tensor(
+            op: std::ffi::c_int,
+            src: [*mut std::ffi::c_void; ffi::GGML_MAX_SRC],
+        ) -> Box<ffi::GgmlTensorAllocPrefix> {
+            Box::new(ffi::GgmlTensorAllocPrefix {
+                type_: 0,
+                buffer: std::ptr::null_mut(),
+                ne: [1; 4],
+                nb: [4; 4],
+                op,
+                op_params: [0; ffi::GGML_MAX_OP_PARAMS_I32],
+                flags: 16,
+                src,
+                view_src: std::ptr::null_mut(),
+                view_offs: 0,
+                data: std::ptr::null_mut(),
+            })
+        }
+        let marker_a = 0x1000usize as *mut std::ffi::c_void;
+        let marker_b = 0x2000usize as *mut std::ffi::c_void;
+        let garbage = 0x3000usize as *mut std::ffi::c_void;
+        let mut first = tensor(
+            2,
+            [
+                marker_a,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ],
+        );
+        let mut second = tensor(
+            38,
+            [
+                marker_b,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ],
+        );
+        let first_ptr = (&mut *first) as *mut ffi::GgmlTensorAllocPrefix as ffi::GgmlTensorRaw;
+        let second_ptr = (&mut *second) as *mut ffi::GgmlTensorAllocPrefix as ffi::GgmlTensorRaw;
+        let original = vec![first_ptr, second_ptr];
+        let mut nodes = original.clone();
+        let mut prefix = ffi::GgmlCgraphPrefix {
+            size: 2,
+            n_nodes: 2,
+            n_leafs: 0,
+            nodes: nodes.as_mut_ptr(),
+            grads: std::ptr::null_mut(),
+            grad_accs: std::ptr::null_mut(),
+            leafs: std::ptr::null_mut(),
+        };
+        let saved = MeasuredGraphSave {
+            prefix: &mut prefix,
+            nodes_ptr: nodes.as_mut_ptr(),
+            n_nodes: 2,
+            nodes: original.clone(),
+            leafs_ptr: std::ptr::null_mut(),
+            n_leafs: 0,
+            leafs: Vec::new(),
+            srcs: vec![(first_ptr, first.src), (second_ptr, second.src)],
+        };
+        // Simulate the split: entries reordered and sources rewritten.
+        nodes[0] = second_ptr;
+        nodes[1] = first_ptr;
+        first.src[0] = garbage;
+        second.src[0] = garbage;
+        unsafe { restore_measured_graph(&saved) };
+        assert_eq!(nodes, original);
+        assert_eq!(first.src[0], marker_a);
+        assert_eq!(second.src[0], marker_b);
     }
 
     #[test]

@@ -113,12 +113,12 @@ const DOLPHIN_EXECUTION_CAPABILITIES: ExecutionCapabilities = ExecutionCapabilit
 /// (W < policy ceiling) and would always win the candidate walk, leaving the
 /// context buffer with no headroom exactly when it is needed; with 0
 /// offloaded tensors the Hybrid lane behaves the same as FullDevice anyway.
-/// CUDA declares the same Hybrid lane, so both 16 GB-class providers keep
-/// headroom for the context buffer. The mechanism is provider-generic (VRAM
-/// query, expert selection, host buffer and scheduler CPU fallback); Metal and
-/// Vulkan keep the all-device placement. Hardware evidence exists on HIP only
-/// so far, so the CUDA route still needs qualification on real hardware before
-/// any capability claim is made.
+/// CUDA and Vulkan declare the same Hybrid lane, so every 16 GB-class provider
+/// keeps headroom for the context buffer. The mechanism is provider-generic
+/// (VRAM query, expert selection, host buffer and scheduler CPU fallback);
+/// Metal keeps the all-device placement. Hardware evidence exists on HIP and
+/// CUDA; the Vulkan route is qualified separately from the HIP one because its
+/// per-buffer allocation limit and driver memory accounting differ.
 const NEMOTRON_TRANSCRIBE_EXECUTION_CAPABILITIES: ExecutionCapabilities =
     ExecutionCapabilities::new(true)
         .with_provider(
@@ -135,7 +135,7 @@ const NEMOTRON_TRANSCRIBE_EXECUTION_CAPABILITIES: ExecutionCapabilities =
         )
         .with_provider(
             ExecutionProvider::Vulkan,
-            AcceleratedPlacementCapabilities::FULL_DEVICE,
+            AcceleratedPlacementCapabilities::HYBRID,
         );
 
 const FIRERED_LLM_EXECUTION_CAPABILITIES: ExecutionCapabilities = CPU_AND_FULL_DEVICE_EXECUTION;
@@ -3689,7 +3689,12 @@ mod tests {
             ] {
                 let nemotron_hybrid = descriptor.identity.model_architecture
                     == NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID
-                    && matches!(provider, ExecutionProvider::Hip | ExecutionProvider::Cuda);
+                    && matches!(
+                        provider,
+                        ExecutionProvider::Hip
+                            | ExecutionProvider::Cuda
+                            | ExecutionProvider::Vulkan
+                    );
                 let hybrid_only = (descriptor.identity.model_architecture
                     == MOONSHINE_GGML_ARCHITECTURE_ID
                     && provider == ExecutionProvider::Vulkan)
@@ -3727,7 +3732,7 @@ mod tests {
     }
 
     #[test]
-    fn nemotron_declares_cuda_hybrid_by_default() {
+    fn nemotron_declares_gpu_hybrid_by_default() {
         use crate::device::execution_policy::ExecutionPlacement;
 
         assert!(
@@ -3740,18 +3745,22 @@ mod tests {
                 .supports(ExecutionProvider::Cuda, ExecutionPlacement::FullDevice,),
             "FullDevice would win the candidate walk and leave no context headroom"
         );
-        // HIP stays Hybrid-only; Metal and Vulkan keep the all-device lane.
-        assert!(
-            NEMOTRON_TRANSCRIBE_EXECUTION_CAPABILITIES
-                .supports(ExecutionProvider::Hip, ExecutionPlacement::Hybrid,)
-        );
+        // HIP and Vulkan are Hybrid-only; Metal keeps the all-device lane.
+        for provider in [ExecutionProvider::Hip, ExecutionProvider::Vulkan] {
+            assert!(
+                NEMOTRON_TRANSCRIBE_EXECUTION_CAPABILITIES
+                    .supports(provider, ExecutionPlacement::Hybrid,),
+                "{provider} must use the VRAM-derived Hybrid lane"
+            );
+            assert!(
+                !NEMOTRON_TRANSCRIBE_EXECUTION_CAPABILITIES
+                    .supports(provider, ExecutionPlacement::FullDevice,),
+                "FullDevice leaves no context headroom on {provider}"
+            );
+        }
         assert!(
             NEMOTRON_TRANSCRIBE_EXECUTION_CAPABILITIES
                 .supports(ExecutionProvider::Metal, ExecutionPlacement::FullDevice,)
-        );
-        assert!(
-            NEMOTRON_TRANSCRIBE_EXECUTION_CAPABILITIES
-                .supports(ExecutionProvider::Vulkan, ExecutionPlacement::FullDevice,)
         );
     }
 
