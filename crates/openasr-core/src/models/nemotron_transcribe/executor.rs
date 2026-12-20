@@ -1258,6 +1258,58 @@ fn is_voice_attribute_run(text: &str) -> bool {
 /// [`is_voice_attribute_run`]) from the head of a transcript. Only the
 /// comma-list head is examined, so an attribute word in mid-speech prose
 /// ("the childlike wonder of it all") is kept.
+/// Region-qualified English names a decode can echo at the head of a
+/// transcript. The echo is an annotation of the language it heard, not speech
+/// (measured on sakuracon: "American English I love sushi. ...").
+const LANGUAGE_ECHO_PREFIXES: &[&str] = &[
+    "american english",
+    "australian english",
+    "british english",
+    "canadian english",
+    "indian english",
+    "irish english",
+    "new zealand english",
+    "scottish english",
+    "south african english",
+];
+
+/// Case-insensitive ASCII prefix strip, returning the remainder.
+fn strip_ascii_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+/// Strip a leading language-name echo from `text`.
+///
+/// Conservative on purpose: only an exact known echo (a region-qualified
+/// English name, or the served prompt's own hint sentence, "The speech is in
+/// <language>.") followed by more text is removed. A lone leading language
+/// word is ordinary speech ("English is hard.") and stays.
+fn strip_leading_language_echo(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    for echo in LANGUAGE_ECHO_PREFIXES {
+        if let Some(rest) = strip_ascii_prefix_ci(trimmed, echo) {
+            let rest = rest
+                .trim_start_matches(['.', ',', ':', ';'])
+                .trim_start();
+            if !rest.is_empty() {
+                return rest;
+            }
+        }
+    }
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "the speech is in ") {
+        let token = rest.split_whitespace().next().unwrap_or("");
+        let after = rest[token.len()..]
+            .trim_start_matches(['.', ',', ':', ';'])
+            .trim_start();
+        if !token.is_empty() && !after.is_empty() {
+            return after;
+        }
+    }
+    text
+}
+
 fn strip_leading_voice_attributes(text: &str) -> &str {
     if !is_voice_attribute_run(text) {
         return text;
@@ -1400,7 +1452,7 @@ fn strip_scaffolding_markup(text: &str, preserve_speaker_tags: bool) -> String {
         let normalized = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
         strip_leading_voice_attributes(&normalized).to_string()
     };
-    strip_json_metadata_tail(&result).to_owned()
+    strip_json_metadata_tail(strip_leading_language_echo(&result)).to_owned()
 }
 
 impl NemotronTranscribeGgmlExecutor {
@@ -3249,6 +3301,31 @@ mod tests {
         // (`MM:SS.mm-MM:SS.mm`) never occur in speech.
         let clean = "Room 101 was 200-202 on the map.";
         assert_eq!(strip_scaffolding_markup(clean, false), clean);
+    }
+
+    #[test]
+    fn scaffolding_strip_removes_leading_language_echo() {
+        // sakuracon's decode opened with the language annotation, then speech.
+        assert_eq!(
+            strip_scaffolding_markup("American English I love sushi. I love Japan.", false),
+            "I love sushi. I love Japan."
+        );
+        // The served prompt's own hint sentence, echoed as text.
+        assert_eq!(
+            strip_scaffolding_markup("The speech is in Japanese. Sakura Con!", false),
+            "Sakura Con!"
+        );
+        // A lone leading language word is ordinary speech, not an echo.
+        let prose = "English is hard.";
+        assert_eq!(strip_scaffolding_markup(prose, false), prose);
+        // An echo with nothing after it is the whole transcript: keep it.
+        assert_eq!(
+            strip_scaffolding_markup("American English", false),
+            "American English"
+        );
+        // A language name inside speech is untouched.
+        let inside = "I study American English at school.";
+        assert_eq!(strip_scaffolding_markup(inside, false), inside);
     }
 
     #[test]
