@@ -1422,6 +1422,18 @@ pub(crate) fn refine_word_timestamps(
         }
         for k in 0..n {
             let start = words[first + k].start;
+            // The Viterbi path's own last frame is where the word was
+            // actually spoken; the anchor rules below may extend a word's
+            // window to the next anchor (next word's start / the diarization
+            // interval end). Only a cap-pinned placement is a stretch
+            // artifact -- the anchor lies beyond the family cap, so the stamp
+            // is the cap, not the audio -- and there the path's end is the
+            // honest bound. A word that seats under the cap keeps the anchor
+            // extension (the boundary margin truth windows expect): the
+            // Viterbi end is systematically earlier than a spoken word's full
+            // extent, and clamping every word to it cost InWin across the
+            // suite (P3 A/B: MEAN InWin 89% -> 85%, AbsEnd 0.594 -> 0.715).
+            let acoustic_end = words[first + k].end;
             let stop = if member[k] < 0 {
                 if k + 1 < n {
                     words[first + k + 1].start
@@ -1433,7 +1445,12 @@ pub(crate) fn refine_word_timestamps(
             } else {
                 intervals[member[k] as usize].1
             };
-            words[first + k].end = start.max(stop.min(start + limit));
+            let capped = stop.min(start + limit);
+            words[first + k].end = if capped >= start + limit - 1e-6 {
+                start.max(capped.min(acoustic_end))
+            } else {
+                start.max(capped)
+            };
         }
         stats.words += n as i32;
         first = last;
@@ -1918,6 +1935,77 @@ mod tests {
         assert_eq!(res.failed_streams[0].tag, 0);
         assert_eq!(res.failed_streams[0].reason, "no_legal_path_in_anchor_band");
         assert_eq!(res.failed_streams[0].words, vec![0]);
+    }
+
+    #[test]
+    fn refinement_keeps_the_acoustic_end_as_an_upper_bound() {
+        let mut words = vec![
+            WordRow {
+                word: 0,
+                tag: 0,
+                start: 0.0,
+                end: 0.2,
+                start_frame: 0,
+                end_frame: 5,
+                column: 0,
+                speaker_confidence: 1.0,
+                confidence: Some(0.9),
+            },
+            WordRow {
+                word: 1,
+                tag: 0,
+                start: 1.0,
+                end: 2.0,
+                start_frame: 25,
+                end_frame: 50,
+                column: 0,
+                speaker_confidence: 1.0,
+                confidence: Some(0.9),
+            },
+        ];
+        let mapping = [(0, 0)];
+        let diarization = [Segment {
+            speaker: 0,
+            start: 0.0,
+            end: 2.0,
+        }];
+        let stats = refine_word_timestamps(&mut words, &mapping, &diarization, 0.04, 24).unwrap();
+        assert_eq!(stats.words, 2);
+        // The first word's path ended at 0.2 s: the next word's 1.0 s start
+        // must not stretch it to the 0.96 s cap.
+        assert!((words[0].end - 0.2).abs() < 1e-9, "end {}", words[0].end);
+        // The second word's path ran past the cap, so the cap still binds.
+        assert!((words[1].end - 1.96).abs() < 1e-9, "end {}", words[1].end);
+
+        // A word that seats under the cap keeps the anchor extension even
+        // when its path ended earlier: only a cap-pinned placement is a
+        // stretch artifact.
+        let mut tight = vec![
+            WordRow {
+                word: 0,
+                tag: 0,
+                start: 0.0,
+                end: 0.3,
+                start_frame: 0,
+                end_frame: 7,
+                column: 0,
+                speaker_confidence: 1.0,
+                confidence: Some(0.9),
+            },
+            WordRow {
+                word: 1,
+                tag: 0,
+                start: 0.5,
+                end: 0.9,
+                start_frame: 12,
+                end_frame: 22,
+                column: 0,
+                speaker_confidence: 1.0,
+                confidence: Some(0.9),
+            },
+        ];
+        refine_word_timestamps(&mut tight, &mapping, &diarization, 0.04, 24).unwrap();
+        assert!((tight[0].end - 0.5).abs() < 1e-9, "end {}", tight[0].end);
     }
 
     #[test]
