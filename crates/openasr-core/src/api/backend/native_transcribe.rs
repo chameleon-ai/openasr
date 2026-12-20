@@ -3947,7 +3947,95 @@ fn run_native_transcription_impl(
                     if !is_recovery_tail && carry_text_has_meaningful_word(&transcription.text) {
                         prev_slice_tail_words = tail_normalized_words(&transcription.segments);
                     }
+                    // A clean decode can silently skip the head of its window
+                    // (see `head_refill_slice`): the next window starts at
+                    // this one's end, so decode the skipped head as its own
+                    // slice here, before the parent, and let the parent's
+                    // claimed content start move to its first placed word.
+                    // The refill is pushed only when its own decode covers the
+                    // head; otherwise the parent is left exactly as decoded.
+                    let mut head_refill_commit_start: Option<usize> = None;
+                    if !decode_truncated
+                        && selected_family.model_architecture
+                            == crate::arch::NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID
+                        && speaker_plan != SpeakerPlan::InDecoder
+                        && let Some(spans) = vad_speech_spans
+                        && let Some(first_word_start) = first_word_start_sample(
+                            &slice,
+                            &transcription,
+                            plan.sample_rate_hz,
+                        )
+                        && let Some(head) = head_refill_slice(
+                            &slice,
+                            first_word_start,
+                            plan.sample_rate_hz,
+                            spans,
+                            plan.slices.len(),
+                            plan.slices.len() + recovery_tails_spawned,
+                        )
+                    {
+                        let chunk = plan_audio.slice(head.start_sample..head.end_sample);
+                        let (head_result, _) = run_dispatch_once_with_progress_and_policy(
+                            dispatch,
+                            execution_services,
+                            verified_pack.as_ref(),
+                            &selected_family,
+                            chunk,
+                            request_options.clone(),
+                            &execution_plan,
+                            auto_gpu_policy,
+                            &execution_context,
+                            &decode_progress,
+                            0, // Parent already paid for these samples.
+                            &format!("index={slice_index}.head"),
+                        )?;
+                        let head_transcription = head_result.into_transcription();
+                        let rate_f32 = plan.sample_rate_hz as f32;
+                        let head_skipped_seconds =
+                            (first_word_start - head.start_sample) as f32 / rate_f32;
+                        // Only a decode that actually retiles the skipped head
+                        // is recovered speech; a loop-shaped or sparse one is
+                        // the model answering the audio with filler (measured:
+                        // "Sorry." x8 on ploomet, a lone "O" on mikan). A
+                        // sparse-but-real fill stays: oregon's head is
+                        // *singing* in truth, and "Da da da" covers half of it.
+                        let head_covered_seconds = word_window_union_seconds(
+                            &head_transcription.segments,
+                            0,
+                            first_word_start - head.start_sample,
+                            plan.sample_rate_hz,
+                        );
+                        if let Some(head_word_end) =
+                            last_word_end_sample(&head, &head_transcription, plan.sample_rate_hz)
+                            && head_word_end > head.start_sample
+                            && !refill_is_loop_shaped(&head_transcription.segments)
+                            && head_covered_seconds >= 1.0
+                            && head_covered_seconds >= 0.5 * head_skipped_seconds
+                        {
+                            recovery_tails_spawned += 1;
+                            head_refill_commit_start = Some(head.content_end_sample);
+                            let rate = plan.sample_rate_hz as f64;
+                            eprintln!(
+                                "openasr_native_transcribe stage=longform event=head_refill_spawned index={slice_index} parent=[{:.2}..{:.2}]s head=[{:.2}..{:.2}]s words_end={:.2}s covered={head_covered_seconds:.2}s skipped={head_skipped_seconds:.2}s",
+                                slice.start_sample as f64 / rate,
+                                slice.end_sample as f64 / rate,
+                                head.start_sample as f64 / rate,
+                                head.end_sample as f64 / rate,
+                                head_word_end as f64 / rate,
+                            );
+                            assembler.push_slice_result(SliceTranscript {
+                                slice: head,
+                                text: head_transcription.text,
+                                segments: head_transcription.segments,
+                                time_domain: SegmentTimeDomain::RelativeToSliceInput,
+                            });
+                        }
+                    }
                     let mut transcript_slice = slice;
+                    if let Some(head_start) = head_refill_commit_start {
+                        transcript_slice.content_start_sample =
+                            transcript_slice.content_start_sample.max(head_start);
+                    }
                     // A slice whose words stop mid-window -- a guard or budget
                     // cut, or a mid-span clean stop with a refill behind it --
                     // describes its audio only up to its last placed word.
@@ -4519,6 +4607,28 @@ fn last_word_end_sample(
     Some((end.round() as usize).min(slice.end_sample))
 }
 
+/// The sample (in the slice's audio buffer) at which a decode's first placed
+/// word starts: the minimum word start across all segments. `None` when the
+/// family emitted no words -- a decode without intra-decode timestamps cannot
+/// measure where its coverage began.
+fn first_word_start_sample(
+    slice: &AudioSlice,
+    transcription: &Transcription,
+    sample_rate_hz: u32,
+) -> Option<usize> {
+    let start_seconds = transcription
+        .segments
+        .iter()
+        .flat_map(|segment| segment.words.iter())
+        .map(|word| word.start)
+        .fold(f32::INFINITY, f32::min);
+    if !start_seconds.is_finite() || start_seconds <= 0.0 {
+        return None;
+    }
+    let start = slice.start_sample as f64 + f64::from(start_seconds) * f64::from(sample_rate_hz);
+    Some((start.round() as usize).min(slice.end_sample))
+}
+
 /// The sample (in the slice's audio buffer) to which a cut decode's transcript
 /// still describes the audio: its last placed word's end, for a cut that has
 /// word timestamps. `None` when there is no cut the tail rescue can act on --
@@ -4710,6 +4820,118 @@ const MIDSPAN_REFILL_LOOP_MIN_PAIR_SHARE: f32 = 0.5;
 /// frames early by placement jitter; a re-stamped copy of that word slides
 /// well into the refill's overlap, clearly before the line.
 const MIDSPAN_REFILL_REREAD_ONSET_JITTER_SECONDS: f32 = 0.05;
+
+/// Minimum head a clean decode must have skipped before a head refill is
+/// worth a decoder pass. Shorter skips are within the planner's overlap and
+/// the ordinary seam trim.
+const HEAD_REFILL_MIN_SKIPPED_SECONDS: f32 = 4.0;
+
+/// Minimum VAD-attested speech inside the skipped head before it is treated
+/// as lost speech rather than a quiet lead-in. A head the VAD does not attest
+/// is silence or a bed, and re-decoding it buys hallucinated text.
+const HEAD_REFILL_MIN_ATTESTED_SECONDS: f32 = 0.5;
+
+/// The head slice a clean late-start decode turns into a refill re-decode, or
+/// `None` when there is nothing to recover.
+///
+/// A clean decode can place its first word far into its window: the decoder
+/// attends to a later region and emits nothing for the opening seconds (bibi's
+/// [116,146) slice began at "Wait," 10.69 s in). The next planned window starts
+/// at this window's end, so the skipped head is decoded by nobody. The refill
+/// re-runs exactly that head as its own slice -- a fresh encode, which is what
+/// makes it work where re-decoding the parent's head rows does not: the
+/// 30 s encode is what suppressed them -- and the caller pushes it before the
+/// parent, whose claimed content start then moves to the first placed word.
+///
+/// Only the VAD-attested shape spawns: a head the VAD does not cover is a
+/// quiet lead-in, not lost speech. `planned_slice_count` refuses a refill of a
+/// refill (a recovery slice's index is past the planner's range), same origin
+/// rule as [`midspan_refill_slice`].
+fn head_refill_slice(
+    parent: &AudioSlice,
+    first_word_start_sample: usize,
+    sample_rate_hz: u32,
+    spans: &[LongFormVadSlice],
+    planned_slice_count: usize,
+    index: usize,
+) -> Option<AudioSlice> {
+    if parent.index >= planned_slice_count {
+        return None;
+    }
+    let head_start = parent.content_start_sample;
+    if first_word_start_sample <= head_start {
+        return None;
+    }
+    let rate = f64::from(sample_rate_hz);
+    let skipped = first_word_start_sample - head_start;
+    if (skipped as f64) < f64::from(HEAD_REFILL_MIN_SKIPPED_SECONDS) * rate {
+        return None;
+    }
+    let attested = spans
+        .iter()
+        .map(|span| {
+            span.end_sample
+                .min(first_word_start_sample)
+                .saturating_sub(span.start_sample.max(head_start))
+        })
+        .max()
+        .unwrap_or(0);
+    if (attested as f64) < f64::from(HEAD_REFILL_MIN_ATTESTED_SECONDS) * rate {
+        return None;
+    }
+    Some(AudioSlice {
+        index,
+        kind: AudioSliceKind::Fixed,
+        start_sample: head_start,
+        end_sample: first_word_start_sample,
+        content_start_sample: head_start,
+        content_end_sample: first_word_start_sample,
+    })
+}
+
+/// Union length, in seconds, of the word windows inside `[from_sample,
+/// to_sample]` (relative to the slice input). A head refill must actually
+/// retile the skipped audio to count as recovered speech: a decode that drops
+/// a filler word or two at the very end of the head covers almost none of it,
+/// and adopting that would only add hallucinated text in front of the parent.
+fn word_window_union_seconds(
+    segments: &[Segment],
+    from_sample: usize,
+    to_sample: usize,
+    sample_rate_hz: u32,
+) -> f32 {
+    let rate = f64::from(sample_rate_hz);
+    let mut spans: Vec<(f64, f64)> = segments
+        .iter()
+        .flat_map(|segment| segment.words.iter())
+        .map(|word| {
+            (
+                (f64::from(word.start) * rate).max(from_sample as f64),
+                (f64::from(word.end) * rate).min(to_sample as f64),
+            )
+        })
+        .filter(|(start, end)| end > start)
+        .collect();
+    spans.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let mut covered = 0.0f64;
+    let mut current: Option<(f64, f64)> = None;
+    for (start, end) in spans {
+        match current {
+            Some((cur_start, cur_end)) if start <= cur_end => {
+                current = Some((cur_start, cur_end.max(end)));
+            }
+            Some((cur_start, cur_end)) => {
+                covered += cur_end - cur_start;
+                current = Some((start, end));
+            }
+            None => current = Some((start, end)),
+        }
+    }
+    if let Some((start, end)) = current {
+        covered += end - start;
+    }
+    (covered / rate) as f32
+}
 
 /// The follow-up slice a mid-span clean stop turns into a refill re-decode,
 /// or `None` when there is nothing to recover.
@@ -7201,8 +7423,9 @@ mod vad_slice_gate_tests {
 #[cfg(test)]
 mod guard_tail_tests {
     use super::{
-        AbandonedTail, guard_cut_content_end_sample, guard_cut_tail_slice, last_word_end_sample,
-        midspan_refill_abandoned_end, midspan_refill_slice,
+        AbandonedTail, guard_cut_content_end_sample, guard_cut_tail_slice, head_refill_slice,
+        last_word_end_sample, midspan_refill_abandoned_end, midspan_refill_slice,
+        word_window_union_seconds,
     };
     use crate::api::backend::{
         DecodeTruncation, DecodeTruncationReason, Segment, Transcription, WordTimestamp,
@@ -7600,6 +7823,107 @@ mod guard_tail_tests {
         assert!(
             midspan_refill_slice(&parent, span_end, word_end, RATE, 4, 4, false, None).is_none(),
             "a leftover below the minimum uncovered span is jitter, not abandonment"
+        );
+    }
+
+    fn words_at(spans: &[(f32, f32)]) -> Transcription {
+        Transcription {
+            segments: vec![Segment {
+                start: spans.first().map(|span| span.0).unwrap_or(0.0),
+                end: spans.last().map(|span| span.1).unwrap_or(0.0),
+                text: String::new(),
+                speaker: None,
+                speaker_label: None,
+                speaker_person_id: None,
+                speaker_snapshot_label: None,
+                words: spans
+                    .iter()
+                    .map(|&(start, end)| WordTimestamp {
+                        word: "w".to_string(),
+                        start,
+                        end,
+                        confidence: None,
+                    })
+                    .collect(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn head_refill_spawns_on_attested_skipped_head() {
+        // bibi's [116,146) slice: first word at 126.69 s, VAD speech from
+        // 117.5 s. The refill is the skipped head, claimed up to that word.
+        let parent = slice(116.0, 146.0);
+        let first_word_start = (126.69 * RATE as f32) as usize;
+        let head = head_refill_slice(
+            &parent,
+            first_word_start,
+            RATE,
+            &[vad_slice(117.5, 126.0)],
+            6,
+            6,
+        )
+        .expect("a VAD-attested skipped head must spawn a refill");
+        assert_eq!(head.start_sample, (116.0 * RATE as f32) as usize);
+        assert_eq!(head.end_sample, first_word_start);
+        assert_eq!(head.content_start_sample, head.start_sample);
+        assert_eq!(head.content_end_sample, head.end_sample);
+        assert_eq!(head.index, 6);
+        assert!(matches!(head.kind, AudioSliceKind::Fixed));
+    }
+
+    #[test]
+    fn head_refill_refuses_unattested_or_short_head() {
+        let parent = slice(116.0, 146.0);
+        let late = (126.69 * RATE as f32) as usize;
+        assert!(
+            head_refill_slice(&parent, late, RATE, &[], 6, 6).is_none(),
+            "no VAD attestation is a quiet lead-in, not lost speech"
+        );
+        assert!(
+            head_refill_slice(&parent, late, RATE, &[vad_slice(117.5, 117.7)], 6, 6).is_none(),
+            "a VAD blip is below the attestation floor"
+        );
+        let early = (118.0 * RATE as f32) as usize;
+        assert!(
+            head_refill_slice(&parent, early, RATE, &[vad_slice(116.0, 118.0)], 6, 6).is_none(),
+            "a skip inside the ordinary overlap is not worth a pass"
+        );
+    }
+
+    #[test]
+    fn head_refill_of_a_refill_is_refused() {
+        // A recovery slice (index past the planner's range) must not chain.
+        let parent = slice(116.0, 146.0);
+        assert!(
+            head_refill_slice(
+                &parent,
+                (126.69 * RATE as f32) as usize,
+                RATE,
+                &[vad_slice(117.5, 126.0)],
+                3,
+                3,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn word_window_union_measures_covered_seconds() {
+        // Overlapping words count once; a separate word adds its own span.
+        let words = words_at(&[(0.0, 1.0), (0.5, 1.5), (3.0, 4.0)]);
+        let all = word_window_union_seconds(&words.segments, 0, (5.0 * RATE as f32) as usize, RATE);
+        assert!((all - 2.5).abs() < 1e-3, "union of 0-1.5 and 3-4 s, got {all}");
+        let clipped = word_window_union_seconds(
+            &words.segments,
+            (0.75 * RATE as f32) as usize,
+            (3.5 * RATE as f32) as usize,
+            RATE,
+        );
+        assert!(
+            (clipped - 1.25).abs() < 1e-3,
+            "clipped union is 0.75-1.5 plus 3.0-3.5 s, got {clipped}"
         );
     }
 

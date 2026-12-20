@@ -95,16 +95,17 @@ fn stable_kv_span(required_span: usize) -> usize {
 }
 
 /// Recovery ladder for a temperature-0 decode cut short by the repeat guard
-/// or stripped to empty. One rung at 0.4 is the default: it is the only
-/// configuration that recovered real speech on both bonnie and mikan without
-/// the GPU faults seen with wider ladders (a `[0.4,0.4,0.4]` stress run
-/// recovered the dropped phrase zero times, so more rungs are not a
-/// reliability fix -- the music/noise fallback prompt, not a wider ladder,
-/// carries the recoveries a rung collapses into a loop). Override with a
-/// comma-separated list in `OPENASR_NEMOTRON_TEMPERATURE_LADDER`, or set it
-/// to `0`/`off` to disable. Nemotron decoder rounds cost far more than
-/// whisper's.
-const NEMOTRON_DEFAULT_TEMPERATURE_LADDER: [f32; 1] = [0.4];
+/// or stripped to empty. Two rungs: 0.4 recovered real speech on both bonnie
+/// and mikan without the GPU faults seen with wider ladders, and 0.7 is the
+/// escape for a loop the 0.4 rung re-enters (bibi's [58,88) slice: 0.4 tripped
+/// the guard again, 0.7 decoded the full 75-word slice and won on CTC
+/// evidence, stable across repeats). A repeated-temperature stress run
+/// (`[0.4,0.4,0.4]`) recovered nothing, so the value of the second rung is the
+/// different temperature, not the extra attempt; a rung that merely re-loops
+/// is skipped and costs only its decode. Override with a comma-separated list
+/// in `OPENASR_NEMOTRON_TEMPERATURE_LADDER`, or set it to `0`/`off` to
+/// disable. Nemotron decoder rounds cost far more than whisper's.
+const NEMOTRON_DEFAULT_TEMPERATURE_LADDER: [f32; 2] = [0.4, 0.7];
 const NEMOTRON_LADDER_BASE_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 /// Any recovery round (ladder or fallback prompt) must clear this mean
 /// per-frame CTC score before its text is trusted. Scores below it are
