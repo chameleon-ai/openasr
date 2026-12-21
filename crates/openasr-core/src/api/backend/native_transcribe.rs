@@ -5414,6 +5414,16 @@ const DEGENERATE_RUN_ECHO_MIN_MATCH_UNITS: usize = 2;
 /// and that token is echo too. The bound keeps a mid-segment run from ever
 /// eating more than a couple of words past its own tail.
 const DEGENERATE_RUN_TAIL_ABSORB_WORDS: usize = 2;
+/// Advancing repeat runs: consecutive copies of one normalized unit that tile
+/// forward in time instead of piling on one instant, so the geometry rules
+/// above never see them. A decode loop that repeats one token has no phrase
+/// evidence and no confidence: lobster-uvr emitted 40x `You.` (mean confidence
+/// 0.05, widths 0.006-0.958 s) over 23 s of lost song. Eight copies is past any
+/// fluent stutter and below the suite's genuine sung hooks; the confidence
+/// floor keeps a real repeated hook (bibi's `yeah,` at 0.91) untouched, and a
+/// run with any unknown score abstains.
+const DEGENERATE_ADVANCING_REPEAT_MIN_WORDS: usize = 8;
+const DEGENERATE_ADVANCING_REPEAT_MAX_MEAN_CONFIDENCE: f32 = 0.30;
 
 /// A geometric candidate is dropped only on a second signal. Runs of at
 /// least [`DEGENERATE_RUN_LONG_MIN_WORDS`] words keep the historical
@@ -5476,6 +5486,11 @@ fn find_collapsed_word_runs(
         }
         i = j;
     }
+    // The advancing shape the geometric scan cannot see (see
+    // DEGENERATE_ADVANCING_REPEAT_MIN_WORDS). Sorted with the pile runs so the
+    // merge below handles overlaps between the two shapes.
+    runs.extend(advancing_repeat_runs(words));
+    runs.sort_by_key(|run| run.0);
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for run in runs {
         match merged.last_mut() {
@@ -5486,6 +5501,44 @@ fn find_collapsed_word_runs(
         }
     }
     merged
+}
+
+/// Runs of one normalized unit repeated back to back with advancing windows
+/// and no model confidence (see [`DEGENERATE_ADVANCING_REPEAT_MIN_WORDS`]).
+/// Returns the run past its first copy: the first placement is the one the
+/// model made before the loop took over, the same occurrence the decode-side
+/// guard keeps.
+fn advancing_repeat_runs(words: &[WordTimestamp]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < words.len() {
+        let units = crate::longform::normalize_words(&words[i].word);
+        if units.len() != 1 {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < words.len() && crate::longform::normalize_words(&words[j].word) == units {
+            j += 1;
+        }
+        if j - i >= DEGENERATE_ADVANCING_REPEAT_MIN_WORDS {
+            let mut sum = 0.0f32;
+            let mut known = 0usize;
+            for word in &words[i..j] {
+                if let Some(confidence) = word.confidence {
+                    sum += confidence;
+                    known += 1;
+                }
+            }
+            if known == j - i
+                && sum / ((j - i) as f32) < DEGENERATE_ADVANCING_REPEAT_MAX_MEAN_CONFIDENCE
+            {
+                runs.push((i + 1, j));
+            }
+        }
+        i = j;
+    }
+    runs
 }
 
 /// Second-signal verdict for one geometric pile candidate (`core` holds the
@@ -15182,6 +15235,43 @@ mod tests {
                 words[2].word
             );
         }
+    }
+
+    #[test]
+    fn collapsed_run_drop_cuts_low_confidence_advancing_repeat() {
+        // lobster-uvr shape: 40 advancing `You.` copies (widths up to 0.958 s,
+        // so not a geometric pile) at mean confidence 0.05. The first copy is
+        // kept, the loop is dropped.
+        let words: Vec<WordTimestamp> = (0..40)
+            .map(|index| {
+                let start = 10.0 + index as f32 * 0.55;
+                word_at_conf("You.", start, start + 0.4, 0.05)
+            })
+            .collect();
+        assert_eq!(find_collapsed_word_runs(&words, &[], false), vec![(1, 40)]);
+
+        // A genuine repeated hook carries real confidence: kept.
+        let confident: Vec<WordTimestamp> = (0..40)
+            .map(|index| {
+                let start = 10.0 + index as f32 * 0.55;
+                word_at_conf("Yeah,", start, start + 0.4, 0.9)
+            })
+            .collect();
+        assert!(find_collapsed_word_runs(&confident, &[], false).is_empty());
+
+        // One unknown score makes the confidence signal abstain.
+        let mut unknown = words.clone();
+        unknown[7].confidence = None;
+        assert!(find_collapsed_word_runs(&unknown, &[], false).is_empty());
+
+        // Below the length floor a short stutter is left to the pile rules.
+        let short: Vec<WordTimestamp> = (0..7)
+            .map(|index| {
+                let start = 10.0 + index as f32 * 0.55;
+                word_at_conf("You.", start, start + 0.4, 0.05)
+            })
+            .collect();
+        assert!(find_collapsed_word_runs(&short, &[], false).is_empty());
     }
 
     #[test]
