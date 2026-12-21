@@ -1462,6 +1462,15 @@ pub(crate) fn refine_word_timestamps(
 // align_record / public result
 // ---------------------------------------------------------------------------
 
+/// Speaker-logprob prior weight for CTC word-timestamp alignment. The prior
+/// exists to separate concurrent speaker streams; a single stream has nothing
+/// to separate, and its absolute activity level is not a reliable timing cue
+/// (coming: the Sortformer column fades mid-clip while the singing continues,
+/// which dragged the whole transcript into the first ~9 s).
+pub(crate) fn timestamp_prior_weight(streams: usize) -> f32 {
+    if streams > 1 { 1.0 } else { 0.0 }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AlignmentConfig {
     pub(crate) speaker_activity_threshold: f32,
@@ -1835,6 +1844,12 @@ mod tests {
         assert_eq!(minimum_frames(&[0, 1, 0, 1, 0]), 3);
         assert_eq!(round_decimals(1.2346, 3), 1.235);
         assert_eq!(round_decimals(1.2344, 3), 1.234);
+    }
+
+    #[test]
+    fn timestamp_prior_only_applies_with_multiple_streams() {
+        assert_eq!(timestamp_prior_weight(1), 0.0);
+        assert_eq!(timestamp_prior_weight(2), 1.0);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use thiserror::Error;
 
 use super::ctc_align::{
     AlignmentConfig, AlignmentInputs, align_record, alignment_targets, clean_sot_transcript,
-    public_words,
+    public_words, timestamp_prior_weight,
 };
 use super::ctc_head::{
     CTC_BLANK_ID, CTC_D_MODEL, CTC_UPSAMPLING, CTC_VOCAB_SIZE, CtcHeadRuntime, bf16_round,
@@ -741,6 +741,7 @@ fn nemotron_transcript_words(
     let emissions: Vec<f32> = logits.iter().map(|&v| bf16_round(v)).collect();
     let config = AlignmentConfig {
         max_word_frames: 12 * CTC_UPSAMPLING,
+        speaker_logprob_weight: timestamp_prior_weight(targets.streams.len()),
         ..Default::default()
     };
     // Windowed geometry: `states`/`activity10` may be a sub-range of the
@@ -2989,6 +2990,7 @@ impl NemotronTranscribeGgmlExecutor {
                     let emissions: Vec<f32> = logits.iter().map(|&v| bf16_round(v)).collect();
                     let config = AlignmentConfig {
                         max_word_frames: 12 * CTC_UPSAMPLING,
+                        speaker_logprob_weight: timestamp_prior_weight(targets.streams.len()),
                         ..Default::default()
                     };
                     let inputs = AlignmentInputs {
