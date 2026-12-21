@@ -252,6 +252,7 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ("diarize/nemotron/mod.rs", "try_reserve_invocation"),
     ("diarize/nemotron/policy.rs", "try_reserve_invocation"),
     ("diarize/nemotron/policy.rs", "try_allocate_transaction"),
+    ("diarize/nemotron/streaming.rs", "try_reserve_invocation"),
     (
         "diarize/segment/diarizen/runtime.rs",
         "try_allocate_transaction",
@@ -286,6 +287,10 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ("models/mimo_asr/executor.rs", "try_allocate_transaction"),
     (
         "models/moss_transcribe_diarize/executor.rs",
+        "try_allocate_transaction",
+    ),
+    (
+        "models/nemotron_streaming/executor.rs",
         "try_allocate_transaction",
     ),
     (
@@ -529,6 +534,10 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
             "models/nemotron_transcribe/executor.rs",
             "NemotronTranscribeUnifiedRuntimePool",
         ),
+        (
+            "models/nemotron_streaming/executor.rs",
+            "NemotronStreamingRuntimePool",
+        ),
         ("models/parakeet_ctc/executor.rs", "ParakeetCtcRuntimePool"),
         ("models/parakeet_tdt/executor.rs", "ParakeetTdtRuntimePool"),
         (
@@ -710,7 +719,7 @@ fn resident_footprint_inventory_is_complete() {
     let descriptors = registry.descriptors();
     assert_eq!(
         descriptors.len(),
-        18,
+        19,
         "the live ASR inventory must have one resident footprint row per architecture"
     );
 

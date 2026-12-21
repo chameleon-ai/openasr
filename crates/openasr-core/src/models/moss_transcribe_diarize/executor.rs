@@ -587,6 +587,7 @@ mod moss_td_chunk_frame_math_tests {
             integral_seconds,
             target_seconds,
             max_seconds,
+            ..
         } = crate::arch::longform_slice_shape_for_model_architecture(
             crate::arch::MOSS_TD_GGML_ARCHITECTURE_ID,
         )

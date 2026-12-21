@@ -3552,6 +3552,7 @@ mod tests {
                 chunk_count: 3,
                 skipped_silent_chunks: 0,
                 duplicate_merge_count: 0,
+                audio_duration_ms: None,
                 provenance: vec![
                     "core.native.decode.truncated:slices=1@12.50s:budget-exhausted:input=[10s,30s);\
                      2@4.00s:degenerate-repeat-guard:input=[30s,50s);\

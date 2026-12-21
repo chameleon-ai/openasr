@@ -1508,6 +1508,7 @@ mod truncated_header_tests {
                 chunk_count: count,
                 skipped_silent_chunks: 0,
                 duplicate_merge_count: 0,
+                audio_duration_ms: None,
                 provenance: vec![format!(
                     "core.native.decode.truncated:slices={}",
                     (0..count)

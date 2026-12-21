@@ -2989,17 +2989,12 @@ fn run_native_transcription_impl(
     drop(external_diarizer);
     drop(speaker_runtime);
     let dispatch = execution_services.offline_dispatch();
-    let cohere_v2_default_file = uses_cohere_v2_default_file_policy(
-        &request,
-        speaker_plan,
-        selected_family.model_architecture,
-    );
-    let longform_resolution = if cohere_v2_default_file {
+    let file_policy =
+        default_file_policy(&request, speaker_plan, selected_family.model_architecture);
+    let longform_resolution = if let Some(policy) = file_policy {
         NativeLongformPolicyResolution {
-            options: crate::models::cohere_v2::longform::default_file_longform_options(
-                prepared_audio.len(),
-            ),
-            provenance: vec!["core.native.longform.policy:cohere-v2-official-file".to_owned()],
+            options: (policy.options)(prepared_audio.len()),
+            provenance: vec![policy.provenance.to_owned()],
         }
     } else {
         resolve_native_longform_policy(
@@ -3135,14 +3130,11 @@ fn run_native_transcription_impl(
     // short recording used to come back silently cut with a success status.
     let mut truncated_decodes: Vec<TruncatedDecode> = Vec::new();
     if run_longform {
-        let (mut plan, vad_engine_label) = if cohere_v2_default_file {
-            let plan = crate::models::cohere_v2::longform::plan_default_file_slices(
-                &prepared_audio,
-                &|| execution_context.is_canceled(),
-            )
-            .map_err(|error| {
-                longform_planning_error_to_backend(LongFormSlicePlanningError::Planning(error))
-            })?;
+        let (mut plan, vad_engine_label) = if let Some(policy) = file_policy {
+            let plan = (policy.plan)(&prepared_audio, &|| execution_context.is_canceled())
+                .map_err(|error| {
+                    longform_planning_error_to_backend(LongFormSlicePlanningError::Planning(error))
+                })?;
             (plan, None)
         } else {
             let vad_execution_plan = resolve_longform_vad_execution_plan(
@@ -3956,15 +3948,19 @@ fn run_native_transcription_impl(
                     // head; otherwise the parent is left exactly as decoded.
                     let mut head_refill_commit_start: Option<usize> = None;
                     if !decode_truncated
-                        && selected_family.model_architecture
-                            == crate::arch::NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID
+                        && matches!(
+                            crate::arch::longform_slice_shape_for_model_architecture(
+                                selected_family.model_architecture
+                            ),
+                            crate::arch::OpenAsrLongformSliceShape::ScopedSlices {
+                                head_refill: true,
+                                ..
+                            }
+                        )
                         && speaker_plan != SpeakerPlan::InDecoder
                         && let Some(spans) = vad_speech_spans
-                        && let Some(first_word_start) = first_word_start_sample(
-                            &slice,
-                            &transcription,
-                            plan.sample_rate_hz,
-                        )
+                        && let Some(first_word_start) =
+                            first_word_start_sample(&slice, &transcription, plan.sample_rate_hz)
                         && let Some(head) = head_refill_slice(
                             &slice,
                             first_word_start,
@@ -5838,8 +5834,7 @@ fn prepare_native_transcription(
     // short (VAD-gated head/tail, truncated slices).
     let longform_metadata = longform_metadata.map(|mut metadata| {
         if audio_duration_seconds.is_finite() && audio_duration_seconds > 0.0 {
-            metadata.audio_duration_ms =
-                Some((audio_duration_seconds * 1000.0).round() as u64);
+            metadata.audio_duration_ms = Some((audio_duration_seconds * 1000.0).round() as u64);
         }
         metadata
     });
@@ -6338,18 +6333,24 @@ fn resolve_longform_vad_provider(
     Ok((Box::new(provider), label))
 }
 
-fn uses_cohere_v2_default_file_policy(
+fn default_file_policy(
     request: &TranscriptionRequest,
     speaker_plan: SpeakerPlan,
     model_architecture: &str,
-) -> bool {
-    model_architecture == crate::arch::COHERE_V2_GGML_ARCHITECTURE_ID
-        && request.longform.is_none()
-        && speaker_plan == SpeakerPlan::Off
-        && matches!(
+) -> Option<crate::arch::DefaultFilePolicy> {
+    if request.longform.is_some()
+        || speaker_plan != SpeakerPlan::Off
+        || !matches!(
             request.source,
             crate::RequestSource::CliTranscribe | crate::RequestSource::ServerTranscribe
         )
+    {
+        return None;
+    }
+    crate::arch::OpenAsrArchitectureRegistry::with_builtins()
+        .find_by_model_architecture(model_architecture)?
+        .execution_contract
+        .default_file_policy
 }
 
 fn resolve_native_longform_policy(
@@ -6393,7 +6394,7 @@ fn resolve_native_longform_policy_for_backend_with_pack(
     requested: Option<&crate::LongFormOptions>,
     audio_duration_seconds: f32,
     model_architecture: &str,
-    _backend: GgmlCpuGraphBackend,
+    backend: GgmlCpuGraphBackend,
     tensor_index: Option<&crate::ggml_runtime::GgufTensorIndex>,
 ) -> NativeLongformPolicyResolution {
     let mut options = if let Some(options) = requested {
@@ -6411,14 +6412,16 @@ fn resolve_native_longform_policy_for_backend_with_pack(
     // at runtime, not from the descriptor's static hard ceiling. The descriptor
     // facet remains the model's maximum; the derived value narrows it to what
     // the actual device/host can admit, so 10/12/16 GB cards all stay on GPU.
-    let runtime_slice_cap =
-        if model_architecture == crate::arch::NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID {
-            tensor_index.and_then(|index| {
-                crate::models::nemotron_transcribe::slice::runtime_slice_seconds(_backend, index)
-            })
-        } else {
-            None
+    let runtime_slice_cap = tensor_index.and_then(|index| {
+        let crate::arch::OpenAsrLongformSliceShape::ScopedSlices {
+            runtime_slice_cap: Some(runtime_slice_cap),
+            ..
+        } = crate::arch::longform_slice_shape_for_model_architecture(model_architecture)
+        else {
+            return None;
         };
+        (runtime_slice_cap.0)(backend, index)
+    });
     if !matches!(options.mode, LongFormMode::Off)
         && scoped_slice_recording_fits_one_decode(
             model_architecture,
@@ -6544,6 +6547,7 @@ fn apply_scoped_slice_longform_window_policy(
     let crate::arch::OpenAsrLongformSliceShape::ScopedSlices {
         target_seconds,
         max_seconds,
+        energy_vad_decode_gate,
         ..
     } = crate::arch::longform_slice_shape_for_model_architecture(model_architecture)
     else {
@@ -6563,7 +6567,7 @@ fn apply_scoped_slice_longform_window_policy(
     // gate`) and carries an audibility veto in planning: a slice the VAD
     // would skip that holds sustained audible content vetoes the carrier
     // wholesale, so the family policy here only asks for the gate.
-    if model_architecture == crate::arch::NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID {
+    if energy_vad_decode_gate {
         options.energy_vad_decode_gate = true;
         provenance.push("core.native.longform.policy:scoped-slices-vad-decode-gate=on".to_string());
     }
@@ -7319,7 +7323,12 @@ fn run_auxiliary_stage_with_policy<T>(
             ));
         }
         match (attempt.result, attempt.candidate_failure) {
-            (Ok(value), None) => return Ok(value),
+            (Ok(value), None) => {
+                crate::models::policy_resolved_aux_runtime::log_auxiliary_candidate_selected(
+                    stage, candidate,
+                );
+                return Ok(value);
+            }
             (Err(error), None) => {
                 return Err(PolicyResolvedAuxRuntimeError::Operation(error));
             }
@@ -7978,7 +7987,10 @@ mod guard_tail_tests {
         // Overlapping words count once; a separate word adds its own span.
         let words = words_at(&[(0.0, 1.0), (0.5, 1.5), (3.0, 4.0)]);
         let all = word_window_union_seconds(&words.segments, 0, (5.0 * RATE as f32) as usize, RATE);
-        assert!((all - 2.5).abs() < 1e-3, "union of 0-1.5 and 3-4 s, got {all}");
+        assert!(
+            (all - 2.5).abs() < 1e-3,
+            "union of 0-1.5 and 3-4 s, got {all}"
+        );
         let clipped = word_window_union_seconds(
             &words.segments,
             (0.75 * RATE as f32) as usize,
@@ -8937,18 +8949,16 @@ mod tests {
             forced_aligner_session_plan(ExecutionPlacement::FullDevice, ExecutionProvider::Metal),
             Ok(ForcedAlignerSessionPlan::Uniform),
         );
-        assert_eq!(
-            forced_aligner_session_plan(ExecutionPlacement::Hybrid, ExecutionProvider::Cuda),
-            Ok(ForcedAlignerSessionPlan::GpuAudioHybrid),
-        );
-        assert_eq!(
-            forced_aligner_session_plan(ExecutionPlacement::Hybrid, ExecutionProvider::Hip),
-            Ok(ForcedAlignerSessionPlan::GpuAudioHybrid),
-        );
-        assert_eq!(
-            forced_aligner_session_plan(ExecutionPlacement::Hybrid, ExecutionProvider::Vulkan),
-            Ok(ForcedAlignerSessionPlan::GpuAudioHybrid),
-        );
+        for provider in [
+            ExecutionProvider::Cuda,
+            ExecutionProvider::Hip,
+            ExecutionProvider::Vulkan,
+        ] {
+            assert_eq!(
+                forced_aligner_session_plan(ExecutionPlacement::Hybrid, provider),
+                Ok(ForcedAlignerSessionPlan::GpuAudioHybrid)
+            );
+        }
         for (placement, provider) in [
             (ExecutionPlacement::Hybrid, ExecutionProvider::Metal),
             (ExecutionPlacement::FullDevice, ExecutionProvider::Cuda),
@@ -8963,13 +8973,18 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "host-local: needs the installed Qwen3-ForcedAligner q8 pack and an exact CUDA or Vulkan device"]
+    #[ignore = "host-local: needs the installed Qwen3-ForcedAligner q8 pack and an exact CUDA, HIP or Vulkan device"]
     fn forced_aligner_exact_hybrid_q8_matches_cpu_on_jfk() {
-        let provider = asr_exact_smoke_provider(
-            &std::env::var("OPENASR_FORCED_ALIGNER_SMOKE_PROVIDER")
-                .expect("OPENASR_FORCED_ALIGNER_SMOKE_PROVIDER must be cuda or vulkan"),
-        );
-        let exact_intent = asr_exact_smoke_intent(provider, None);
+        let raw = std::env::var("OPENASR_FORCED_ALIGNER_SMOKE_PROVIDER")
+            .expect("OPENASR_FORCED_ALIGNER_SMOKE_PROVIDER must be cuda, hip or vulkan");
+        let provider = match raw.to_ascii_lowercase().as_str() {
+            "cuda" => ExecutionProvider::Cuda,
+            "hip" => ExecutionProvider::Hip,
+            "vulkan" => ExecutionProvider::Vulkan,
+            _ => panic!("unsupported forced-aligner smoke provider {raw}"),
+        };
+        let exact_intent =
+            asr_exact_smoke_intent(provider, std::env::var(ASR_EXACT_SMOKE_STABLE_ID_ENV).ok());
         let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/jfk.wav");
         let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
             wav,
@@ -9019,19 +9034,10 @@ mod tests {
             !observed.observed_compute_nodes_by_backend.is_empty(),
             "Exact Hybrid aligner must execute backend graph nodes"
         );
-        let expected_backend_fragment = match provider {
-            ExecutionProvider::Cuda => "cuda",
-            ExecutionProvider::Vulkan => "vulkan",
-            _ => unreachable!("provider parser accepts only CUDA/Vulkan"),
-        };
         let observed_target_gpu = observed
             .observed_compute_nodes_by_backend
             .iter()
-            .filter(|(backend, _)| {
-                backend
-                    .to_ascii_lowercase()
-                    .contains(expected_backend_fragment)
-            })
+            .filter(|(backend, _)| ExecutionProvider::from_backend_name(backend) == provider)
             .map(|(_, nodes)| nodes)
             .sum::<u64>();
         let observed_cpu = observed
@@ -9050,8 +9056,8 @@ mod tests {
                 .observed_compute_nodes_by_backend
                 .keys()
                 .all(|backend| {
-                    let backend = backend.to_ascii_lowercase();
-                    backend.contains(expected_backend_fragment) || backend.contains("cpu")
+                    let observed_provider = ExecutionProvider::from_backend_name(backend);
+                    observed_provider == provider || observed_provider == ExecutionProvider::Cpu
                 }),
             "Exact {provider:?} Hybrid aligner observed an unrelated backend: {:?}",
             observed.observed_compute_nodes_by_backend,
@@ -11917,6 +11923,7 @@ mod tests {
             integral_seconds,
             target_seconds,
             max_seconds,
+            ..
         } = crate::arch::longform_slice_shape_for_model_architecture(
             crate::arch::NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID,
         )
@@ -12110,11 +12117,17 @@ mod tests {
             crate::RequestSource::ServerTranscribe,
         ] {
             request.source = source;
-            assert!(uses_cohere_v2_default_file_policy(
-                &request,
-                SpeakerPlan::Off,
-                architecture
-            ));
+            let policy = default_file_policy(&request, SpeakerPlan::Off, architecture).unwrap();
+            assert_eq!(
+                policy.provenance,
+                "core.native.longform.policy:cohere-v2-official-file"
+            );
+            assert_eq!((policy.options)(35 * 16_000).mode, LongFormMode::Off);
+            let audio = vec![0.0; 35 * 16_000 + 1];
+            assert_eq!((policy.options)(audio.len()).mode, LongFormMode::Energy);
+            let plan = (policy.plan)(&audio, &|| false).unwrap();
+            assert_eq!(plan.slices.len(), 2);
+            assert_eq!(plan.slices[0].end_sample, 30 * 16_000);
         }
         for source in [
             crate::RequestSource::CliLive,
@@ -12125,29 +12138,17 @@ mod tests {
             crate::RequestSource::Unspecified,
         ] {
             request.source = source;
-            assert!(!uses_cohere_v2_default_file_policy(
-                &request,
-                SpeakerPlan::Off,
-                architecture
-            ));
+            assert!(default_file_policy(&request, SpeakerPlan::Off, architecture).is_none());
         }
         request.source = crate::RequestSource::CliTranscribe;
-        assert!(!uses_cohere_v2_default_file_policy(
-            &request,
-            SpeakerPlan::External,
-            architecture
-        ));
-        assert!(!uses_cohere_v2_default_file_policy(
-            &request,
-            SpeakerPlan::Off,
-            "whisper"
-        ));
+        for speakers in [SpeakerPlan::External, SpeakerPlan::InDecoder] {
+            assert!(default_file_policy(&request, speakers, architecture).is_none());
+        }
+        for other in [crate::WHISPER_GGML_ARCHITECTURE_ID, "unknown"] {
+            assert!(default_file_policy(&request, SpeakerPlan::Off, other).is_none());
+        }
         request.longform = Some(crate::LongFormOptions::default());
-        assert!(!uses_cohere_v2_default_file_policy(
-            &request,
-            SpeakerPlan::Off,
-            architecture
-        ));
+        assert!(default_file_policy(&request, SpeakerPlan::Off, architecture).is_none());
         let explicit =
             resolve_native_longform_policy(request.longform.as_ref(), 69.0, architecture, None);
         assert_eq!(explicit.options.mode, LongFormMode::Auto);

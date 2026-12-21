@@ -32,10 +32,11 @@ use hparams::{
     COHERE_TRANSCRIBE_HPARAM_SCHEMA, COHERE_V2_HPARAM_SCHEMA, DOLPHIN_HPARAM_SCHEMA,
     FIRERED_AED_HPARAM_SCHEMA, FIRERED_LLM_HPARAM_SCHEMA, FUNASR_NANO_HPARAM_SCHEMA,
     GRANITE_SPEECH_HPARAM_SCHEMA, MIMO_ASR_HPARAM_SCHEMA, MOONSHINE_HPARAM_SCHEMA,
-    MOSS_TD_HPARAM_SCHEMA, NEMOTRON_TRANSCRIBE_HPARAM_SCHEMA, PARAKEET_CTC_HPARAM_SCHEMA,
-    PARAKEET_TDT_HPARAM_SCHEMA, QWEN3_ARCHITECTURE_VALUE, QWEN3_ASR_HPARAM_SCHEMA,
-    QWEN3_AUDIO_LAYERS_KEY, QWEN3_LLM_LAYERS_KEY, SENSEVOICE_HPARAM_SCHEMA,
-    WAV2VEC2_CTC_HPARAM_SCHEMA, WHISPER_HPARAM_SCHEMA, XASR_ZIPFORMER_HPARAM_SCHEMA,
+    MOSS_TD_HPARAM_SCHEMA, NEMOTRON_STREAMING_HPARAM_SCHEMA, NEMOTRON_TRANSCRIBE_HPARAM_SCHEMA,
+    PARAKEET_CTC_HPARAM_SCHEMA, PARAKEET_TDT_HPARAM_SCHEMA, QWEN3_ARCHITECTURE_VALUE,
+    QWEN3_ASR_HPARAM_SCHEMA, QWEN3_AUDIO_LAYERS_KEY, QWEN3_LLM_LAYERS_KEY,
+    SENSEVOICE_HPARAM_SCHEMA, WAV2VEC2_CTC_HPARAM_SCHEMA, WHISPER_HPARAM_SCHEMA,
+    XASR_ZIPFORMER_HPARAM_SCHEMA,
 };
 
 pub(crate) const GENERAL_ARCHITECTURE_KEY: &str = "general.architecture";
@@ -210,6 +211,25 @@ pub const PARAKEET_TDT_TOKENIZER_ID: &str = "parakeet-tdt.spm-bpe.v0";
 pub const PARAKEET_TDT_DECODE_POLICY_ID: &str = "parakeet-tdt.greedy.tdt.v0";
 pub(crate) const PARAKEET_TDT_RUNTIME_TENSOR_CONTRACT_ID: &str = "parakeet-tdt.runtime-tensors.v0";
 pub(crate) const PARAKEET_TDT_EXECUTOR_COMPONENT_ID: &str = "parakeet-tdt.ggml-executor.v0";
+
+// Nemotron 3.5 ASR Streaming (cache-aware FastConformer + prompted RNN-T).
+pub const NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID: &str = "nemotron-streaming";
+pub const NEMOTRON_STREAMING_GGML_ADAPTER_ID: &str = "ggml-family-nemotron-streaming-runtime-v1";
+pub const NEMOTRON_STREAMING_AUDIO_FRONTEND_ID: &str = "nemotron-streaming.logmel128.16khz.mono.v0";
+pub const NEMOTRON_STREAMING_TOKENIZER_ID: &str = "nemotron-streaming.spm-bpe.v0";
+pub const NEMOTRON_STREAMING_DECODE_POLICY_ID: &str = "nemotron-streaming.greedy.rnnt.v0";
+pub(crate) const NEMOTRON_STREAMING_RUNTIME_TENSOR_CONTRACT_ID: &str =
+    "nemotron-streaming.runtime-tensors.v0";
+pub(crate) const NEMOTRON_STREAMING_EXECUTOR_COMPONENT_ID: &str =
+    "nemotron-streaming.ggml-executor.v0";
+pub(crate) const NEMOTRON_STREAMING_SESSION_COMPONENT_ID: &str =
+    "nemotron-streaming.ggml-streaming-executor.v0";
+// The 32 transcription-ready and broad-coverage locales collapse to 28
+// language codes. Adaptation-only languages require additional fine-tuning.
+const NEMOTRON_STREAMING_RECOGNIZED_LANGUAGES: &[&str] = &[
+    "ar", "bg", "cs", "da", "de", "en", "es", "et", "fi", "fr", "hi", "hr", "hu", "it", "ja", "ko",
+    "nb", "nl", "pl", "pt", "ro", "ru", "sk", "sv", "tr", "uk", "vi", "zh",
+];
 
 // wav2vec2-ctc (facebook/wav2vec2-base-960h, raw-waveform CTC onboarding).
 pub const WAV2VEC2_CTC_GGML_ARCHITECTURE_ID: &str = "wav2vec2-ctc";
@@ -571,11 +591,8 @@ impl WordTimestampSource {
 /// single declaration of the family's longform *shape*, read by
 /// `native_transcribe::resolve_native_longform_policy_for_backend`.
 ///
-/// The slicing itself (VAD cut-point search, lead-in/overlap, timeline
-/// mapping, overlap dedup, transcript assembly) is entirely model-agnostic and
-/// lives in [`crate::longform`]; a family never implements any of it. All this
-/// declares is which of those model-agnostic shapes fits, so adding a family
-/// is one field, not new slicing code.
+/// These shapes govern shared slicing. A processor-specific default file
+/// policy does not replace this shape for explicit or speaker-aware requests.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum OpenAsrLongformSliceShape {
     /// The shared slicer's generic window serves this family, and its speaker
@@ -610,7 +627,27 @@ pub(crate) enum OpenAsrLongformSliceShape {
         integral_seconds: f32,
         target_seconds: f32,
         max_seconds: f32,
+        /// Re-decode a window's skipped head as its own slice when the family's
+        /// decode can silently drop leading speech.
+        head_refill: bool,
+        /// Pin the contiguous energy planner's VAD decode gate for this family.
+        energy_vad_decode_gate: bool,
+        /// Narrow the static window to what the detected pack/device can admit.
+        runtime_slice_cap: Option<ScopedSliceRuntimeCap>,
     },
+}
+
+/// Derives an operative slice cap from the detected backend and pack tensors.
+/// `None` keeps the descriptor's static `integral_seconds`/`max_seconds`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScopedSliceRuntimeCap(
+    pub(crate) fn(GgmlCpuGraphBackend, &crate::ggml_runtime::GgufTensorIndex) -> Option<u64>,
+);
+
+impl PartialEq for ScopedSliceRuntimeCap {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
 }
 
 /// Semantic audio span accepted by one family executor invocation.
@@ -898,6 +935,21 @@ pub(crate) enum OpenAsrPreparedRuntimeStrategy {
     SharedQwen3AsrV1,
 }
 
+/// A processor-specific cut algorithm for plain file transcription. Keep
+/// its options, planner and provenance bound as one unit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DefaultFilePolicy {
+    pub provenance: &'static str,
+    pub options: fn(usize) -> crate::LongFormOptions,
+    pub plan: FileSlicePlanner,
+}
+
+type FileSlicePlanner =
+    fn(
+        &[f32],
+        &dyn Fn() -> bool,
+    ) -> Result<crate::longform::LongFormSlicePlan, crate::longform::LongFormSliceError>;
+
 /// Runtime execution facts for one native family.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OpenAsrExecutionContract {
@@ -919,6 +971,7 @@ pub(crate) struct OpenAsrExecutionContract {
     /// Source of usable word anchors for transcript/speaker attribution.
     pub word_timestamp_source: WordTimestampSource,
     pub longform_slice_shape: OpenAsrLongformSliceShape,
+    pub default_file_policy: Option<DefaultFilePolicy>,
     pub(crate) invocation_span: OpenAsrInvocationSpan,
     /// Preferred longform window in seconds for a family whose greedy decode
     /// degrades as it nears its invocation ceiling (a quality bound, narrower
@@ -977,6 +1030,7 @@ pub(crate) enum SkeletonFixtureKind {
     Qwen3Asr,
     ParakeetCtc,
     ParakeetTdt,
+    NemotronStreaming,
     Wav2Vec2Ctc,
     XasrZipformer,
     Moonshine,
@@ -1867,6 +1921,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeApproximate,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),
@@ -1975,6 +2030,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // landing has not qualified the native alignment output in the
             // OpenASR runtime. Do not advertise it as native here.
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: Some(crate::models::cohere_v2::longform::DEFAULT_FILE_POLICY),
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             // The family has no quality-bound window narrower than the
@@ -2078,6 +2134,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::Native,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 30.0 },
             emits_punctuation: Some(true),
@@ -2161,6 +2218,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeApproximate,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),
@@ -2256,6 +2314,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::Native,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             // Character/BPE CTC: whether an imported checkpoint's vocab includes
@@ -2351,6 +2410,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::Native,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             // Verified on the imported pack: trained on transcripts that preserve
@@ -2433,6 +2493,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::Native,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             // Character CTC: same BYO-checkpoint reasoning as parakeet-ctc above.
@@ -2471,6 +2532,84 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             reference_dumper_source: None,
             skeleton_exemption: None,
             skeleton_fixture: Some(SkeletonFixtureKind::Wav2Vec2Ctc),
+        },
+    },
+    OpenAsrArchitectureDescriptor {
+        resident_footprint: runtime_footprint::NEMOTRON_STREAMING_RESIDENT_FOOTPRINT,
+        identity: OpenAsrIdentityContract {
+            runtime_architecture_aliases: &["nemotron-streaming"],
+            model_family: "nemotron-streaming",
+            model_architecture: NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
+            adapter_id: NEMOTRON_STREAMING_GGML_ADAPTER_ID,
+            catalog_family_id: "nemotron-streaming",
+            module_slug: "nemotron_streaming",
+            recognized_languages: NEMOTRON_STREAMING_RECOGNIZED_LANGUAGES,
+            language_family_hint: LanguageFamilyHint::DetectAndSelectsViaPrompt,
+            dialect_capability: OpenAsrDialectCapability::NotAdvertised,
+        },
+        pack_contract: OpenAsrPackContract {
+            audio_frontend_id: NEMOTRON_STREAMING_AUDIO_FRONTEND_ID,
+            runtime_tensor_contract_id: NEMOTRON_STREAMING_RUNTIME_TENSOR_CONTRACT_ID,
+            tokenizer_id: NEMOTRON_STREAMING_TOKENIZER_ID,
+            pack_import: core_pack_import!(nemotron_streaming::convert_local_nemotron_streaming_source_to_runtime_pack),
+            hparam_schema: NEMOTRON_STREAMING_HPARAM_SCHEMA,
+            runtime_validator:
+                crate::models::nemotron_streaming::runtime_contract::validate_runtime_pack_contract,
+        },
+        execution_contract: OpenAsrExecutionContract {
+            executor_component_id: NEMOTRON_STREAMING_EXECUTOR_COMPONENT_ID,
+            runtime_factory:
+                crate::models::executor_component_registry::materialize_builtin_executor::<
+                    crate::models::nemotron_streaming::executor::NemotronStreamingGgmlExecutor,
+                >,
+            execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
+            // Three causal subsampling filters run on the host. Only the
+            // projected features and remaining learned graph operations use the device.
+            execution_capabilities: ExecutionCapabilities::new(true)
+                .with_provider(ExecutionProvider::Metal, AcceleratedPlacementCapabilities::HYBRID)
+                .with_provider(ExecutionProvider::Cuda, AcceleratedPlacementCapabilities::HYBRID)
+                .with_provider(ExecutionProvider::Hip, AcceleratedPlacementCapabilities::HYBRID)
+                .with_provider(ExecutionProvider::Vulkan, AcceleratedPlacementCapabilities::HYBRID),
+            phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
+            supports_translation_task: false,
+            supports_source_language_hint: true,
+            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
+            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
+            word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
+            streaming_partial_granularity: StreamingPartialGranularity::FrameSyncAppend,
+            speaker_segmentation: SpeakerSegmentationSource::External,
+            word_timestamp_source: WordTimestampSource::NativeEmission,
+            default_file_policy: None,
+            longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
+            invocation_span: OpenAsrInvocationSpan::Elastic,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
+            emits_punctuation: Some(true),
+            max_word_span_original_seconds: None,
+        },
+        topology_contract: OpenAsrTopologyContract {
+            decoder_state_topology: OpenAsrDecoderStateTopology::None,
+            decode_driver: OpenAsrDecodeDriverStrategy::Dedicated {
+                decode_policy_id: NEMOTRON_STREAMING_DECODE_POLICY_ID,
+                reason: "RNN-T blank transitions and predictor state advance independently of the acoustic frames.",
+            },
+            block_stack: OpenAsrBlockStackStrategy::ArchitectureGraph {
+                reason: "Cache-aware FastConformer updates per-layer attention and convolution caches at each 320 ms step.",
+            },
+        },
+        optimization_contract: OpenAsrOptimizationContract {
+            prefer_cpu_decoder_for_multichunk_metal: false,
+            auto_gpu_policy: AutoGpuPolicy::Never,
+            encoder_attention_span: OpenAsrEncoderAttentionSpan::LocalChunked,
+        },
+        quantization_contract: OpenAsrQuantizationContract {
+            tensor_classification: crate::models::nemotron_streaming::package_import::TENSOR_QUANTIZATION_CONTRACT,
+        },
+        conformance_contract: OpenAsrConformanceContract {
+            profile_id: "nemotron-streaming",
+            reference_dumper_source: None,
+            skeleton_exemption: None,
+            skeleton_fixture: Some(SkeletonFixtureKind::NemotronStreaming),
         },
     },
     OpenAsrArchitectureDescriptor {
@@ -2519,6 +2658,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::FrameSyncAppend,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeEmission,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),
@@ -2615,6 +2755,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeApproximate,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),
@@ -2712,6 +2853,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             // DataoceanAI's cn-dialect-small training corpus is transcribed
@@ -2807,6 +2949,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),
@@ -2894,6 +3037,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             // The reference tokenizer's dict.txt has no punctuation/<space>
@@ -2989,6 +3133,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 40.0 },
             // Qwen2's ChatML decode is a plain transcription completion -- no
@@ -3082,6 +3227,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 40.0 },
             // The stock Qwen3 ChatML decode emits ordinary punctuation, but no
@@ -3174,6 +3320,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 30.0 },
             // No characterized punctuation behavior for this family yet (unlike
@@ -3279,10 +3426,14 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // remains a fail-closed safety ceiling, never the allocation request.
             // Every slice is still its own model speaker-label scope; optional
             // Voice ID may reconcile labels across slices at the product layer.
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::ScopedSlices {
                 integral_seconds: MOSS_TD_MAX_INVOCATION_SECONDS as f32,
                 target_seconds: MOSS_TD_TARGET_INVOCATION_SECONDS as f32,
                 max_seconds: MOSS_TD_MAX_INVOCATION_SECONDS as f32,
+                head_refill: false,
+                energy_vad_decode_gate: false,
+                runtime_slice_cap: None,
             },
             invocation_span: OpenAsrInvocationSpan::Bounded {
                 max_seconds: MOSS_TD_MAX_INVOCATION_SECONDS as f32,
@@ -3316,9 +3467,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // #180 decode graph reuse; #212 chunked resident prefill stops 3-min
             // OOM). Post-#212 quiet-window A/B on M1 (true execution_target=
             // accelerated, fp16): Metal RTF beats CPU on jfk/en_zh/aishell4
-            // (~0.22-0.48x CPU RTF) with lower RSS and no OOM -- see
-            // docs/model-audits/moss-transcribe-diarize.md section 6 and
-            // tmp/moss-quiet-2026-07-24/. Do not re-introduce ExceptMetal without
+            // (~0.22-0.48x CPU RTF) with lower RSS and no OOM.
+            // Do not re-introduce ExceptMetal without
             // a fresh quiet-window loss on true accelerated (not env-only hybrid).
             auto_gpu_policy: AutoGpuPolicy::AllBackends,
             // The model is trained to emit `[S01]`/`[S02]`/... speaker labels
@@ -3397,6 +3547,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // are never their own speaker scope). This is not the whole-recording
             // single-prompt `ScopedSlices` case (only moss-transcribe-diarize is),
             // so no integral window is declared or consumed here.
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded {
                 max_seconds: GRANITE_SPEECH_MAX_INVOCATION_SECONDS as f32,
@@ -3516,6 +3667,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // emitting per-word speaker ids through the same CTC alignment pass.
             speaker_segmentation: SpeakerSegmentationSource::InDecoder,
             word_timestamp_source: WordTimestampSource::Native,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::ScopedSlices {
                 // Onboarding plumbing: one named constant drives the whole
                 // window; see NEMOTRON_TRANSCRIBE_LONGFORM_SLICE_SECONDS for
@@ -3524,6 +3676,11 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                 integral_seconds: NEMOTRON_TRANSCRIBE_LONGFORM_SLICE_SECONDS as f32,
                 target_seconds: NEMOTRON_TRANSCRIBE_LONGFORM_SLICE_SECONDS as f32,
                 max_seconds: NEMOTRON_TRANSCRIBE_LONGFORM_SLICE_SECONDS as f32,
+                head_refill: true,
+                energy_vad_decode_gate: true,
+                runtime_slice_cap: Some(ScopedSliceRuntimeCap(
+                    crate::models::nemotron_transcribe::slice::runtime_slice_seconds,
+                )),
             },
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 3600.0 },
             // Transcriptions come out punctuated verbatim by default (see the
@@ -3619,6 +3776,7 @@ mod tests {
             "cohere-transcribe-v2",
             "moonshine",
             "xasr-zipformer",
+            "nemotron-streaming",
             "firered-aed",
         ] {
             assert_eq!(support.get(family), Some(&false), "{family}");
@@ -3679,6 +3837,29 @@ mod tests {
                         crate::device::execution_policy::ExecutionPlacement::Hybrid
                     ));
                 }
+                continue;
+            }
+            if descriptor.identity.model_architecture == NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID {
+                assert_eq!(
+                    capabilities,
+                    ExecutionCapabilities::new(true)
+                        .with_provider(
+                            ExecutionProvider::Metal,
+                            AcceleratedPlacementCapabilities::HYBRID
+                        )
+                        .with_provider(
+                            ExecutionProvider::Cuda,
+                            AcceleratedPlacementCapabilities::HYBRID
+                        )
+                        .with_provider(
+                            ExecutionProvider::Hip,
+                            AcceleratedPlacementCapabilities::HYBRID
+                        )
+                        .with_provider(
+                            ExecutionProvider::Vulkan,
+                            AcceleratedPlacementCapabilities::HYBRID
+                        )
+                );
                 continue;
             }
             for provider in [
@@ -3915,6 +4096,7 @@ mod tests {
             (QWEN3_ASR_GGML_ADAPTER_ID, false, false),
             (PARAKEET_CTC_GGML_ADAPTER_ID, false, false),
             (PARAKEET_TDT_GGML_ADAPTER_ID, false, false),
+            (NEMOTRON_STREAMING_GGML_ADAPTER_ID, false, true),
             (WAV2VEC2_CTC_GGML_ADAPTER_ID, false, false),
             (XASR_ZIPFORMER_GGML_ADAPTER_ID, false, false),
             (MOONSHINE_GGML_ADAPTER_ID, false, false),
@@ -3998,6 +4180,11 @@ mod tests {
                 WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
                 SpeakerSegmentationSource::External,
                 None,
+            ),
+            (
+                NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
+                SpeakerSegmentationSource::External,
+                Some(true),
             ),
             (
                 XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
@@ -4091,7 +4278,10 @@ mod tests {
             let expected_word_source =
                 if forced_aligner_word_timestamps.contains(model_architecture) {
                     WordTimestampSource::ForcedAligner
-                } else if model_architecture == XASR_ZIPFORMER_GGML_ARCHITECTURE_ID {
+                } else if matches!(
+                    model_architecture,
+                    XASR_ZIPFORMER_GGML_ARCHITECTURE_ID | NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID
+                ) {
                     WordTimestampSource::NativeEmission
                 } else if [
                     COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
@@ -4152,6 +4342,7 @@ mod tests {
                 integral_seconds,
                 target_seconds,
                 max_seconds,
+                ..
             } = descriptor.execution_contract.longform_slice_shape
             {
                 assert!(
@@ -4253,6 +4444,10 @@ mod tests {
             (
                 WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
                 AutoGpuPolicy::AllBackends,
+            ),
+            (
+                NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
+                AutoGpuPolicy::Never,
             ),
             (
                 XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
@@ -4452,6 +4647,10 @@ mod tests {
                 OpenAsrEncoderAttentionSpan::GlobalQuadratic {
                     max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
                 },
+            ),
+            (
+                NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
+                OpenAsrEncoderAttentionSpan::LocalChunked,
             ),
             (
                 XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
@@ -4675,6 +4874,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn nemotron_streaming_schema_matches_fixed_checkpoint_geometry() {
+        let keys = crate::models::nemotron_streaming::runtime_contract::HPARAMS
+            .iter()
+            .map(|&(key, _)| key)
+            .collect::<Vec<_>>();
+        assert_eq!(keys, NEMOTRON_STREAMING_HPARAM_SCHEMA);
     }
 
     #[test]

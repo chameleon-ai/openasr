@@ -30,7 +30,7 @@ require another approval. Explain non-obvious invariants in comments.
 
 - Adding or migrating a family: start with [onboarding](docs/MODEL_ONBOARDING.md).
   Use `cargo xtask family new` and `cargo xtask family conformance` with the
-  intended profile. See [lifecycle](docs/design/model-family-lifecycle.md)
+  intended profile. Keep the agreed target across intermediate PRs. See [lifecycle](docs/design/model-family-lifecycle.md)
   for ownership and [integration](docs/design/model-onboarding-contract.md)
   for dispatch and validation. Extend the single typed architecture row,
   with all facets explicit. Use generated projections, no parallel tables,
@@ -45,7 +45,7 @@ require another approval. Explain non-obvious invariants in comments.
   Seq2SeqGreedyDecodeStepExecutor and route through the shared strategy and
   run_seq2seq_greedy_decode_loop_v0. A private argmax loop bypasses the
   long-audio repetition guard (issue #60).
-- Before a family release, complete the [audit](docs/model-audits/TEMPLATE.md)
+- For full onboarding, pass [qualification](docs/model-audits/README.md)
   and [catalog handoff](docs/MODEL_ONBOARDING.md#step-5--choose-the-integration-scope-and-close-the-release-handoff).
   Edit source metadata, not generated catalog entries. Weight-free checks
   do not qualify a release.
@@ -59,7 +59,9 @@ system audio and downloads. Use `cargo nextest run --workspace` for process
 isolation. Plain workspace cargo test can leak shared state and is not an
 equivalent gate. Run doctests separately. Report only measured results.
 
-Keep changes focused with tests and matching docs. Follow scoped Conventional
+Keep changes focused with tests and matching docs. Update the owning SSOT doc
+when CLI, API, model, or release behavior changes; do not commit one-off
+analysis notes, debug diaries, or completed task plans. Follow scoped Conventional
 Commits with the PR or issue number and ASCII punctuation in code and titles.
 No DCO sign-off is required. The human submitter must understand and maintain
 the change, write PR descriptions, issues and review replies personally, and
