@@ -711,11 +711,13 @@ impl TranscriptAssembler {
         // can be stitched in just outside its segment's window (29 words in
         // the nemotron suite, worst 1 s). The words are the acoustic reading;
         // the window is a coarse slice span, so widen it rather than report a
-        // word outside its own segment. Word order and word times are left
-        // alone: the order crossings are frames of jitter on native anchors,
-        // and both re-sorting (oregon 'a journey.' -> 'journey. a', 2 WER
-        // points) and pushing starts forward measured worse.
+        // word outside its own segment. Word order is left alone (re-sorting
+        // measured worse: oregon 'a journey.' -> 'journey. a', 2 WER points),
+        // but a crossing pair is clamped in place: the published timeline must
+        // not step backwards, and the clamp only moves the later word's
+        // boundary by the jitter itself.
         for segment in &mut self.segments {
+            crate::api::backend::clamp_words_to_monotonic(&mut segment.words);
             if let Some(first) = segment.words.iter().map(|word| word.start).reduce(f32::min) {
                 segment.start = segment.start.min(first.max(0.0));
             }
@@ -6238,7 +6240,8 @@ mod tests {
     #[test]
     fn assembler_encloses_words_in_the_segment() {
         // C-ii: a word stitched in just outside its segment window widens the
-        // segment to enclose it; word order and word times are untouched.
+        // segment to enclose it; word order is untouched, and only jitter-sized
+        // crossings are clamped (this 3 s jump is deliberate structure).
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.segments.push(Segment {

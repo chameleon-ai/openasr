@@ -159,13 +159,24 @@ pub fn project_transcription(
     mut transcription: Transcription,
     options: TimelineProjectOptions,
 ) -> Transcription {
-    let attributed = std::mem::take(&mut transcription.segments);
+    let mut attributed = std::mem::take(&mut transcription.segments);
+    // Both views are published; clamp crossings once on the shared word
+    // timeline so neither the reading merge nor cue packing can inherit a
+    // backwards pair from a seam stitch.
+    for segment in &mut attributed {
+        crate::api::backend::clamp_words_to_monotonic(&mut segment.words);
+    }
     let subtitle_cues = project_cues(
         attributed.clone(),
         options.audio_duration_s,
         options.timeline_quality != TimelineQuality::NativeApproximate,
     );
-    let reading = merge_reading_segments(attributed);
+    let mut reading = merge_reading_segments(attributed);
+    // The merge concatenates neighbouring segments, so a monotonic pair inside
+    // each can still cross at the join: clamp the merged view too.
+    for segment in &mut reading {
+        crate::api::backend::clamp_words_to_monotonic(&mut segment.words);
+    }
     transcription.segments = reading;
     transcription.subtitle_cues = sanitize_export_cues(&subtitle_cues);
     transcription.timeline_quality = Some(options.timeline_quality);

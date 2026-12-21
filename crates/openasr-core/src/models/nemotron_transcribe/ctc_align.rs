@@ -1753,6 +1753,15 @@ pub(crate) fn public_words(words: &[WordRow]) -> Vec<WordRow> {
         word.end = round_decimals(word.end, 3);
     }
     out.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+    // Millisecond rounding and per-word center refinement can leave a pair
+    // whose start or end steps backwards (the validator's NonMonotonic
+    // check). A word timeline is monotonic by contract, so clamp each word
+    // to its predecessor instead of publishing a crossing.
+    for index in 1..out.len() {
+        let (previous_start, previous_end) = (out[index - 1].start, out[index - 1].end);
+        out[index].start = out[index].start.max(previous_start);
+        out[index].end = out[index].end.max(out[index].start).max(previous_end);
+    }
     out
 }
 
@@ -2053,5 +2062,28 @@ mod tests {
         let single = [1.0f32];
         let only_own = [(0usize, 0usize)];
         assert_eq!(word_confidence(&single, 1, &only_own), None);
+    }
+
+    #[test]
+    fn public_words_clamp_crossing_pairs() {
+        let row = |word: usize, start: f64, end: f64| WordRow {
+            word,
+            tag: 0,
+            start,
+            end,
+            start_frame: 0,
+            end_frame: 0,
+            column: 0,
+            speaker_confidence: -1.0,
+            confidence: Some(1.0),
+        };
+        // Sorted by start, the second word still ends before the first: the
+        // published timeline must not step backwards.
+        let out = public_words(&[row(0, 0.5, 1.0), row(1, 0.6, 0.7), row(2, 1.1, 1.4)]);
+        assert_eq!(out.len(), 3);
+        assert!(out[1].start >= out[0].start);
+        assert!(out[1].end >= out[0].end);
+        assert!(out[1].end >= out[1].start);
+        assert!(out[2].start >= out[1].start);
     }
 }

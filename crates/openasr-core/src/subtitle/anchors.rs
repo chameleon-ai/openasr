@@ -108,7 +108,16 @@ pub(crate) fn validate_native_word_anchors(
     audio_duration_s: f32,
     source: crate::arch::WordTimestampSource,
 ) -> WordAnchorValidation {
-    let mut validation = validate_word_anchors(transcription, audio_duration_s);
+    let mut validation = validate_word_anchors_with_gap_policy(
+        transcription,
+        audio_duration_s,
+        // A native anchor stream is frame-anchored: a wordless span between
+        // two real words is a pause or a recall miss (visible in the text and
+        // in drop diagnostics), not evidence that the anchors themselves were
+        // fabricated. The gap rule stays for approximate / emission-point /
+        // forced-aligner sources, where word spans are interpolated.
+        source != crate::arch::WordTimestampSource::Native,
+    );
     if transcription.segments.iter().any(is_speech_segment) {
         let issue = match source {
             crate::arch::WordTimestampSource::Native => None,
@@ -136,6 +145,17 @@ pub fn validate_word_anchors(
     transcription: &Transcription,
     audio_duration_s: f32,
 ) -> WordAnchorValidation {
+    validate_word_anchors_with_gap_policy(transcription, audio_duration_s, true)
+}
+
+/// [`validate_word_anchors`] with the wordless-gap rule switchable: native
+/// frame-anchored word streams legitimately contain long pauses, while
+/// interpolated streams treat a long gap as a hollow-timeline symptom.
+fn validate_word_anchors_with_gap_policy(
+    transcription: &Transcription,
+    audio_duration_s: f32,
+    flag_wordless_gaps: bool,
+) -> WordAnchorValidation {
     let mut issues = Vec::new();
     let speech_segments: Vec<(usize, &Segment)> = transcription
         .segments
@@ -162,7 +182,13 @@ pub fn validate_word_anchors(
             });
             continue;
         }
-        validate_segment_words(index, segment, audio_duration_s, &mut issues);
+        validate_segment_words(
+            index,
+            segment,
+            audio_duration_s,
+            flag_wordless_gaps,
+            &mut issues,
+        );
     }
 
     let speech_count = speech_segments.len();
@@ -198,6 +224,7 @@ fn validate_segment_words(
     segment_index: usize,
     segment: &Segment,
     audio_duration_s: f32,
+    flag_wordless_gaps: bool,
     issues: &mut Vec<WordAnchorIssue>,
 ) {
     let mut prev_start = f32::NEG_INFINITY;
@@ -244,13 +271,15 @@ fn validate_segment_words(
         }
     }
 
-    for window in segment.words.windows(2) {
-        let gap = window[1].start - window[0].end;
-        if gap > MAX_WORDLESS_GAP_S {
-            issues.push(WordAnchorIssue::LargeWordlessGap {
-                segment_index,
-                gap_s: gap,
-            });
+    if flag_wordless_gaps {
+        for window in segment.words.windows(2) {
+            let gap = window[1].start - window[0].end;
+            if gap > MAX_WORDLESS_GAP_S {
+                issues.push(WordAnchorIssue::LargeWordlessGap {
+                    segment_index,
+                    gap_s: gap,
+                });
+            }
         }
     }
 
@@ -492,6 +521,36 @@ mod tests {
                 .iter()
                 .any(|issue| matches!(issue, WordAnchorIssue::LargeWordlessGap { .. }))
         );
+    }
+
+    #[test]
+    fn native_anchors_tolerate_a_pause_but_interpolated_anchors_do_not() {
+        use crate::arch::WordTimestampSource;
+
+        let t = transcription(vec![segment(
+            "hello world",
+            vec![word("hello", 0.0, 0.3), word("world", 6.0, 6.4)],
+        )]);
+        // The public validator keeps the hollow-timeline rule.
+        assert!(!validate_word_anchors(&t, 7.0).is_reliable());
+        // Native frame-anchored words may sit across a natural pause.
+        assert!(validate_native_word_anchors(&t, 7.0, WordTimestampSource::Native).is_reliable());
+        // Interpolated / emission-point / aligned sources still flag it.
+        for source in [
+            WordTimestampSource::NativeApproximate,
+            WordTimestampSource::NativeEmission,
+            WordTimestampSource::ForcedAligner,
+        ] {
+            let validation = validate_native_word_anchors(&t, 7.0, source);
+            assert!(
+                validation
+                    .issues
+                    .iter()
+                    .any(|issue| matches!(issue, WordAnchorIssue::LargeWordlessGap { .. })),
+                "{source:?} must keep the gap rule: {:?}",
+                validation.issues
+            );
+        }
     }
 
     #[test]

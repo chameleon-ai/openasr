@@ -775,6 +775,32 @@ pub struct WordTimestamp {
     pub confidence: Option<f32>,
 }
 
+/// Clamp small backwards steps in a word list. Seam stitches can place the
+/// next slice's head copy a few frames before the previous slice's clamped
+/// tail copy, and merging reading segments concatenates such lists, so a
+/// published timeline should not carry that jitter. Only crossings within
+/// [`MAX_WORD_ORDER_JITTER_SECONDS`] are clamped: a larger backwards jump is
+/// deliberate structure in some families (whisper's interleaved `*event*`
+/// markers), and forcing those would reorder meaning, not repair jitter.
+pub(crate) const MAX_WORD_ORDER_JITTER_SECONDS: f32 = 0.25;
+
+pub(crate) fn clamp_words_to_monotonic(words: &mut [WordTimestamp]) {
+    for index in 1..words.len() {
+        let (previous_start, previous_end) = (words[index - 1].start, words[index - 1].end);
+        if words[index].start < previous_start
+            && previous_start - words[index].start <= MAX_WORD_ORDER_JITTER_SECONDS
+        {
+            words[index].start = previous_start;
+        }
+        if words[index].end < previous_end
+            && previous_end - words[index].end <= MAX_WORD_ORDER_JITTER_SECONDS
+        {
+            words[index].end = previous_end;
+        }
+        words[index].end = words[index].end.max(words[index].start);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
     pub start: f32,
@@ -1494,6 +1520,27 @@ impl BackendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monotonic_clamp_repairs_jitter_but_keeps_deliberate_jumps() {
+        let word = |start: f32, end: f32| WordTimestamp {
+            word: "w".into(),
+            start,
+            end,
+            confidence: None,
+        };
+        // A 40 ms seam crossing and an end regression are repaired in place.
+        let mut jitter = vec![word(1.0, 2.0), word(0.96, 1.9), word(2.1, 2.2)];
+        clamp_words_to_monotonic(&mut jitter);
+        assert_eq!(jitter[1].start, 1.0);
+        assert_eq!(jitter[1].end, 2.0);
+        assert_eq!(jitter[2].start, 2.1);
+        // A multi-second backwards jump is deliberate structure (whisper's
+        // interleaved event markers), not jitter: left alone.
+        let mut jump = vec![word(16.8, 16.8), word(4.0, 5.0)];
+        clamp_words_to_monotonic(&mut jump);
+        assert_eq!((jump[1].start, jump[1].end), (4.0, 5.0));
+    }
 
     #[test]
     fn timed_words_require_text_and_anchors_without_trimming_either() {
