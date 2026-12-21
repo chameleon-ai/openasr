@@ -253,6 +253,13 @@ const SEAM_TRIM_HEAD_MIN_CONFIDENCE: f32 = 0.5;
 /// the committed-word floor and the width gate below already keep.
 const SEAM_PHANTOM_HEAD_MAX_CONFIDENCE: f32 = 0.5;
 
+/// Confidence ceiling for the CONTAINED phantom shape: the head word starts
+/// and ends inside the committed word's own window. That geometry cannot be
+/// new audio at all, so the stretched-width gate does not apply; the ceiling
+/// only has to keep the copy from outranking the reading that owns the slot
+/// (the committed floor, [`SEAM_PHANTOM_COMMITTED_MIN_CONFIDENCE`]).
+const SEAM_PHANTOM_CONTAINED_HEAD_MAX_CONFIDENCE: f32 = SEAM_PHANTOM_COMMITTED_MIN_CONFIDENCE;
+
 /// Confidence floor of the committed word for the B-side seam phantom rule:
 /// only a committed word decoded with certainty hands its audio over to be
 /// protected. When the committed word is itself uncertain, both readings
@@ -526,6 +533,15 @@ impl TranscriptAssembler {
                 && self.try_stitch_seam_overlap(&mut mapped, overlaps_prior_audio)
             {
                 self.stats.duplicate_merge_count += 1;
+                // The stitch consumes the shared phrase but can leave a head
+                // fragment that still re-reads the committed tail: rye stitched
+                // "…she's like," against the B-side "And she's like," and the
+                // remainder began with a weak "eh." wholly inside the committed
+                // "like," window. The phantom rules below never see it because
+                // this branch commits the remainder here.
+                if self.drop_seam_phantom_head(&mut mapped) {
+                    self.stats.duplicate_merge_count += 1;
+                }
                 if mapped.text.trim().is_empty() {
                     continue;
                 }
@@ -689,8 +705,24 @@ impl TranscriptAssembler {
     /// scope provenance. The vector is aligned with `transcription.segments`;
     /// `None` denotes a caller that did not opt into local-speaker scopes.
     pub(crate) fn into_parts_with_speaker_scopes(
-        self,
+        mut self,
     ) -> (Transcription, LongFormAssembleStats, Vec<Option<usize>>) {
+        // Final word hygiene, after every seam rule has had its say: a word
+        // can be stitched in just outside its segment's window (29 words in
+        // the nemotron suite, worst 1 s). The words are the acoustic reading;
+        // the window is a coarse slice span, so widen it rather than report a
+        // word outside its own segment. Word order and word times are left
+        // alone: the order crossings are frames of jitter on native anchors,
+        // and both re-sorting (oregon 'a journey.' -> 'journey. a', 2 WER
+        // points) and pushing starts forward measured worse.
+        for segment in &mut self.segments {
+            if let Some(first) = segment.words.iter().map(|word| word.start).reduce(f32::min) {
+                segment.start = segment.start.min(first.max(0.0));
+            }
+            if let Some(last) = segment.words.iter().map(|word| word.end).reduce(f32::max) {
+                segment.end = segment.end.max(last);
+            }
+        }
         let text = crate::transcript_text::join_segment_texts(
             self.segments.iter().map(|segment| segment.text.as_str()),
         );
@@ -911,7 +943,11 @@ impl TranscriptAssembler {
     /// word that finished clearly before the cut made room for new speech.
     /// Both words carry confidence, with the committed word decoded with
     /// certainty and the re-read weakly. And the re-read window is stretched
-    /// wide, padding over the silence the cut left behind. Same-token heads
+    /// wide, padding over the silence the cut left behind -- except for the
+    /// CONTAINED shape, a head that begins and ends inside the committed
+    /// word's own window: that is the same audio by geometry, so the width
+    /// test and the clamp-at-segment-end test are skipped (see the rule
+    /// below). Same-token heads
     /// are covered by the single-unit seam stitch and the seam re-read rule
     /// below, and non-Latin heads keep the unit rules, so both stay out of
     /// scope.
@@ -934,7 +970,17 @@ impl TranscriptAssembler {
         if phantom.start >= committed.end {
             return false;
         }
-        if previous.end - committed.end > SEGMENT_STITCH_SEAM_CLAMP_TOLERANCE_SECONDS {
+        // A head that both starts and ends inside the committed word's window
+        // cannot be new audio: the cut-clamp tolerance admits the few frames
+        // the B-side estimate may overshoot. For that contained shape the
+        // committed word need not be clamped at the segment end -- the head
+        // overlaps the word itself, not the room the cut left after it -- and
+        // the stretched-width test below is skipped (it exists to separate a
+        // wide phantom from a genuine straddler, which by definition reaches
+        // past the committed window).
+        let contained = phantom.end <= committed.end + SEGMENT_STITCH_SEAM_CLAMP_TOLERANCE_SECONDS;
+        if !contained && previous.end - committed.end > SEGMENT_STITCH_SEAM_CLAMP_TOLERANCE_SECONDS
+        {
             return false;
         }
         if normalize_words(&committed.word) == normalize_words(&phantom.word)
@@ -947,12 +993,17 @@ impl TranscriptAssembler {
         else {
             return false;
         };
+        let confidence_ceiling = if contained {
+            SEAM_PHANTOM_CONTAINED_HEAD_MAX_CONFIDENCE
+        } else {
+            SEAM_PHANTOM_HEAD_MAX_CONFIDENCE
+        };
         if committed_confidence < SEAM_PHANTOM_COMMITTED_MIN_CONFIDENCE
-            || phantom_confidence >= SEAM_PHANTOM_HEAD_MAX_CONFIDENCE
+            || phantom_confidence >= confidence_ceiling
         {
             return false;
         }
-        if phantom.end - phantom.start < SEAM_PHANTOM_HEAD_MIN_WIDTH_SECONDS {
+        if !contained && phantom.end - phantom.start < SEAM_PHANTOM_HEAD_MIN_WIDTH_SECONDS {
             return false;
         }
         let chars: Vec<char> = current.text.chars().collect();
@@ -6075,6 +6126,148 @@ mod tests {
             "the phantom word window must not survive, got {:#?}",
             transcription
         );
+    }
+
+    #[test]
+    fn assembler_drops_contained_b_side_seam_phantom() {
+        // rye's shape: the committed "like," is confident and ends at the cut,
+        // and the new slice re-reads its tail as a short, weak "eh." wholly
+        // inside the committed window. The stretched-width gate is skipped for
+        // the contained shape -- the geometry already says it is the same
+        // audio -- so only the confidence ordering keeps the committed copy.
+        let mut assembler =
+            TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(0, 16_000 * 291),
+            text: "she's like,".to_string(),
+            segments: vec![absolute_segment(
+                "she's like,",
+                262.0,
+                291.0,
+                vec![
+                    word_conf("she's", 290.122, 290.362, 0.994),
+                    word_conf("like,", 290.362, 291.0, 0.996),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(16_000 * 290 + 8_000, 16_000 * 320),
+            text: "eh. Then, mom,".to_string(),
+            segments: vec![absolute_segment(
+                "eh. Then, mom,",
+                290.5,
+                320.0,
+                vec![
+                    word_conf("eh.", 290.798, 291.05, 0.502),
+                    word_conf("Then,", 292.234, 292.28, 0.838),
+                    word_conf("mom,", 292.28, 293.032, 0.972),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        let (transcription, stats) = assembler.into_parts();
+        assert_eq!(
+            stats.duplicate_merge_count, 1,
+            "one merge expected, got {:#?}",
+            transcription
+        );
+        assert!(
+            !transcription.text.contains("eh."),
+            "the contained re-read must not survive, got {:?}",
+            transcription.text
+        );
+        assert_eq!(transcription.segments[0].text, "she's like,");
+        assert!(
+            transcription.segments[1].text.starts_with("Then, mom,"),
+            "the remainder must resume at the first real word, got {:?}",
+            transcription.segments[1].text
+        );
+    }
+
+    #[test]
+    fn assembler_drops_contained_phantom_past_a_short_committed_tail() {
+        // warriors' shape: the committed "go." ends 0.23 s before its segment
+        // end (the cut left room after it), but the new slice's weak "Oh." is
+        // wholly inside "go."'s own window -- it overlaps the word, not the
+        // room after it -- so the clamp-at-segment-end test is skipped for the
+        // contained shape. The slice's committed frontier sits at 145.5, so
+        // the midpoint trim keeps the head and the phantom rule owns it.
+        let mut assembler =
+            TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(0, 16_000 * 145_500 / 1000),
+            text: "We gotta go.".to_string(),
+            segments: vec![absolute_segment(
+                "We gotta go.",
+                117.0,
+                146.0,
+                vec![
+                    word_conf("We", 145.122, 145.282, 0.999),
+                    word_conf("gotta", 145.282, 145.441, 0.998),
+                    word_conf("go.", 145.441, 145.770, 0.999),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(16_000 * 145, 16_000 * 175),
+            text: "Oh. He just".to_string(),
+            segments: vec![absolute_segment(
+                "Oh. He just",
+                145.0,
+                175.0,
+                vec![
+                    word_conf("Oh.", 145.638, 145.740, 0.019),
+                    word_conf("He", 147.79, 147.872, 0.997),
+                    word_conf("just", 147.872, 148.032, 1.0),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        let (transcription, stats) = assembler.into_parts();
+        assert_eq!(stats.duplicate_merge_count, 1);
+        assert!(
+            !transcription.text.contains("Oh."),
+            "the contained re-read must not survive, got {:?}",
+            transcription.text
+        );
+        assert!(transcription.segments[1].text.starts_with("He just"));
+    }
+
+    #[test]
+    fn assembler_encloses_words_in_the_segment() {
+        // C-ii: a word stitched in just outside its segment window widens the
+        // segment to enclose it; word order and word times are untouched.
+        let mut assembler =
+            TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
+        assembler.segments.push(Segment {
+            start: 10.0,
+            end: 20.0,
+            text: "b z a c".to_string(),
+            speaker: None,
+            speaker_label: None,
+            speaker_person_id: None,
+            speaker_snapshot_label: None,
+            words: vec![
+                word("b", 12.0, 13.0),
+                word("z", 9.0, 9.5),
+                word("a", 11.0, 12.0),
+                word("c", 21.0, 22.0),
+            ],
+        });
+        assembler.speaker_scope_by_segment.push(None);
+        let transcription = assembler.into_transcription();
+        let segment = &transcription.segments[0];
+        let texts: Vec<&str> = segment
+            .words
+            .iter()
+            .map(|word| word.word.as_str())
+            .collect();
+        assert_eq!(texts, ["b", "z", "a", "c"]);
+        assert_eq!(segment.words[1].start, 9.0);
+        assert_eq!(segment.start, 9.0);
+        assert_eq!(segment.end, 22.0);
     }
 
     #[test]
