@@ -331,6 +331,20 @@ fn units_text_similar(left: &str, right: &str) -> bool {
     dist <= 1 || (dist <= 2 && lc.min(rc) >= 4)
 }
 
+/// One unit is a strict affix of the other and long enough to be a split word
+/// rather than a function-word coincidence ("a" inside "and"). The seam pair
+/// merge treats this as the same word decoded twice, independent of which
+/// copy the confidence prefers.
+fn is_strict_affix_of(fragment: &str, whole: &str) -> bool {
+    fragment != whole
+        && fragment.chars().count() >= SEAM_FRAGMENT_MIN_UNIT_CHARS
+        && (whole.starts_with(fragment) || whole.ends_with(fragment))
+}
+
+/// Shortest affix that counts as a word fragment (see
+/// [`is_strict_affix_of`]).
+const SEAM_FRAGMENT_MIN_UNIT_CHARS: usize = 3;
+
 /// Levenshtein distance over char slices (units here are a few chars; the
 /// quadratic table is smaller than the words' own timestamp structs).
 fn edit_distance(a: &[char], b: &[char]) -> usize {
@@ -1420,60 +1434,86 @@ impl TranscriptAssembler {
         else {
             return false;
         };
+        // Fragment shape first: one strict affix of the other is the same word
+        // split by the cut, and the two copies rarely differ by the 0.3
+        // confidence margin the trust flip needs. The overlap requirement is
+        // the `head_idx` gate above (the head starts inside the committed
+        // word).
+        let committed_fragment = is_strict_affix_of(&committed_units[0], &head_units[0]);
+        let head_fragment = is_strict_affix_of(&head_units[0], &committed_units[0]);
+        if committed_fragment != head_fragment {
+            return if committed_fragment {
+                self.drop_committed_seam_tail()
+            } else {
+                self.drop_seam_head(current, head_idx)
+            };
+        }
         if head_confidence >= committed_confidence + SEAM_TRUST_FLIP_HEAD_MARGIN {
-            let Some(previous) = self.segments.last_mut() else {
-                return false;
-            };
-            if previous.words.len() <= 1 {
-                return false;
-            }
-            let keep = previous.words.len() - 1;
-            let chars: Vec<char> = previous.text.chars().collect();
-            let new_text = match leading_word_char_offset(&chars, &previous.words, keep) {
-                Some(offset) => chars[..offset]
-                    .iter()
-                    .collect::<String>()
-                    .trim()
-                    .to_string(),
-                None => crate::transcript_text::join_segment_texts(
-                    previous.words[..keep].iter().map(|word| word.word.as_str()),
-                ),
-            };
-            if new_text.trim().is_empty() {
-                return false;
-            }
-            previous.words.pop();
-            previous.text = new_text;
-            return true;
+            return self.drop_committed_seam_tail();
         }
         if committed_confidence >= head_confidence + SEAM_TRUST_FLIP_HEAD_MARGIN {
-            let chars: Vec<char> = current.text.chars().collect();
-            let start_off = match leading_word_char_offset(&chars, &current.words, head_idx) {
-                Some(offset) => offset,
-                None => return false,
-            };
-            let end_off = if head_idx + 1 < current.words.len() {
-                match leading_word_char_offset(&chars, &current.words, head_idx + 1) {
-                    Some(offset) => offset,
-                    None => return false,
-                }
-            } else {
-                chars.len()
-            };
-            let new_text: String = chars[..start_off]
-                .iter()
-                .chain(chars[end_off..].iter())
-                .collect::<String>()
-                .trim()
-                .to_string();
-            current.words.drain(head_idx..head_idx + 1);
-            if let Some(first) = current.words.first() {
-                current.start = first.start;
-            }
-            current.text = new_text;
-            return true;
+            return self.drop_seam_head(current, head_idx);
         }
         false
+    }
+
+    /// Drop the previous segment's last word (the committed side of a seam)
+    /// and re-derive its text. Returns `false` when there is nothing to drop.
+    fn drop_committed_seam_tail(&mut self) -> bool {
+        let Some(previous) = self.segments.last_mut() else {
+            return false;
+        };
+        if previous.words.len() <= 1 {
+            return false;
+        }
+        let keep = previous.words.len() - 1;
+        let chars: Vec<char> = previous.text.chars().collect();
+        let new_text = match leading_word_char_offset(&chars, &previous.words, keep) {
+            Some(offset) => chars[..offset]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_string(),
+            None => crate::transcript_text::join_segment_texts(
+                previous.words[..keep].iter().map(|word| word.word.as_str()),
+            ),
+        };
+        if new_text.trim().is_empty() {
+            return false;
+        }
+        previous.words.pop();
+        previous.text = new_text;
+        true
+    }
+
+    /// Drop the current segment's seam head word at `head_idx` and re-derive
+    /// its text. Returns `false` when the text cannot be rewritten.
+    fn drop_seam_head(&mut self, current: &mut Segment, head_idx: usize) -> bool {
+        let chars: Vec<char> = current.text.chars().collect();
+        let start_off = match leading_word_char_offset(&chars, &current.words, head_idx) {
+            Some(offset) => offset,
+            None => return false,
+        };
+        let end_off = if head_idx + 1 < current.words.len() {
+            match leading_word_char_offset(&chars, &current.words, head_idx + 1) {
+                Some(offset) => offset,
+                None => return false,
+            }
+        } else {
+            chars.len()
+        };
+        let new_text: String = chars[..start_off]
+            .iter()
+            .chain(chars[end_off..].iter())
+            .collect::<String>()
+            .trim()
+            .to_string();
+        current.words.drain(head_idx..head_idx + 1);
+        if let Some(first) = current.words.first() {
+            current.start = first.start;
+        }
+        current.text = new_text;
+        true
     }
 
     /// Merge two identical readings of one seam word by confidence. The
@@ -3929,6 +3969,57 @@ mod tests {
         assert!(
             text.contains("hope?") && text.contains("hose"),
             "near-tie similar pair must keep both copies, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn assembler_merges_seam_fragment_regardless_of_confidence_tie() {
+        // tomoe shape: the cut split "deadline"; A committed "dead-" clamped
+        // at the cut (59.0), B re-decoded the whole word starting inside it.
+        // The confidences are close (0.62 vs 0.70), so the trust flip would
+        // keep both -- but an affix fragment is the same word, not a second
+        // reading, so it is dropped.
+        let mut assembler =
+            TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(0, 16_000 * 59),
+            text: "The old dead".to_string(),
+            segments: vec![absolute_segment(
+                "The old dead",
+                57.5,
+                59.0,
+                vec![
+                    word_conf("The", 57.5, 57.8, 0.99),
+                    word_conf("old", 57.8, 58.2, 0.95),
+                    word_conf("dead-", 58.681, 59.0, 0.62),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        assembler.push_slice_result(SliceTranscript {
+            slice: slice(16_000 * 58, 16_000 * 90),
+            text: "deadline passed.".to_string(),
+            segments: vec![absolute_segment(
+                "deadline passed.",
+                58.798,
+                60.2,
+                vec![
+                    word_conf("deadline", 58.798, 59.356, 0.70),
+                    word_conf("passed.", 59.4, 60.2, 0.97),
+                ],
+            )],
+            time_domain: SegmentTimeDomain::AbsoluteOriginal,
+        });
+        let transcription = assembler.into_transcription();
+        let text: String = transcription
+            .segments
+            .iter()
+            .map(|segment| segment.text.clone())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("deadline") && !text.contains("dead-"),
+            "affix fragment must be merged into the whole word, got {text:?}"
         );
     }
 
