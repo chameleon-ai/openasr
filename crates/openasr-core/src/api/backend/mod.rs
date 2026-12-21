@@ -852,6 +852,12 @@ pub struct TranscriptionLongFormMetadata {
     pub skipped_silent_chunks: usize,
     pub duplicate_merge_count: usize,
     pub provenance: Vec<String>,
+    /// Length of the source audio in milliseconds, when the caller knew it.
+    /// The verbose JSON `duration` reports it even when the transcript stops
+    /// early (a VAD-gated or truncated tail), so the field describes the
+    /// recording rather than the decoded span. Milliseconds keep the struct
+    /// `Eq`; renderers convert to seconds.
+    pub audio_duration_ms: Option<u64>,
 }
 
 /// Why a decode stopped before it had described all the audio it was given.
@@ -1613,6 +1619,7 @@ mod tests {
                 skipped_silent_chunks: 0,
                 duplicate_merge_count: 0,
                 provenance: provenance.into_iter().map(str::to_owned).collect(),
+                audio_duration_ms: None,
             }),
             ..Default::default()
         }

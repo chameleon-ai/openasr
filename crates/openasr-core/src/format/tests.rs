@@ -296,6 +296,9 @@ fn renders_verbose_json_with_longform_metadata() {
             skipped_silent_chunks: 1,
             duplicate_merge_count: 2,
             provenance: vec!["core.longform.plan:auto".to_string()],
+            // Source length past the last segment's end (2.0): duration
+            // reports the recording, not just the decoded span.
+            audio_duration_ms: Some(12_345),
         }),
         language: None,
         ..Default::default()
@@ -305,6 +308,7 @@ fn renders_verbose_json_with_longform_metadata() {
     assert_eq!(parsed["longform"]["chunk_count"], 4);
     assert_eq!(parsed["longform"]["skipped_silent_chunks"], 1);
     assert_eq!(parsed["longform"]["duplicate_merge_count"], 2);
+    assert_eq!(parsed["duration"], 12.345);
 }
 
 #[test]
@@ -488,6 +492,7 @@ fn json_formats_report_a_truncated_decode() {
         provenance: vec![
             "core.native.decode.truncated:slices=3@12.5s:degenerate-repeat-guard:input=[42s,60s);single-pass@?:budget-exhausted:input=[0s,20s)".to_string(),
         ],
+        audio_duration_ms: None,
     });
     transcription.truncated_decodes = vec![
         TruncatedDecode {
@@ -558,6 +563,7 @@ fn json_omits_unproven_truncated_source_range() {
         provenance: vec![
             "core.native.decode.truncated:slices=1@?:budget-exhausted:input=[NaNs,1s)".to_string(),
         ],
+        audio_duration_ms: None,
     });
     transcription.truncated_decodes = vec![TruncatedDecode {
         slice_index: Some(1),

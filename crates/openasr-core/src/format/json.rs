@@ -50,9 +50,10 @@ pub(super) struct JsonTranscription<'a> {
 pub(super) struct VerboseJsonTranscription<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     language: Option<String>,
-    /// Transcribed duration in seconds (the last segment's end), the OpenAI
-    /// verbose_json `duration` field. Omitted when there are no timed
-    /// segments rather than fabricating a value.
+    /// Audio duration in seconds: the last segment's end, or the known source
+    /// length when that is longer (a VAD-gated or truncated tail). This is the
+    /// OpenAI verbose_json `duration` field, omitted when neither is known
+    /// rather than fabricating a value.
     #[serde(skip_serializing_if = "Option::is_none")]
     duration: Option<f32>,
     text: &'a str,
@@ -315,12 +316,25 @@ fn map_json_segments(
 }
 
 fn transcribed_duration_seconds(transcription: &Transcription) -> Option<f32> {
-    transcription
+    let transcribed = transcription
         .segments
         .iter()
         .map(|segment| segment.end)
         .filter(|end| end.is_finite() && *end >= 0.0)
-        .max_by(|left, right| left.total_cmp(right))
+        .max_by(|left, right| left.total_cmp(right));
+    // A longform run knows the source length even when the decoded span stops
+    // short; duration describes the recording, never less than what was
+    // transcribed.
+    let source = transcription
+        .longform
+        .as_ref()
+        .and_then(|metadata| metadata.audio_duration_ms)
+        .map(|millis| millis as f32 / 1000.0)
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
+    match (transcribed, source) {
+        (Some(transcribed), Some(source)) => Some(transcribed.max(source)),
+        (transcribed, source) => transcribed.or(source),
+    }
 }
 
 fn flattened_words(transcription: &Transcription) -> Vec<JsonWord<'_>> {

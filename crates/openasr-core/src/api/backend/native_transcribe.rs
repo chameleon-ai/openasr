@@ -4303,6 +4303,7 @@ fn run_native_transcription_impl(
                 skipped_silent_chunks: 0,
                 duplicate_merge_count: 0,
                 provenance: vec![provenance],
+                audio_duration_ms: None,
             });
         }
         truncated_decodes.push(TruncatedDecode {
@@ -5832,6 +5833,16 @@ fn prepare_native_transcription(
     reported_language: Option<String>,
     truncated_decodes: Vec<TruncatedDecode>,
 ) -> Transcription {
+    // The source length rides on the longform metadata so the verbose JSON
+    // `duration` describes the recording even when the decoded span stops
+    // short (VAD-gated head/tail, truncated slices).
+    let longform_metadata = longform_metadata.map(|mut metadata| {
+        if audio_duration_seconds.is_finite() && audio_duration_seconds > 0.0 {
+            metadata.audio_duration_ms =
+                Some((audio_duration_seconds * 1000.0).round() as u64);
+        }
+        metadata
+    });
     let mut transcription = with_longform_metadata(
         normalize_transcription_segments(transcription, 0.0, audio_duration_seconds),
         longform_metadata,
@@ -8630,6 +8641,7 @@ fn build_longform_metadata(
         skipped_silent_chunks,
         duplicate_merge_count,
         provenance,
+        audio_duration_ms: None,
     }
 }
 
