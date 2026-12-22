@@ -1871,6 +1871,7 @@ fn build_whisper_carry_prompt_token_ids_keeps_last_longform_tail() {
         .first_timestamp_token_id()
         .expect("first timestamp id");
     let request_options = GgmlAsrExecutionOptions {
+        rumble: Default::default(),
         language: None,
         task: crate::TranscriptionTask::Transcribe,
         prompt: None,
