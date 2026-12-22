@@ -165,3 +165,32 @@ impl NemotronTranscribeTokenizer {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
+
+/// Weight-free tokenizer for prompt-plan tests: one token per byte plus a
+/// single dummy merge, so every prompt character is encodable. The
+/// `<|audio|>` locator is deliberately absent from the vocab, matching a real
+/// pack (the prompt plan splits on it instead of tokenizing it).
+#[cfg(test)]
+pub(crate) fn byte_level_test_tokenizer() -> NemotronTranscribeTokenizer {
+    use crate::ggml_runtime::{GgufMetadata, GgufMetadataValue};
+    use std::collections::BTreeMap;
+
+    let tokens: Vec<String> = (0u16..=255)
+        .map(|byte| crate::models::gpt2_bpe::bytes_to_unicode(&[byte as u8]))
+        .collect();
+    let metadata = GgufMetadata::from_values_for_test(BTreeMap::from([
+        (
+            "tokenizer.ggml.model".to_string(),
+            GgufMetadataValue::String("gpt2".into()),
+        ),
+        (
+            "tokenizer.ggml.tokens".to_string(),
+            GgufMetadataValue::StringArray(tokens),
+        ),
+        (
+            "tokenizer.ggml.merges".to_string(),
+            GgufMetadataValue::StringArray(vec!["a b".into()]),
+        ),
+    ]));
+    NemotronTranscribeTokenizer::from_gguf_metadata(&metadata).expect("test tokenizer")
+}

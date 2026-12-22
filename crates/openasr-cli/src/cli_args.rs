@@ -261,7 +261,9 @@ pub(crate) struct LanguageTaskCliOptions {
     #[arg(long, short = 'l', value_name = "LANG")]
     pub(crate) language: Option<String>,
     /// Speech task: transcribe (keep the source language) or translate (to English).
-    /// Whisper-only; other families reject translate / a non-default language.
+    /// Translate is supported by Whisper and Nemotron 3.5 Transcribe; other
+    /// families reject it. Translate cannot be combined with word timestamps
+    /// or diarization.
     #[arg(long, value_parser = parse_transcription_task, value_name = "TASK")]
     pub(crate) task: Option<TranscriptionTask>,
 }

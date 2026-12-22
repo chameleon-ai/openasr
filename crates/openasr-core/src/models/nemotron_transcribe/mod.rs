@@ -15,10 +15,13 @@
 //! Bring-up state: the offline execution path (frontend -> PE encoder ->
 //! nemotron_h_moe trunk -> shared greedy driver -> verbatim transcript) is
 //! implemented; streaming is the shared snapshot driver (registration
-//! completeness, not a streaming-tuned latency claim). In-decoder speaker
-//! ids and the translation task remain unimplemented; the CTC timestamp head
-//! and word timestamps are implemented (verified against the oracle); the
-//! audit form stays honest about the rest.
+//! completeness, not a streaming-tuned latency claim). Speech translation is
+//! implemented as the SALM instruction task: X->English with automatic source
+//! detection, no source hint in the prompt, and no CTC alignment or decode
+//! recovery (the CTC head aligns source speech, not translated text).
+//! In-decoder speaker ids remain unverified; the CTC timestamp head and word
+//! timestamps are implemented (verified against the oracle); the audit form
+//! stays honest about the rest.
 
 pub(crate) mod capacity;
 pub(crate) mod ctc_align;

@@ -3669,10 +3669,11 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // constant's doc for the reasoning.
             execution_capabilities: NEMOTRON_TRANSCRIBE_EXECUTION_CAPABILITIES,
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
-            // The upstream model CAN translate speech ("Translate the audio into
-            // English."); this staged build cannot run any of it, so the
-            // translation task surface stays closed.
-            supports_translation_task: false,
+            // The SALM decoder translates by instruction ("Translate the audio into
+            // English."); OpenASR exposes the English target with automatic source
+            // detection. Word timestamps and in-decoder diarization are rejected for
+            // translation (the CTC head aligns source speech, not translated text).
+            supports_translation_task: true,
             supports_source_language_hint: true,
             adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
             prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
@@ -4125,7 +4126,7 @@ mod tests {
             (MIMO_ASR_GGML_ADAPTER_ID, false, false),
             (MOSS_TD_GGML_ADAPTER_ID, false, false),
             (GRANITE_SPEECH_GGML_ADAPTER_ID, false, false),
-            (NEMOTRON_TRANSCRIBE_GGML_ADAPTER_ID, false, true),
+            (NEMOTRON_TRANSCRIBE_GGML_ADAPTER_ID, true, true),
         ];
 
         for (adapter_id, supports_translation_task, supports_source_language_hint) in expected {

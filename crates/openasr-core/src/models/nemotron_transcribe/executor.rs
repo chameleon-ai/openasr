@@ -42,7 +42,7 @@ use super::prompt::{self, NemotronTranscribePromptError};
 use super::runtime_contract::NemotronTranscribeRuntimeContractError;
 use super::tokenizer::NemotronTranscribeTokenizer;
 
-use crate::api::backend::{Segment, Transcription};
+use crate::api::backend::{Segment, Transcription, TranscriptionTask};
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufRuntimeSourcePreflight};
 use crate::models::admitted_pinned_runtime_actor_pool::{
     AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
@@ -313,6 +313,49 @@ fn slice_is_audible(samples: &[f32]) -> bool {
     samples
         .iter()
         .any(|&sample| sample.abs() > NEMOTRON_AUDIBLE_SLICE_PEAK)
+}
+
+/// Whether CTC alignment (word timestamps, recovery evidence, guard-tail
+/// rescue) may run. Translated text is not an alignment of the source speech,
+/// so the CTC head cannot score it: translation keeps the transcript but
+/// disables every alignment-derived path.
+fn ctc_alignment_enabled(task: TranscriptionTask, word_timestamps: bool) -> bool {
+    word_timestamps && task != TranscriptionTask::Translate
+}
+
+/// Whether the decode recovery paths (temperature ladder, empty-transcript
+/// fallback) may run. Both adopt candidates on CTC evidence of the source
+/// speech, so they stay off for translations; in-decoder diarization has its
+/// own prompt and no recovery either.
+fn decode_recovery_enabled(task: TranscriptionTask, in_decoder_speakers: bool) -> bool {
+    task != TranscriptionTask::Translate && !in_decoder_speakers
+}
+
+/// Fail closed on request combinations the family cannot honor. Checked
+/// before any runtime work so a rejected request never loads a pack.
+fn reject_unsupported_request_options(
+    options: &crate::models::ggml_asr_executor::GgmlAsrExecutionOptions,
+) -> Result<(), NemotronTranscribeGgmlExecutorError> {
+    if options.task != TranscriptionTask::Translate {
+        return Ok(());
+    }
+    if options.in_decoder_speakers {
+        return Err(
+            NemotronTranscribeGgmlExecutorError::RequestOptionUnsupported {
+                option: "task=translate with diarization",
+                reason: "the translation prompt cannot carry in-decoder speaker tags",
+            },
+        );
+    }
+    if options.word_timestamps {
+        return Err(
+            NemotronTranscribeGgmlExecutorError::RequestOptionUnsupported {
+                option: "task=translate with word timestamps",
+                reason: "timestamps describe the source speech, not the translated text",
+            },
+        );
+    }
+    Ok(())
 }
 
 /// Truncated-slice tail-confidence floor (P0 #3): on a slice whose decode
@@ -884,6 +927,14 @@ pub(crate) enum NemotronTranscribeGgmlExecutorError {
     RuntimeOwnershipFailed { reason: String },
     #[error("nemotron-transcribe CTC word timestamps failed: {reason}")]
     WordTimestampsFailed { reason: String },
+    #[error(
+        "nemotron-transcribe does not support {option} for this request: {reason}. \
+         The request was rejected instead of silently ignoring the option."
+    )]
+    RequestOptionUnsupported {
+        option: &'static str,
+        reason: &'static str,
+    },
 }
 
 impl From<NemotronMelFrontendError> for NemotronTranscribeGgmlExecutorError {
@@ -1660,6 +1711,7 @@ impl NemotronTranscribeGgmlExecutor {
                 found: request.selected_family.adapter_id.to_string(),
             });
         }
+        reject_unsupported_request_options(&request.request_options)?;
         if request.prepared_audio.sample_rate_hz
             != super::frontend::NEMOTRON_TRANSCRIBE_SAMPLE_RATE_HZ
         {
@@ -1728,8 +1780,13 @@ impl NemotronTranscribeGgmlExecutor {
             .unstable_decode_text_observer()
             .cloned();
         let in_decoder_speakers = request.request_options.in_decoder_speakers;
+        let task = request.request_options.task;
         let language = request.request_options.language.clone();
         let word_timestamps = request.request_options.word_timestamps;
+        // Effective CTC switch: a translation is never aligned back onto the
+        // source speech, even though the caller's word-timestamp flag is kept
+        // for the fail-closed rejection above.
+        let alignment_enabled = ctc_alignment_enabled(task, word_timestamps);
         // P1 #8: the audibility override (no-voice and clean-stop-empty gates)
         // reads the slice's PCM inside the actor closure; own a copy so the
         // closure stays 'static like everything else it captures.
@@ -1784,14 +1841,12 @@ impl NemotronTranscribeGgmlExecutor {
                 }
 
                 // --- prompt ---
-                let instruction = if in_decoder_speakers {
-                    prompt::NEMOTRON_TRANSCRIBE_DIARIZE_PROMPT
-                } else {
-                    prompt::NEMOTRON_TRANSCRIBE_TRANSCRIBE_PROMPT
-                };
-                let plan = prompt::build_served_prompt(
+                // One selection function with the capacity planner: the
+                // instruction and hint here are exactly what sized the KV span.
+                let plan = prompt::build_request_prompt(
                     &prepared.tokenizer,
-                    instruction,
+                    task,
+                    in_decoder_speakers,
                     language.as_deref(),
                 )?;
                 let audio_rows = encoder_output.frames;
@@ -1850,7 +1905,7 @@ impl NemotronTranscribeGgmlExecutor {
                      time_offset: f64,
                      activity_from_frame: usize|
                      -> Option<NemotronCtcEvidence> {
-                        if !word_timestamps || state_frames == 0 {
+                        if !alignment_enabled || state_frames == 0 {
                             return None;
                         }
                         let transcript = clean_sot_transcript(text, &[]);
@@ -2208,7 +2263,8 @@ impl NemotronTranscribeGgmlExecutor {
                 // losing placed words or adding failed streams: unlike text
                 // length, that signal cannot be gamed by fluent hallucination.
                 let rungs = nemotron_temperature_ladder();
-                if needs_recovery && !rungs.is_empty() && !in_decoder_speakers {
+                if needs_recovery && !rungs.is_empty() && decode_recovery_enabled(task, in_decoder_speakers)
+                {
                     let incumbent = ctc_evidence(
                         &mut prepared.ctc_head,
                         &prepared.ctc_spm,
@@ -2338,7 +2394,8 @@ impl NemotronTranscribeGgmlExecutor {
                 // retry below instead, so the music/noise-tolerant prompt gets
                 // one shot at the whole slice (the CTC evidence gate still
                 // decides adoption; a music bed stays rejected).
-                let budget_cut_placed_no_words = primary_stop_was_budget_cut
+                let budget_cut_placed_no_words = task != TranscriptionTask::Translate
+                    && primary_stop_was_budget_cut
                     && truncated_coverage_seconds(
                         &nemotron_transcript_words(
                             &mut prepared.ctc_head,
@@ -2375,7 +2432,9 @@ impl NemotronTranscribeGgmlExecutor {
                     text.clear();
                 }
 
-                if (text.is_empty() || budget_cut_placed_no_words) && !in_decoder_speakers {
+                if (text.is_empty() || budget_cut_placed_no_words)
+                    && decode_recovery_enabled(task, in_decoder_speakers)
+                {
                     if !needs_recovery && !budget_cut_placed_no_words {
                         // Clean stop token with no output: respect the model's
                         // "nothing here" rather than inventing music/noise text.
@@ -2398,7 +2457,7 @@ impl NemotronTranscribeGgmlExecutor {
                         let fallback_plan = prompt::build_served_prompt(
                             &prepared.tokenizer,
                             prompt::NEMOTRON_TRANSCRIBE_FALLBACK_PROMPT,
-                            language.as_deref(),
+                            prompt::served_language_hint(task, language.as_deref()),
                         )?;
                         let fallback_result = decode_pass(
                             &mut prepared.decoder,
@@ -2545,7 +2604,7 @@ impl NemotronTranscribeGgmlExecutor {
                 let head_text_for_coverage = text.clone();
                 let mut continuation_words: Vec<crate::api::backend::WordTimestamp> = Vec::new();
                 let mut continuation_text = String::new();
-                let head_words_coverage_for_tail = if word_timestamps {
+                let head_words_coverage_for_tail = if alignment_enabled {
                     nemotron_transcript_words(
                         &mut prepared.ctc_head,
                         &prepared.ctc_spm,
@@ -2593,11 +2652,11 @@ impl NemotronTranscribeGgmlExecutor {
                 // says its words sit on real emission there. The tail decode
                 // never replaces the incumbent head; it only fills the hole.
                 eprintln!(
-                    "openasr_nemotron_transcribe stage=guard_tail event=gate stop_reason={:?} in_decoder_speakers={in_decoder_speakers} word_timestamps={word_timestamps} text_is_empty={}",
+                    "openasr_nemotron_transcribe stage=guard_tail event=gate stop_reason={:?} in_decoder_speakers={in_decoder_speakers} alignment_enabled={alignment_enabled} text_is_empty={}",
                     result.stop_reason,
                     text.is_empty()
                 );
-                if guard_cut && !in_decoder_speakers && word_timestamps {
+                if guard_cut && !in_decoder_speakers && alignment_enabled {
                     let head_coverage = head_words_coverage_for_tail;
                     let tail_seconds = match head_coverage {
                         Some(covered) => audio_duration_seconds - covered,
@@ -2630,7 +2689,7 @@ impl NemotronTranscribeGgmlExecutor {
                         let tail_plan = prompt::build_served_prompt(
                             &prepared.tokenizer,
                             prompt::NEMOTRON_TRANSCRIBE_FALLBACK_PROMPT,
-                            language.as_deref(),
+                            prompt::served_language_hint(task, language.as_deref()),
                         )?;
                         // Splice only the tail's encoder rows into the prompt:
                         // the decoder sees the uncovered audio from its first
@@ -2955,7 +3014,7 @@ impl NemotronTranscribeGgmlExecutor {
                     Vec<crate::api::backend::WordTimestamp>,
                     NemotronTranscribeGgmlExecutorError,
                 > {
-                    if !word_timestamps {
+                    if !alignment_enabled {
                         return Ok(Vec::new());
                     }
                     let transcript = clean_sot_transcript(&text, &[]);
@@ -3252,6 +3311,68 @@ mod tests {
     };
 
     use super::*;
+
+    /// A translation keeps the transcript but loses every CTC-derived path:
+    /// alignment/evidence, the guard-tail rescue, and the decode recovery
+    /// ladder/fallback. Transcription keeps the historical behavior.
+    #[test]
+    fn translation_disables_ctc_alignment_and_decode_recovery() {
+        use crate::api::backend::TranscriptionTask;
+        assert!(ctc_alignment_enabled(TranscriptionTask::Transcribe, true));
+        assert!(!ctc_alignment_enabled(TranscriptionTask::Transcribe, false));
+        assert!(!ctc_alignment_enabled(TranscriptionTask::Translate, true));
+        assert!(!ctc_alignment_enabled(TranscriptionTask::Translate, false));
+
+        assert!(decode_recovery_enabled(
+            TranscriptionTask::Transcribe,
+            false
+        ));
+        assert!(!decode_recovery_enabled(
+            TranscriptionTask::Transcribe,
+            true
+        ));
+        assert!(!decode_recovery_enabled(
+            TranscriptionTask::Translate,
+            false
+        ));
+        assert!(!decode_recovery_enabled(TranscriptionTask::Translate, true));
+    }
+
+    /// Translate cannot be combined with in-decoder diarization or word
+    /// timestamps; both are rejected by name before any runtime work.
+    #[test]
+    fn translation_rejects_diarization_and_word_timestamps() {
+        use crate::api::backend::TranscriptionTask;
+        use crate::models::ggml_asr_executor::GgmlAsrExecutionOptions;
+        let mut options = GgmlAsrExecutionOptions {
+            task: TranscriptionTask::Translate,
+            ..GgmlAsrExecutionOptions::default()
+        };
+        assert!(reject_unsupported_request_options(&options).is_ok());
+
+        options.in_decoder_speakers = true;
+        assert!(matches!(
+            reject_unsupported_request_options(&options),
+            Err(NemotronTranscribeGgmlExecutorError::RequestOptionUnsupported {
+                option,
+                ..
+            }) if option == "task=translate with diarization"
+        ));
+
+        options.in_decoder_speakers = false;
+        options.word_timestamps = true;
+        assert!(matches!(
+            reject_unsupported_request_options(&options),
+            Err(NemotronTranscribeGgmlExecutorError::RequestOptionUnsupported {
+                option,
+                ..
+            }) if option == "task=translate with word timestamps"
+        ));
+
+        // Transcription keeps accepting both combinations.
+        options.task = TranscriptionTask::Transcribe;
+        assert!(reject_unsupported_request_options(&options).is_ok());
+    }
 
     /// Retention is the default; either documented switch can turn it off and
     /// the disable switch wins over the enable one.

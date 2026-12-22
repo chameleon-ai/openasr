@@ -19,6 +19,7 @@
 use thiserror::Error;
 
 use super::tokenizer::NemotronTranscribeTokenizer;
+use crate::api::backend::TranscriptionTask;
 
 pub(crate) const NEMOTRON_TRANSCRIBE_CHAT_PREFIX: &str =
     "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n";
@@ -33,6 +34,13 @@ pub(crate) const NEMOTRON_TRANSCRIBE_AUDIO_LOCATOR: &str = "<|audio|>";
 /// clause is deliberate -- the earlier served default (which omitted it)
 /// sometimes produced prose voice annotations instead of speech.
 pub(crate) const NEMOTRON_TRANSCRIBE_TRANSCRIBE_PROMPT: &str = "Audio transcription. Language: as spoken. Wording: verbatim, including fillers and repetitions. Formatting: punctuation and capitalization. Output: transcript only. <|audio|>";
+/// Served translation prompt (reference `kTranslationPrompt`, a byte
+/// contract): English target, source language automatic. The source-language
+/// hint is never spliced into it (reference `plan_prompt` applies the hint
+/// only to transcription prompts). Do not paraphrase it: a model-card-style
+/// instruction is an A/B candidate, not the parity default.
+pub(crate) const NEMOTRON_TRANSCRIBE_TRANSLATE_PROMPT: &str =
+    "Translate the audio into English. <|audio|>";
 /// Diarize prompt (in-decoder speaker tags). Served only when the request
 /// asks for speaker diarization.
 pub(crate) const NEMOTRON_TRANSCRIBE_DIARIZE_PROMPT: &str = "Transcribe this audio. Include all spoken words and verbal fillers. Write numbers as spoken. Use no punctuation and no capitalization. Start every speaker turn with a speaker tag such as <spk:0>, <spk:1>, <spk:2>, etc.; assign one stable tag per speaker and keep speaker identities consistent. Output only the speaker-tagged transcript. <|audio|>";
@@ -151,6 +159,49 @@ fn normalize_language_tag(language: &str) -> Option<&'static str> {
 /// the caller handles by not consulting this).
 pub(crate) fn language_hint_sentence(language: &str) -> Option<String> {
     normalize_language_tag(language).map(|name| format!("The speech is in {name}."))
+}
+
+/// The served instruction for a request. Diarization keeps its own prompt;
+/// translation uses the English translation prompt; everything else is the
+/// transcription prompt.
+pub(crate) fn served_instruction(
+    task: TranscriptionTask,
+    in_decoder_speakers: bool,
+) -> &'static str {
+    if in_decoder_speakers {
+        NEMOTRON_TRANSCRIBE_DIARIZE_PROMPT
+    } else if task == TranscriptionTask::Translate {
+        NEMOTRON_TRANSCRIBE_TRANSLATE_PROMPT
+    } else {
+        NEMOTRON_TRANSCRIBE_TRANSCRIBE_PROMPT
+    }
+}
+
+/// The source-language hint applies only to the transcription instruction:
+/// the reference never names the source on a translation prompt.
+pub(crate) fn served_language_hint(
+    task: TranscriptionTask,
+    language: Option<&str>,
+) -> Option<&str> {
+    (task == TranscriptionTask::Transcribe)
+        .then_some(language)
+        .flatten()
+}
+
+/// Build the served prompt for one request's options. The executor and the
+/// capacity planner both call this so the prompt they decode and the KV span
+/// they plan can never disagree on instruction or language hint.
+pub(crate) fn build_request_prompt(
+    tokenizer: &NemotronTranscribeTokenizer,
+    task: TranscriptionTask,
+    in_decoder_speakers: bool,
+    language: Option<&str>,
+) -> Result<NemotronTranscribePromptPlan, NemotronTranscribePromptError> {
+    build_served_prompt(
+        tokenizer,
+        served_instruction(task, in_decoder_speakers),
+        served_language_hint(task, language),
+    )
 }
 
 /// Build the served instruction text with the locator (without the chat
@@ -299,6 +350,100 @@ pub(crate) fn is_near_digital_silence(samples: &[f32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_prompt_is_the_reference_byte_contract() {
+        assert_eq!(
+            served_instruction(TranscriptionTask::Translate, false),
+            "Translate the audio into English. <|audio|>"
+        );
+    }
+
+    #[test]
+    fn served_instruction_selects_by_task_and_diarization() {
+        assert_eq!(
+            served_instruction(TranscriptionTask::Transcribe, false),
+            NEMOTRON_TRANSCRIBE_TRANSCRIBE_PROMPT
+        );
+        assert_eq!(
+            served_instruction(TranscriptionTask::Translate, false),
+            NEMOTRON_TRANSCRIBE_TRANSLATE_PROMPT
+        );
+        for task in [TranscriptionTask::Transcribe, TranscriptionTask::Translate] {
+            assert_eq!(
+                served_instruction(task, true),
+                NEMOTRON_TRANSCRIBE_DIARIZE_PROMPT
+            );
+        }
+    }
+
+    #[test]
+    fn source_hint_applies_only_to_transcription() {
+        assert_eq!(
+            served_language_hint(TranscriptionTask::Transcribe, Some("fr")),
+            Some("fr")
+        );
+        assert_eq!(
+            served_language_hint(TranscriptionTask::Translate, Some("fr")),
+            None
+        );
+        assert_eq!(
+            served_language_hint(TranscriptionTask::Translate, None),
+            None
+        );
+        // The hint never changes the translation prompt bytes.
+        let hinted = build_served_instruction(
+            NEMOTRON_TRANSCRIBE_TRANSLATE_PROMPT,
+            served_language_hint(TranscriptionTask::Translate, Some("fr")),
+        )
+        .expect("translate prompt");
+        assert_eq!(hinted, NEMOTRON_TRANSCRIBE_TRANSLATE_PROMPT);
+    }
+
+    /// The capacity planner sizes the KV span from the same
+    /// [`build_request_prompt`] the executor decodes with. Pin what that
+    /// function selects per task so a planner that ignores the task (or hint)
+    /// cannot silently under-size a translation decode.
+    #[test]
+    fn request_prompt_matches_capacity_selection_for_both_tasks() {
+        let tokenizer = crate::models::nemotron_transcribe::tokenizer::byte_level_test_tokenizer();
+        for (task, language) in [
+            (TranscriptionTask::Transcribe, None),
+            (TranscriptionTask::Transcribe, Some("fr")),
+            (TranscriptionTask::Translate, None),
+            (TranscriptionTask::Translate, Some("fr")),
+        ] {
+            let plan = build_request_prompt(&tokenizer, task, false, language).expect("prompt");
+            let expected_instruction = if task == TranscriptionTask::Translate {
+                NEMOTRON_TRANSCRIBE_TRANSLATE_PROMPT
+            } else {
+                NEMOTRON_TRANSCRIBE_TRANSCRIBE_PROMPT
+            };
+            let expected_hint = (task == TranscriptionTask::Transcribe)
+                .then_some(language)
+                .flatten();
+            let expected = build_served_prompt(&tokenizer, expected_instruction, expected_hint)
+                .expect("expected prompt");
+            assert_eq!(plan.prefix_ids, expected.prefix_ids, "task={task:?}");
+            assert_eq!(plan.suffix_ids, expected.suffix_ids, "task={task:?}");
+            assert_eq!(plan.text, expected.text, "task={task:?}");
+        }
+        // The source hint must not move a translate prompt's token span.
+        let without =
+            build_request_prompt(&tokenizer, TranscriptionTask::Translate, false, None).unwrap();
+        let with =
+            build_request_prompt(&tokenizer, TranscriptionTask::Translate, false, Some("fr"))
+                .unwrap();
+        assert_eq!(without.prefix_ids, with.prefix_ids);
+        assert_eq!(without.suffix_ids, with.suffix_ids);
+        // ... while transcription still honors it.
+        let without =
+            build_request_prompt(&tokenizer, TranscriptionTask::Transcribe, false, None).unwrap();
+        let with =
+            build_request_prompt(&tokenizer, TranscriptionTask::Transcribe, false, Some("fr"))
+                .unwrap();
+        assert_ne!(without.prefix_ids, with.prefix_ids);
+    }
 
     #[test]
     fn language_hint_normalizes_and_matches() {

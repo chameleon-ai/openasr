@@ -1784,7 +1784,7 @@
         "supports_phrase_bias": false,
         "phrase_bias_strategy": "unsupported",
         "phrase_bias_required_tensor": null,
-        "supports_translation_task": false,
+        "supports_translation_task": true,
         "supports_source_language_hint": true,
         "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",

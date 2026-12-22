@@ -2597,6 +2597,24 @@ fn forced_aligner_audio_view(audio: &PcmBuffer, refine: bool) -> Option<PcmSlice
     refine.then(|| audio.full_slice())
 }
 
+/// Whether word timestamps must be forced on just to place subtitle cue
+/// boundaries. `DecodeInvariant` families produce words as free
+/// post-processing of the decode, so they are forced on and stripped again
+/// when the caller did not ask. Translations are excluded: their words would
+/// describe the source speech, not the translated text, and the family
+/// rejects the combination (SRT/VTT then uses proportional cue splitting).
+fn force_word_timestamps_for_segmentation(
+    strategy: crate::arch::OpenAsrWordTimestampStrategy,
+    requested: bool,
+    task: crate::TranscriptionTask,
+) -> bool {
+    matches!(
+        strategy,
+        crate::arch::OpenAsrWordTimestampStrategy::DecodeInvariant
+    ) && !requested
+        && task != crate::TranscriptionTask::Translate
+}
+
 fn run_native_transcription_impl(
     mut request: TranscriptionRequest,
     execution_services: &Arc<NativeExecutionServices>,
@@ -3082,10 +3100,14 @@ fn run_native_transcription_impl(
     // switch its decode path to collect cross-attention (which can perturb the
     // transcript), so it is left alone here and its cues fall back to
     // proportional splitting when a segment exceeds the caps.
-    let force_word_timestamps_for_segmentation = matches!(
+    // Translation output describes the source speech but is not an alignment of
+    // it, so a translation never gets the forced-for-segmentation flag (see the
+    // helper); the executor rejects explicit word timestamps with translate.
+    let force_word_timestamps_for_segmentation = force_word_timestamps_for_segmentation(
         selected_family.word_timestamps,
-        crate::arch::OpenAsrWordTimestampStrategy::DecodeInvariant
-    ) && !request.word_timestamps;
+        request.word_timestamps,
+        request.task.unwrap_or_default(),
+    );
     let external_speakers = speaker_plan == SpeakerPlan::External;
     request_options.word_timestamps =
         request.word_timestamps || external_speakers || force_word_timestamps_for_segmentation;
@@ -8937,6 +8959,37 @@ fn quant_tag_for_log(requested_model_id: &str, runtime_pack_path: &Path) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Forced-for-segmentation words exist to place subtitle cues. A
+    /// translation's words would describe the source speech, so the flag stays
+    /// off and SRT/VTT falls back to proportional splitting.
+    #[test]
+    fn translation_never_forces_word_timestamps_for_segmentation() {
+        use crate::TranscriptionTask;
+        use crate::arch::OpenAsrWordTimestampStrategy;
+        assert!(force_word_timestamps_for_segmentation(
+            OpenAsrWordTimestampStrategy::DecodeInvariant,
+            false,
+            TranscriptionTask::Transcribe,
+        ));
+        assert!(!force_word_timestamps_for_segmentation(
+            OpenAsrWordTimestampStrategy::DecodeInvariant,
+            false,
+            TranscriptionTask::Translate,
+        ));
+        // A caller-requested timestamp run is never "forced".
+        assert!(!force_word_timestamps_for_segmentation(
+            OpenAsrWordTimestampStrategy::DecodeInvariant,
+            true,
+            TranscriptionTask::Transcribe,
+        ));
+        // Decode-sensitive families keep their own decode path.
+        assert!(!force_word_timestamps_for_segmentation(
+            OpenAsrWordTimestampStrategy::DecodeSensitive,
+            false,
+            TranscriptionTask::Transcribe,
+        ));
+    }
 
     #[test]
     fn truncated_slice_source_range_maps_packed_window_to_original_audio() {

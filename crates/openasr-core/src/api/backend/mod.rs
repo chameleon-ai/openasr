@@ -1347,7 +1347,7 @@ pub(crate) fn reject_unsupported_task_or_language(
         return Err(BackendError::RequestOptionUnsupportedByModel {
             adapter: adapter_id,
             option: "task=translate",
-            reason: "Speech translation is only available on multilingual Whisper packs.",
+            reason: "Speech translation is not supported by this model family.",
         });
     }
     reject_unsupported_language(adapter_id, language_mode, language)
@@ -1920,33 +1920,53 @@ mod tests {
     }
 
     #[test]
-    fn translate_gate_is_whisper_only() {
-        use crate::arch::{COHERE_TRANSCRIBE_GGML_ADAPTER_ID, WHISPER_GGML_ADAPTER_ID};
-        // Whisper honors translate.
-        assert!(
+    fn translate_gate_matches_family_capability_matrix() {
+        use crate::arch::{
+            COHERE_TRANSCRIBE_GGML_ADAPTER_ID, MOONSHINE_GGML_ADAPTER_ID,
+            NEMOTRON_TRANSCRIBE_GGML_ADAPTER_ID, WHISPER_GGML_ADAPTER_ID,
+        };
+        let translate = |adapter, mode| {
             reject_unsupported_task_or_language(
-                WHISPER_GGML_ADAPTER_ID,
-                LanguageMode::DetectAndSpecify,
+                adapter,
+                mode,
                 TranscriptionTask::Translate,
                 Some("fr"),
             )
-            .is_ok()
-        );
-        // Cohere takes a source language but cannot translate.
-        assert!(matches!(
-            reject_unsupported_task_or_language(
-                COHERE_TRANSCRIBE_GGML_ADAPTER_ID,
+        };
+        // Whisper keeps its native X->English translation.
+        assert!(translate(WHISPER_GGML_ADAPTER_ID, LanguageMode::DetectAndSpecify).is_ok());
+        // Nemotron translates by instruction; a source hint is accepted at the
+        // gate and simply not added to the translation prompt by the executor.
+        assert!(
+            translate(
+                NEMOTRON_TRANSCRIBE_GGML_ADAPTER_ID,
                 LanguageMode::SpecifyOnly {
                     default_language: "en"
                 },
-                TranscriptionTask::Translate,
-                None,
+            )
+            .is_ok()
+        );
+        // Families without a translate task still reject it, naming the task.
+        for (adapter, mode) in [
+            (
+                COHERE_TRANSCRIBE_GGML_ADAPTER_ID,
+                LanguageMode::SpecifyOnly {
+                    default_language: "en",
+                },
             ),
-            Err(BackendError::RequestOptionUnsupportedByModel {
-                option: "task=translate",
-                ..
-            })
-        ));
+            (
+                MOONSHINE_GGML_ADAPTER_ID,
+                LanguageMode::FixedMonolingual { language: "en" },
+            ),
+        ] {
+            assert!(matches!(
+                translate(adapter, mode),
+                Err(BackendError::RequestOptionUnsupportedByModel {
+                    option: "task=translate",
+                    ..
+                })
+            ));
+        }
         // Unknown adapters fail closed because capability lookup has no
         // descriptor to authorize the task.
         assert!(matches!(
@@ -1961,6 +1981,16 @@ mod tests {
                 ..
             })
         ));
+        // The default task is untouched even on a family that cannot translate.
+        assert!(
+            reject_unsupported_task_or_language(
+                MOONSHINE_GGML_ADAPTER_ID,
+                LanguageMode::FixedMonolingual { language: "en" },
+                TranscriptionTask::Transcribe,
+                Some("en"),
+            )
+            .is_ok()
+        );
     }
 
     #[test]

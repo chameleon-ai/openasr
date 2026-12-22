@@ -115,22 +115,33 @@ pub(crate) fn plan_nemotron_transcribe_decoder_state(
             reason: error.to_string(),
         },
     )?;
-    let prompt = super::prompt::build_served_prompt(
-        &tokenizer,
-        super::prompt::NEMOTRON_TRANSCRIBE_TRANSCRIBE_PROMPT,
-        input.request_options.language.as_deref(),
-    )
-    .map_err(
-        |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
+    let prompt = decoder_state_prompt(&tokenizer, input.request_options).map_err(|error| {
+        GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
             family,
             reason: error.to_string(),
-        },
-    )?;
+        }
+    })?;
     plan_nemotron_transcribe_decoder_state_with_components(
         input,
         metadata,
         prompt.prefix_ids.len(),
         prompt.suffix_ids.len(),
+    )
+}
+
+/// The served prompt for this request, selected exactly as the executor will:
+/// the task picks the instruction, the language hint applies to transcription
+/// only, and diarization keeps its own instruction.
+fn decoder_state_prompt(
+    tokenizer: &super::tokenizer::NemotronTranscribeTokenizer,
+    request_options: &crate::models::ggml_asr_executor::GgmlAsrExecutionOptions,
+) -> Result<super::prompt::NemotronTranscribePromptPlan, super::prompt::NemotronTranscribePromptError>
+{
+    super::prompt::build_request_prompt(
+        tokenizer,
+        request_options.task,
+        request_options.in_decoder_speakers,
+        request_options.language.as_deref(),
     )
 }
 
@@ -227,5 +238,48 @@ impl DecoderStateTopology for NemotronTranscribeDecoderStateTopology {
                         prompt token span; generation budget is the served 6 tokens/s rule",
             },
         )?])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::backend::TranscriptionTask;
+    use crate::models::ggml_asr_executor::GgmlAsrExecutionOptions;
+
+    /// The KV span is sized from the same served prompt the executor decodes.
+    /// A planner that ignored the task (or applied the source hint to a
+    /// translation) would plan a span for a different prompt than the one the
+    /// decoder prefills, so pin the selection here, on the capacity side.
+    #[test]
+    fn decoder_state_prompt_follows_the_request_task_and_hint() {
+        let tokenizer = super::super::tokenizer::byte_level_test_tokenizer();
+        let mut options = GgmlAsrExecutionOptions {
+            language: Some("fr".into()),
+            ..GgmlAsrExecutionOptions::default()
+        };
+        let transcribe = decoder_state_prompt(&tokenizer, &options).expect("transcribe prompt");
+        assert!(
+            transcribe
+                .text
+                .contains("The speech is in French. <|audio|>"),
+            "transcription keeps the source hint: {}",
+            transcribe.text
+        );
+
+        options.task = TranscriptionTask::Translate;
+        let translate = decoder_state_prompt(&tokenizer, &options).expect("translate prompt");
+        assert_eq!(
+            translate.text,
+            "Translate the audio into English. <|audio|>"
+        );
+        assert_ne!(translate.prefix_ids, transcribe.prefix_ids);
+
+        // The source hint must not move the translate span.
+        options.language = None;
+        let translate_no_hint =
+            decoder_state_prompt(&tokenizer, &options).expect("translate prompt");
+        assert_eq!(translate.prefix_ids, translate_no_hint.prefix_ids);
+        assert_eq!(translate.suffix_ids, translate_no_hint.suffix_ids);
     }
 }
