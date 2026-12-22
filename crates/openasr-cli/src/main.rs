@@ -523,6 +523,7 @@ async fn run() -> Result<()> {
             ffmpeg_bin,
             diarize,
             anonymous_diarize,
+            diarization_only,
             speaker_segmenter,
             speakers,
             no_punctuate,
@@ -549,6 +550,7 @@ async fn run() -> Result<()> {
                     runtime_paths: RuntimePathOverrides { ffmpeg_bin },
                     diarize,
                     anonymous_diarize,
+                    diarization_only,
                     speaker_segmenter,
                     speakers,
                     punctuate: !no_punctuate,
@@ -1536,6 +1538,7 @@ fn transcribe(
     // ignoring them (fail-closed). Checked before any pack install or network.
     if options.benchmark
         && (separate
+            || options.diarization_only
             || options.word_timestamps_mode.is_some()
             || options.adapter.is_some()
             || options.rumble != openasr_core::RumbleOptions::default()
@@ -1545,7 +1548,7 @@ fn transcribe(
     {
         return Err(consent::CliExit::new(
             consent::ExitCode::InputError,
-            "--benchmark measures plain transcription timing; remove --diarize, --anonymous-diarize, --word-timestamps, --adapter, --hotword, --digits, --filler, --verbatim, --language, and --task.".to_string(),
+            "--benchmark measures plain transcription timing; remove --diarize, --anonymous-diarize, --diarization-only, --word-timestamps, --adapter, --hotword, --digits, --filler, --verbatim, --language, and --task.".to_string(),
         )
         .into());
     }
@@ -1802,6 +1805,7 @@ fn transcribe(
         .with_phrase_bias(phrase_bias)
         .with_voice_id(options.diarize)
         .with_anonymous_diarize(options.anonymous_diarize)
+        .with_diarization_only(options.diarization_only)
         .with_voice_id_embedder(document.preferences.voice_id_embedder)
         .with_voice_id_segmenter(document.preferences.voice_id_segmenter)
         .with_diarize_speakers(options.speakers)

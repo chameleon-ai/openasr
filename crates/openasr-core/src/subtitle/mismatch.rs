@@ -373,6 +373,7 @@ mod tests {
             .map(|index| {
                 let start = index as f32 * step;
                 WordTimestamp {
+                    speaker: None,
                     word: format!("w{index}"),
                     start,
                     end: start + step * 0.8,
@@ -407,6 +408,7 @@ mod tests {
     fn collapsed_bins_are_rejected() {
         let words = (0..12)
             .map(|index| WordTimestamp {
+                speaker: None,
                 word: format!("w{index}"),
                 start: 0.0,
                 end: 0.08,
@@ -454,6 +456,7 @@ mod tests {
             .map(|index| {
                 let start = index as f32 * 0.2;
                 WordTimestamp {
+                    speaker: None,
                     word: format!("w{index}"),
                     start,
                     end: start,
@@ -481,12 +484,14 @@ mod tests {
     fn pause_longer_than_four_seconds_is_not_a_mismatch() {
         let transcription = transcription_with_words(vec![
             WordTimestamp {
+                speaker: None,
                 word: "hello".into(),
                 start: 0.0,
                 end: 0.4,
                 confidence: None,
             },
             WordTimestamp {
+                speaker: None,
                 word: "world".into(),
                 start: 6.0,
                 end: 6.5,
@@ -501,6 +506,7 @@ mod tests {
     fn four_words_on_one_bin_are_collapsed() {
         let words = (0..4)
             .map(|index| WordTimestamp {
+                speaker: None,
                 word: format!("w{index}"),
                 start: 0.0,
                 end: 0.08,
@@ -577,6 +583,7 @@ mod tests {
         let collapsed = transcription_with_words(
             (0..8)
                 .map(|index| WordTimestamp {
+                    speaker: None,
                     word: format!("x{index}"),
                     start: 0.0,
                     end: 0.08,
@@ -662,6 +669,7 @@ mod tests {
         let collapsed = transcription_with_words(
             (0..8)
                 .map(|index| WordTimestamp {
+                    speaker: None,
                     word: format!("x{index}"),
                     start: 0.0,
                     end: 0.08,

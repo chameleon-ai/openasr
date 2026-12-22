@@ -331,6 +331,10 @@ pub struct NativeAsrRequestOptions {
     /// see `TranscriptionRequest::word_timestamps_refine`. Offline-only:
     /// streaming sessions never consult this field.
     pub word_timestamps_refine: bool,
+    /// Return the speaker timeline only (the family's diarization branch runs,
+    /// the decoder does not). Offline-only; see
+    /// `TranscriptionRequest::diarization_only`.
+    pub diarization_only: bool,
     /// Public execution target, including a physical GPU id. When set, native
     /// streaming uses Exact pin instead of the coarse hardware target.
     pub execution_target: Option<crate::ExecutionTarget>,
@@ -622,6 +626,7 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
             voice_id,
             anonymous_diarize,
             return_speaker_embeddings,
+            diarization_only,
             voice_id_segmenter,
             voice_id_embedder,
             diarize_speakers,
@@ -648,6 +653,7 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
                 anonymous_diarize,
                 diarize_speakers,
                 return_speaker_embeddings,
+                diarization_only,
                 partial_results: false,
                 word_timestamps,
                 word_timestamps_refine,

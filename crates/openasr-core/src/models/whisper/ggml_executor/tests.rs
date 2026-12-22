@@ -1785,6 +1785,7 @@ fn build_whisper_initial_prompt_tokens_prefers_direct_prompt_token_ids() {
     let (execution, tokenizer) = whisper_execution_and_tokenizer_fixture();
     let direct_prompt_tokens = vec![9, 10, 11, 12];
     let request_options = GgmlAsrExecutionOptions {
+        diarization_only: false,
         prompt: Some("hello world".to_string()),
         prompt_token_ids: Some(direct_prompt_tokens.clone()),
         longform: Some(crate::LongFormOptions::default()),
@@ -1881,6 +1882,8 @@ fn build_whisper_carry_prompt_token_ids_keeps_last_longform_tail() {
         word_timestamps: false,
         word_timestamps_forced_for_diarization: false,
         in_decoder_speakers: false,
+        speaker_timeline_requested: false,
+        diarization_only: false,
         longform: Some(crate::LongFormOptions::default()),
         longform_chunk_count_hint: None,
         concurrent_slice_width: 0,
@@ -2979,6 +2982,7 @@ fn degenerate_tail_region_silence_refuses_when_silence_cannot_be_confirmed() {
 /// degenerate-tail splice tests self-contained).
 fn word_ts(word: &str, start: f32, end: f32) -> crate::WordTimestamp {
     crate::WordTimestamp {
+        speaker: None,
         word: word.to_string(),
         start,
         end,
@@ -4311,6 +4315,7 @@ fn dominant_cycle_stripping_shapes() {
 
 fn head_skip_word(word: &str, start: f32, end: f32) -> crate::WordTimestamp {
     crate::WordTimestamp {
+        speaker: None,
         word: word.to_string(),
         start,
         end,
@@ -4320,6 +4325,7 @@ fn head_skip_word(word: &str, start: f32, end: f32) -> crate::WordTimestamp {
 
 fn hole_word(word: &str, start: f32, end: f32, confidence: f32) -> crate::WordTimestamp {
     crate::WordTimestamp {
+        speaker: None,
         word: word.to_string(),
         start,
         end,

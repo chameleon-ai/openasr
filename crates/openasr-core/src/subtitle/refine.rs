@@ -29,12 +29,14 @@ mod tests {
                     speaker_snapshot_label: Some("Alice".to_string()),
                     words: vec![
                         WordTimestamp {
+                            speaker: None,
                             word: "hello".into(),
                             start: 0.0,
                             end: 0.5,
                             confidence: None,
                         },
                         WordTimestamp {
+                            speaker: None,
                             word: "world.".into(),
                             start: 0.55,
                             end: 1.2,
@@ -52,12 +54,14 @@ mod tests {
                     speaker_snapshot_label: None,
                     words: vec![
                         WordTimestamp {
+                            speaker: None,
                             word: "other".into(),
                             start: 1.5,
                             end: 2.0,
                             confidence: None,
                         },
                         WordTimestamp {
+                            speaker: None,
                             word: "speaker".into(),
                             start: 2.1,
                             end: 2.8,

@@ -318,6 +318,7 @@ pub(crate) fn interpolate_word_timestamps(
     synthesize_tokens(&chars, start, end)
         .into_iter()
         .map(|token| crate::WordTimestamp {
+            speaker: None,
             word: chars[token.char_start..token.char_end].iter().collect(),
             start: token.start,
             end: token.end,
@@ -881,6 +882,7 @@ mod tests {
 
     fn word(text: &str, start: f32, end: f32) -> WordTimestamp {
         WordTimestamp {
+            speaker: None,
             word: text.to_string(),
             start,
             end,

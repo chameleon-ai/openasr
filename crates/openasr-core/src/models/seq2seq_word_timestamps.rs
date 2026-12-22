@@ -455,6 +455,7 @@ fn word_centers_to_timestamps(
         let start = start.clamp(segment_start, segment_end);
         let end = end.clamp(start, segment_end);
         timestamps.push(WordTimestamp {
+            speaker: None,
             word: word.word.clone(),
             start,
             end,

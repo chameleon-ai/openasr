@@ -1076,7 +1076,7 @@ fn file_policy_gate_distinguishes_production_dispatch_from_fixtures() {
             if "whisper" != family.model_architecture {}
             match model_architecture { "a" | "b" => true, "c" => false, _ => false };
             if provider_name == "CUDA" {}
-            let _ = OpenAsrExecutionContract { phrase_bias: strategy, ..base.execution_contract };
+            let _ = OpenAsrExecutionContract { in_model_speaker_timeline: false, phrase_bias: strategy, ..base.execution_contract };
         }
     });
     assert_eq!(

@@ -1111,6 +1111,7 @@ mod tests {
         let start_word = (audio.samples_f32[0] * 32768.0).round() as usize - 1;
         let words: Vec<crate::WordTimestamp> = (0..n)
             .map(|i| crate::WordTimestamp {
+                speaker: None,
                 word: format!("w{}", start_word + i),
                 start: (i as f32) * 0.02,
                 end: ((i + 1) as f32) * 0.02,

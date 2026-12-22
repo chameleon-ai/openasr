@@ -38,6 +38,8 @@ pub(crate) mod package_import;
 pub(crate) mod prompt;
 pub(crate) mod runtime_contract;
 pub(crate) mod slice;
+pub(crate) mod speaker_stream;
+pub(crate) mod speaker_turns;
 pub(crate) mod tokenizer;
 
 pub(crate) use executor::NemotronTranscribeGgmlExecutor;

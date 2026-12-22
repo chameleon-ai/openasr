@@ -1771,6 +1771,7 @@ mod tests {
                 speaker_person_id: None,
                 speaker_snapshot_label: None,
                 words: vec![WordTimestamp {
+                    speaker: None,
                     word: "hello".to_string(),
                     start: 0.0,
                     end: 0.5,
@@ -2321,6 +2322,7 @@ mod tests {
                     speaker_person_id: None,
                     speaker_snapshot_label: None,
                     words: vec![WordTimestamp {
+                        speaker: None,
                         word: "hello".into(),
                         start: 0.0,
                         end: 0.5,
@@ -2345,12 +2347,14 @@ mod tests {
                 speaker_snapshot_label: Some("Alice".into()),
                 words: vec![
                     WordTimestamp {
+                        speaker: None,
                         word: "hello".into(),
                         start: 0.05,
                         end: 0.45,
                         confidence: None,
                     },
                     WordTimestamp {
+                        speaker: None,
                         word: "world".into(),
                         start: 0.5,
                         end: 1.1,

@@ -88,7 +88,7 @@ fn digit_value(cp: u32) -> i32 {
 
 /// `<spk:(\d+)>` case-insensitively (with Python's s/k Unicode folds) at
 /// `bytes[i]`; returns (end byte, saturated tag number).
-fn speaker_tag_at(bytes: &[u8], i: usize) -> Option<(usize, i32)> {
+pub(crate) fn speaker_tag_at(bytes: &[u8], i: usize) -> Option<(usize, i32)> {
     if bytes[i] != b'<' {
         return None;
     }

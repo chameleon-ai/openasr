@@ -80,6 +80,7 @@ fn cohere_dtw_onset_lead_grows_with_density_above_the_knee() {
 
 fn word(word: &str, start: f32, end: f32) -> WordTimestamp {
     WordTimestamp {
+        speaker: None,
         word: word.to_string(),
         start,
         end,

@@ -549,6 +549,7 @@ fn ms_to_seconds(ms: u64) -> f32 {
 
 fn realtime_word_to_timestamp(word: &RealtimeTranscriptWord) -> crate::WordTimestamp {
     crate::WordTimestamp {
+        speaker: None,
         word: word.word.clone(),
         start: ms_to_seconds(word.start_ms),
         end: ms_to_seconds(word.end_ms),

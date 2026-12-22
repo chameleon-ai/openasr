@@ -1881,6 +1881,7 @@ fn native_offline_request_to_transcription_request(
                 anonymous_diarize,
                 diarize_speakers,
                 return_speaker_embeddings,
+                diarization_only,
                 partial_results: _,
                 word_timestamps,
                 word_timestamps_refine,
@@ -1925,6 +1926,7 @@ fn native_offline_request_to_transcription_request(
         voice_id,
         anonymous_diarize,
         return_speaker_embeddings,
+        diarization_only,
         voice_id_segmenter,
         voice_id_embedder,
         diarize_speakers,
@@ -2217,8 +2219,15 @@ impl RecordingRequirements {
                 reason: "Nemotron cannot replace in-decoder speaker segmentation".into(),
             });
         }
+        // In-decoder families separate speakers in their own decode. Anonymous
+        // diarization of one therefore needs no acoustic embedder: it is only
+        // required to name enrolled people (or export centroids), which the
+        // `anonymous` flag says was not asked for.
+        let in_decoder = self.diarize && !roles.contains(&SpeakerSegmenter);
         let has_embedder = self.diarize
-            && ((nemotron && anonymous) || recording_embedder_installed(self.embedder)?);
+            && ((nemotron && anonymous)
+                || (anonymous && in_decoder)
+                || recording_embedder_installed(self.embedder)?);
         let segmenter = if !nemotron && roles.contains(&SpeakerSegmenter) {
             crate::diarize::segment::selected_segmenter_pack(self.segmenter)
         } else {

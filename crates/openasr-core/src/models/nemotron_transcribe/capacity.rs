@@ -126,6 +126,7 @@ pub(crate) fn plan_nemotron_transcribe_decoder_state(
         metadata,
         prompt.prefix_ids.len(),
         prompt.suffix_ids.len(),
+        input.request_options.diarization_only,
     )
 }
 
@@ -150,6 +151,7 @@ fn plan_nemotron_transcribe_decoder_state_with_components(
     metadata: super::runtime_contract::NemotronTranscribeExecutionMetadata,
     prefix_positions: usize,
     suffix_positions: usize,
+    diarization_only: bool,
 ) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
     let family = "nemotron-transcribe";
     let _ = metadata;
@@ -172,16 +174,25 @@ fn plan_nemotron_transcribe_decoder_state_with_components(
     // deriving it from each slice's sample count drifts the key with slice
     // length and builds a new actor (with new graph buffers) per slice.
     // The envelope is the longform window ceiling, so it covers every slice.
-    let envelope = input.envelope.maximum_invocation();
-    let seconds = envelope.samples() as f32 / envelope.sample_rate_hz().get() as f32;
-    let budget = output_budget_for_seconds(seconds);
-    let prompt_positions = packed_prompt_position_estimate(
-        envelope.sample_rate_hz().get(),
-        envelope.samples(),
-        prefix_positions,
-        suffix_positions,
-    )
-    .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })?;
+    //
+    // A diarization-only request never runs the decoder: the speaker pass is
+    // window-bounded on its own, so the KV span is one position regardless of
+    // how long the recording is.
+    let (prompt_positions, budget) = if diarization_only {
+        (1, 1)
+    } else {
+        let envelope = input.envelope.maximum_invocation();
+        let seconds = envelope.samples() as f32 / envelope.sample_rate_hz().get() as f32;
+        let budget = output_budget_for_seconds(seconds);
+        let prompt_positions = packed_prompt_position_estimate(
+            envelope.sample_rate_hz().get(),
+            envelope.samples(),
+            prefix_positions,
+            suffix_positions,
+        )
+        .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })?;
+        (prompt_positions, budget)
+    };
     let topology =
         NemotronTranscribeDecoderStateTopology::new(prompt_positions, budget, attention_layers);
     crate::capacity::topology::DecoderStatePlan::build(&topology, input.invocation, input.envelope)

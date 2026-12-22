@@ -2360,18 +2360,21 @@ fn realtime_words_from_transcription_maps_seconds_to_milliseconds() {
             speaker_snapshot_label: None,
             words: vec![
                 WordTimestamp {
+                    speaker: None,
                     word: "hello".to_string(),
                     start: 0.12,
                     end: 0.345,
                     confidence: None,
                 },
                 WordTimestamp {
+                    speaker: None,
                     word: "world".to_string(),
                     start: 0.345,
                     end: 0.9,
                     confidence: None,
                 },
                 WordTimestamp {
+                    speaker: None,
                     word: "clamped".to_string(),
                     start: 1.0,
                     end: 0.5,

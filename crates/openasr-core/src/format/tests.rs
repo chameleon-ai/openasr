@@ -107,12 +107,14 @@ fn word_sample() -> Transcription {
             speaker_snapshot_label: None,
             words: vec![
                 WordTimestamp {
+                    speaker: None,
                     word: "hello".to_string(),
                     start: 0.0,
                     end: 0.4,
                     confidence: None,
                 },
                 WordTimestamp {
+                    speaker: None,
                     word: "world".to_string(),
                     start: 0.4,
                     end: 1.0,
@@ -194,6 +196,35 @@ fn renders_verbose_json() {
     assert!(parsed.get("language").is_none());
     assert!(parsed.get("speaker_embeddings").is_none());
     assert!(parsed.get("speaker_embedding_space").is_none());
+}
+
+#[test]
+fn renders_verbose_json_diarization_and_word_speakers() {
+    let mut transcription = sample();
+    transcription.diarization = vec![crate::api::backend::DiarizationTurn {
+        speaker: "SPEAKER_02".to_string(),
+        start: 0.0,
+        end: 1.2,
+        overlap: true,
+    }];
+    transcription.segments[0].words = vec![WordTimestamp {
+        word: "hello".to_string(),
+        start: 0.0,
+        end: 0.4,
+        confidence: None,
+        speaker: Some("SPEAKER_02".to_string()),
+    }];
+    let rendered = render_transcription(&transcription, ResponseFormat::VerboseJson).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(parsed["diarization"][0]["speaker"], "SPEAKER_02");
+    assert_eq!(parsed["diarization"][0]["start"], 0.0);
+    assert_eq!(parsed["diarization"][0]["end"], 1.2);
+    assert_eq!(parsed["diarization"][0]["overlap"], true);
+    assert_eq!(parsed["segments"][0]["words"][0]["speaker"], "SPEAKER_02");
+    assert_eq!(parsed["words"][0]["speaker"], "SPEAKER_02");
+    // The plain json format stays free of the verbose-only turn list.
+    let plain = render_transcription(&transcription, ResponseFormat::Json).unwrap();
+    assert!(!plain.contains("\"diarization\""));
 }
 
 fn speaker_embedding_sample() -> Transcription {

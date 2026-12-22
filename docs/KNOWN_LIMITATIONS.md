@@ -31,6 +31,17 @@ for the code map and [Roadmap](ROADMAP.md) for development priorities.
   same Hybrid lane by default, but has no CUDA hardware receipt yet. The planner
   predicts both AD tiers fit a 10 GB card with 23 of 24 expert blocks offloaded
   at a 10-11 s slice; this is arithmetic, not a hardware measurement.
+  In-model speaker diarization is available for this family: `--anonymous-diarize`
+  returns `SPEAKER_NN` turn segments with per-word speaker labels instead of raw
+  `<spk:N>` tags, and `--diarization-only` returns the overlap-aware speaker
+  timeline with no transcript. The decoder runs the plain prompt and speakers
+  come from a whole-recording Sortformer pass; `--diarize` uses the same
+  timeline and additionally needs the ReDimNet2 pack to name enrolled people.
+  Labels are recording-local and consistent across the recording. Measured DER
+  on ad_q2_0_m/HIP: 0.26 on the 60 s AMI excerpt and 0.03-0.18 across four
+  NOTSOFAR-1 meetings (exact speaker count on all four). Overlapping speech is
+  under-detected, and more than eight speakers, an enforced exact speaker
+  count, and identity across separate recordings are not supported.
 - `GET /v1/models` and other served-identity listings verify GGUF metadata
   and the CAS path digest of the bound pack. They do not re-hash a multi-GB
   object on every read. Full-file integrity is `openasr model-pack verify`.

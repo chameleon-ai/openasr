@@ -2448,6 +2448,7 @@ fn cohere_pad_word_windows_with_pads(
         .map(|word| {
             let end = (word.end + offset_pad).min(audio_duration_seconds);
             WordTimestamp {
+                speaker: word.speaker.clone(),
                 word: word.word.clone(),
                 start: (0.0f32.max(word.start - onset_pad)).min(end),
                 end,

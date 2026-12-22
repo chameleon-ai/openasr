@@ -985,6 +985,11 @@ pub(crate) struct OpenAsrExecutionContract {
     pub word_timestamps: OpenAsrWordTimestampStrategy,
     pub streaming_partial_granularity: StreamingPartialGranularity,
     pub speaker_segmentation: SpeakerSegmentationSource,
+    /// Whether this family's own encoder can produce one whole-recording
+    /// speaker timeline (see `SpeakerSegmentationSource::InDecoder`). The
+    /// shared layer uses it to decide between the tag prompt and plain decode
+    /// plus timeline attribution.
+    pub in_model_speaker_timeline: bool,
     /// Source of usable word anchors for transcript/speaker attribution.
     pub word_timestamp_source: WordTimestampSource,
     pub longform_slice_shape: OpenAsrLongformSliceShape,
@@ -1170,6 +1175,7 @@ impl OpenAsrArchitectureDescriptor {
             execution_capabilities: self.execution_contract.execution_capabilities,
             adapter_binding: self.execution_contract.adapter_binding,
             speaker_segmentation: self.execution_contract.speaker_segmentation,
+            in_model_speaker_timeline: self.execution_contract.in_model_speaker_timeline,
             phrase_bias: self.execution_contract.phrase_bias,
             word_timestamps: self.execution_contract.word_timestamps,
             word_timestamp_source: self.execution_contract.word_timestamp_source,
@@ -1914,7 +1920,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             runtime_validator:
                 crate::models::cohere::runtime_contract::validate_runtime_pack_contract,
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: true,
             preferred_longform_window_seconds: None,
             executor_component_id: COHERE_TRANSCRIBE_EXECUTOR_COMPONENT_ID,
@@ -2027,7 +2033,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             runtime_validator:
                 crate::models::cohere_v2::runtime_contract::validate_runtime_pack_contract,
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             executor_component_id: crate::models::cohere_v2::EXECUTOR_ID,
             runtime_factory:
                 crate::models::executor_component_registry::materialize_builtin_executor::<
@@ -2118,7 +2124,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // never composed — no block-stack data until P9 sinks its optimizations
             // into the shared blocks.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             // whisper is the only family that reaches its 30s full window in
             // ordinary longform operation (its `Default` longform profile keeps
             // the Auto elect unclamped), and its greedy decode is most likely to
@@ -2217,6 +2223,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                 crate::models::qwen::runtime_contract::validate_runtime_pack_contract,
         },
         execution_contract: OpenAsrExecutionContract {
+            in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: QWEN3_ASR_EXECUTOR_COMPONENT_ID,
@@ -2312,7 +2319,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                 crate::models::parakeet_ctc::runtime_contract::validate_runtime_pack_contract,
             // Non-autoregressive CTC: encoder + CTC head only, no decoder stage.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: PARAKEET_CTC_EXECUTOR_COMPONENT_ID,
@@ -2408,7 +2415,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // orchestration shape, so the row declares a reasoned
             // ArchitectureGraph strategy like xasr.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: PARAKEET_TDT_EXECUTOR_COMPONENT_ID,
@@ -2491,7 +2498,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // Non-autoregressive CTC: raw-waveform conv extractor + post-norm
             // transformer encoder + CTC head, no decoder stage.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: WAV2VEC2_CTC_EXECUTOR_COMPONENT_ID,
@@ -2573,7 +2580,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             runtime_validator:
                 crate::models::nemotron_streaming::runtime_contract::validate_runtime_pack_contract,
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             executor_component_id: NEMOTRON_STREAMING_EXECUTOR_COMPONENT_ID,
             runtime_factory:
                 crate::models::executor_component_registry::materialize_builtin_executor::<
@@ -2656,7 +2663,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // decoder/joiner, so it stays on its dedicated executor rather than the
             // generic block-stack composer.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: XASR_ZIPFORMER_EXECUTOR_COMPONENT_ID,
@@ -2753,7 +2760,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // dedicated executor (not the data-driven block-stack composer — its
             // RoPE conv-stem encoder + cross-attn decoder are not composer blocks).
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: MOONSHINE_EXECUTOR_COMPONENT_ID,
@@ -2849,7 +2856,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // dedicated executor (the E-Branchformer block is not a composer block
             // kind), so no data-driven block-stack descriptor.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: DOLPHIN_EXECUTOR_COMPONENT_ID,
@@ -2947,7 +2954,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // stage. The `tp.blk` stage rides the same dedicated executor; the
             // descriptor pins the primary `enc.blk` stack.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: SENSEVOICE_EXECUTOR_COMPONENT_ID,
@@ -3035,7 +3042,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // on the dedicated executor (the Conformer block is not a composer
             // block kind), so no data-driven block-stack descriptor.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: FIRERED_AED_EXECUTOR_COMPONENT_ID,
@@ -3130,7 +3137,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // dedicated executor (neither shape is a composer block kind), so no
             // data-driven block-stack descriptor.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: FIRERED_LLM_EXECUTOR_COMPONENT_ID,
@@ -3223,7 +3230,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // executor (neither shape is a composer block kind), so no data-driven
             // block-stack descriptor.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: FUNASR_NANO_EXECUTOR_COMPONENT_ID,
@@ -3317,7 +3324,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // on the dedicated executor (none of these stages is a composer
             // block kind), so no data-driven block-stack descriptor.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: MIMO_ASR_EXECUTOR_COMPONENT_ID,
@@ -3408,7 +3415,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // dedicated executor (neither shape is a composer block kind), so no
             // data-driven block-stack descriptor.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: MOSS_TD_EXECUTOR_COMPONENT_ID,
@@ -3536,7 +3543,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // on the dedicated executor (none of the three is a composer block
             // kind), so no data-driven block-stack descriptor.
         },
-        execution_contract: OpenAsrExecutionContract {
+        execution_contract: OpenAsrExecutionContract { in_model_speaker_timeline: false,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: GRANITE_SPEECH_EXECUTOR_COMPONENT_ID,
@@ -3655,6 +3662,10 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                 crate::models::nemotron_transcribe::runtime_contract::validate_runtime_pack_contract,
         },
         execution_contract: OpenAsrExecutionContract {
+            // The Sortformer speaker branch can produce one recording-wide
+            // timeline on its own (streaming cache/FIFO state), so the shared
+            // layer may decode plainly and attribute speakers from it.
+            in_model_speaker_timeline: true,
             dtw_word_times_buffer_sensitive: false,
             preferred_longform_window_seconds: None,
             executor_component_id: NEMOTRON_TRANSCRIBE_EXECUTOR_COMPONENT_ID,
@@ -5073,6 +5084,7 @@ mod tests {
         for bad_value in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
             let descriptor = OpenAsrArchitectureDescriptor {
                 execution_contract: OpenAsrExecutionContract {
+                    in_model_speaker_timeline: false,
                     invocation_span: OpenAsrInvocationSpan::Bounded {
                         max_seconds: bad_value,
                     },
@@ -5109,6 +5121,7 @@ mod tests {
         ] {
             let descriptor = OpenAsrArchitectureDescriptor {
                 execution_contract: OpenAsrExecutionContract {
+                    in_model_speaker_timeline: false,
                     invocation_span,
                     ..base.execution_contract
                 },

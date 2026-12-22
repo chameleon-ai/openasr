@@ -26,6 +26,7 @@ pub use identity::{
     name_speakers_from_labeled_segments,
 };
 pub(crate) use identity::{
+    disambiguate_across_scopes_without_embedder,
     name_speakers_across_scopes_with_embedder_and_progress,
     resolve_timeline_identities_with_embedder_and_progress,
 };

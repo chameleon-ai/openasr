@@ -224,6 +224,7 @@ fn rt_378_shared_exporter_rejects_zero_length_and_overlap_srt() {
                 speaker_person_id: None,
                 speaker_snapshot_label: None,
                 words: vec![WordTimestamp {
+                    speaker: None,
                     word: "hello".into(),
                     start: 1.0,
                     end: 1.0,
@@ -239,6 +240,7 @@ fn rt_378_shared_exporter_rejects_zero_length_and_overlap_srt() {
                 speaker_person_id: None,
                 speaker_snapshot_label: None,
                 words: vec![WordTimestamp {
+                    speaker: None,
                     word: "world".into(),
                     start: 0.5,
                     end: 2.0,

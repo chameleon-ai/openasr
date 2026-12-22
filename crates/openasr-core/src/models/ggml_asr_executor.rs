@@ -492,6 +492,11 @@ fn offline_invocation_envelope_samples(
     sample_rate_hz: NonZeroU32,
     actual_samples: usize,
 ) -> Result<usize, GgmlAsrDecoderStatePlanningError> {
+    if request_options.diarization_only {
+        // A diarization-only request is one whole-recording speaker pass: its
+        // invocation IS the envelope, whatever the longform slice cap is.
+        return Ok(actual_samples);
+    }
     let seconds = if request_options.longform_mode_enabled() {
         request_options
             .longform
@@ -655,6 +660,16 @@ pub struct GgmlAsrExecutionOptions {
     /// VAD + speaker-embedder path never sets it, which is what keeps the two
     /// segmentation sources mutually exclusive.
     pub in_decoder_speakers: bool,
+    /// The caller wants a speaker timeline on the result. In-decoder families
+    /// fill `Transcription.diarization` from their 10 ms speaker probabilities
+    /// even when the tag prompt was not used, so attribution can run on the
+    /// plain transcript.
+    pub speaker_timeline_requested: bool,
+    /// Diarization-only request: the executor returns the encoder's speaker
+    /// timeline and skips the decoder entirely (the reference `diarize()`
+    /// product). Family-owned: only a family that can produce a timeline may
+    /// honor it, and one that cannot must reject it rather than decode.
+    pub diarization_only: bool,
     pub longform: Option<LongFormOptions>,
     pub longform_chunk_count_hint: Option<usize>,
     /// Zero leaves capacity request-local. One reserves a stable envelope
@@ -727,6 +742,8 @@ impl GgmlAsrExecutionOptions {
             word_timestamps: false,
             word_timestamps_forced_for_diarization: false,
             in_decoder_speakers: false,
+            speaker_timeline_requested: false,
+            diarization_only: false,
             longform,
             longform_chunk_count_hint: None,
             concurrent_slice_width: 0,

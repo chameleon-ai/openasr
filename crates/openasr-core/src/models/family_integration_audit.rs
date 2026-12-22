@@ -328,6 +328,7 @@ pub(crate) mod source_tree_audit {
                 ..base.pack_contract
             },
             execution_contract: OpenAsrExecutionContract {
+                in_model_speaker_timeline: false,
                 phrase_bias: crate::arch::OpenAsrPhraseBiasStrategy::Unsupported,
                 streaming_partial_granularity: value,
                 ..base.execution_contract

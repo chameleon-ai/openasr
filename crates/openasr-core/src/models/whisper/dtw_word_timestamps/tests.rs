@@ -189,6 +189,7 @@ fn whisper_dtw_lead_silence_advance_mid_run_anchors_on_the_envelope_onset() {
 
 fn word_ts(word: &str, start: f32, end: f32) -> crate::WordTimestamp {
     crate::WordTimestamp {
+        speaker: None,
         word: word.to_string(),
         start,
         end,

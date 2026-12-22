@@ -17,6 +17,9 @@ pub struct SliceTranscript {
     pub text: String,
     pub segments: Vec<Segment>,
     pub time_domain: SegmentTimeDomain,
+    /// Overlap-aware speaker turns from a family's own diarization, in the
+    /// same time domain as `segments`. Empty when the family did not diarize.
+    pub diarization: Vec<crate::api::backend::DiarizationTurn>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -404,6 +407,15 @@ pub struct TranscriptAssembler {
     /// `drop_unverified_hook_echo`). `None` stands the rule down: families
     /// or drivers without it assemble exactly as before.
     audio_levels: Option<TimelineAudioLevels>,
+    /// Diarization turns from every slice, mapped to the original timeline.
+    /// Kept beside `segments` because turns may overlap and carry no text.
+    diarization: Vec<crate::api::backend::DiarizationTurn>,
+    /// Decode scope (label namespace) of each turn above. Slice-local speaker
+    /// counters are only meaningful inside their slice, so they are
+    /// disambiguated into one series at the end unless there is a single
+    /// scope.
+    diarization_scope: Vec<usize>,
+    next_turn_scope: usize,
 }
 
 impl TranscriptAssembler {
@@ -419,6 +431,9 @@ impl TranscriptAssembler {
             approximate_word_timestamps: false,
             max_word_span_original_seconds: None,
             audio_levels: None,
+            diarization: Vec::new(),
+            diarization_scope: Vec::new(),
+            next_turn_scope: 0,
         }
     }
 
@@ -487,6 +502,7 @@ impl TranscriptAssembler {
         let segment_start_index = self.segments.len();
         transcript.text = transcript.text.trim().to_string();
         if transcript.text.is_empty()
+            && transcript.diarization.is_empty()
             && transcript
                 .segments
                 .iter()
@@ -495,7 +511,7 @@ impl TranscriptAssembler {
             self.stats.skipped_silent_chunks += 1;
             return;
         }
-        if transcript.segments.is_empty() {
+        if transcript.segments.is_empty() && transcript.diarization.is_empty() {
             let sample_rate = 16_000.0_f32;
             transcript.segments.push(Segment {
                 start: 0.0,
@@ -511,6 +527,15 @@ impl TranscriptAssembler {
         }
         let time_domain = transcript.time_domain;
         let slice = transcript.slice.clone();
+        let turn_scope = self.next_turn_scope;
+        let mut had_turns = false;
+        for turn in std::mem::take(&mut transcript.diarization) {
+            had_turns = true;
+            self.push_mapped_diarization_turn(&turn, &slice, time_domain, turn_scope);
+        }
+        if had_turns {
+            self.next_turn_scope += 1;
+        }
         // Text stitch is a cross-slice seam repair for wordless seq2seq
         // families. Same-slice adjacent cues (Whisper word timestamps, cue
         // splitter output) stay distinct even when their texts share a tail.
@@ -742,11 +767,13 @@ impl TranscriptAssembler {
         let text = crate::transcript_text::join_segment_texts(
             self.segments.iter().map(|segment| segment.text.as_str()),
         );
+        let diarization = self.finish_diarization();
         let transcription = Transcription {
             truncated_decodes: Vec::new(),
             unnamed_speakers: Vec::new(),
             text,
             segments: self.segments,
+            diarization,
             longform: None,
             language: None,
             ..Default::default()
@@ -766,6 +793,83 @@ impl TranscriptAssembler {
             duplicate_merge_count: self.stats.duplicate_merge_count,
             provenance: vec!["core.longform.assembler".to_string()],
         }
+    }
+
+    /// Map one slice-relative turn onto the original timeline, remembering
+    /// the slice as its label namespace.
+    fn push_mapped_diarization_turn(
+        &mut self,
+        turn: &crate::api::backend::DiarizationTurn,
+        slice: &AudioSlice,
+        time_domain: SegmentTimeDomain,
+        scope: usize,
+    ) {
+        let sample_rate = 16_000.0_f32;
+        let relative_offset = match time_domain {
+            SegmentTimeDomain::RelativeToSliceContent => slice.content_start_sample,
+            SegmentTimeDomain::RelativeToSliceInput => slice.start_sample,
+            SegmentTimeDomain::AbsoluteOriginal => 0,
+        } as f32
+            / sample_rate;
+        let start = self
+            .timeline
+            .map_processed_to_original_seconds(turn.start.max(0.0) + relative_offset);
+        let end = self
+            .timeline
+            .map_processed_to_original_seconds(turn.end.max(turn.start) + relative_offset)
+            .max(start);
+        if end <= start {
+            return;
+        }
+        self.diarization.push(crate::api::backend::DiarizationTurn {
+            speaker: turn.speaker.clone(),
+            start,
+            end,
+            overlap: turn.overlap,
+        });
+        self.diarization_scope.push(scope);
+    }
+
+    /// Renumber slice-local turn labels into one series when more than one
+    /// slice produced turns (split only, never merge across scopes), then
+    /// coalesce each speaker's overlapping or adjacent spans.
+    fn finish_diarization(&mut self) -> Vec<crate::api::backend::DiarizationTurn> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut turns = std::mem::take(&mut self.diarization);
+        let scopes: BTreeSet<usize> = self.diarization_scope.iter().copied().collect();
+        if scopes.len() > 1 {
+            let mut next = 0_u32;
+            let mut per_scope: BTreeMap<usize, BTreeMap<String, String>> = BTreeMap::new();
+            for (turn, scope) in turns.iter_mut().zip(&self.diarization_scope) {
+                let renamed = per_scope.entry(*scope).or_default();
+                let global = renamed.entry(turn.speaker.clone()).or_insert_with(|| {
+                    let global = crate::diarize::contract::SpeakerId(next).label();
+                    next += 1;
+                    global
+                });
+                turn.speaker = global.clone();
+            }
+        }
+        turns.sort_by(|a, b| a.speaker.cmp(&b.speaker).then(a.start.total_cmp(&b.start)));
+        let mut merged: Vec<crate::api::backend::DiarizationTurn> = Vec::with_capacity(turns.len());
+        for turn in turns {
+            if let Some(last) = merged.last_mut()
+                && last.speaker == turn.speaker
+                && turn.start <= last.end + 0.05
+            {
+                last.end = last.end.max(turn.end);
+                last.overlap |= turn.overlap;
+                continue;
+            }
+            merged.push(turn);
+        }
+        merged.sort_by(|a, b| {
+            a.start
+                .total_cmp(&b.start)
+                .then(a.end.total_cmp(&b.end))
+                .then(a.speaker.cmp(&b.speaker))
+        });
+        merged
     }
 
     fn map_segment_time(
@@ -2211,6 +2315,7 @@ fn map_word_time_to_original(
         }
     }
     Some(WordTimestamp {
+        speaker: word.speaker.clone(),
         word: text.to_string(),
         start: original_start,
         end: original_end,
@@ -2771,6 +2876,83 @@ mod tests {
     }
 
     #[test]
+    fn assembler_disambiguates_turn_labels_across_slices() {
+        use crate::api::backend::DiarizationTurn;
+        let mut assembler =
+            TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
+        let turns = || {
+            vec![
+                DiarizationTurn {
+                    speaker: "SPEAKER_00".into(),
+                    start: 0.0,
+                    end: 1.0,
+                    overlap: false,
+                },
+                DiarizationTurn {
+                    speaker: "SPEAKER_01".into(),
+                    start: 1.0,
+                    end: 2.0,
+                    overlap: false,
+                },
+            ]
+        };
+        for start in [0usize, 16_000] {
+            assembler.push_slice_result(SliceTranscript {
+                diarization: turns(),
+                slice: slice(start, start + 16_000),
+                text: String::new(),
+                segments: Vec::new(),
+                time_domain: SegmentTimeDomain::RelativeToSliceInput,
+            });
+        }
+        let transcription = assembler.into_transcription();
+        let speakers: std::collections::BTreeSet<&str> = transcription
+            .diarization
+            .iter()
+            .map(|turn| turn.speaker.as_str())
+            .collect();
+        assert_eq!(
+            speakers.len(),
+            4,
+            "two slices numbering from zero must not collapse: {speakers:?}"
+        );
+    }
+
+    #[test]
+    fn assembler_keeps_single_scope_turn_labels() {
+        use crate::api::backend::DiarizationTurn;
+        let mut assembler =
+            TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
+        assembler.push_slice_result(SliceTranscript {
+            diarization: vec![
+                DiarizationTurn {
+                    speaker: "SPEAKER_01".into(),
+                    start: 0.0,
+                    end: 1.0,
+                    overlap: false,
+                },
+                DiarizationTurn {
+                    speaker: "SPEAKER_03".into(),
+                    start: 1.0,
+                    end: 2.0,
+                    overlap: true,
+                },
+            ],
+            slice: slice(0, 16_000),
+            text: String::new(),
+            segments: Vec::new(),
+            time_domain: SegmentTimeDomain::RelativeToSliceInput,
+        });
+        let transcription = assembler.into_transcription();
+        let speakers: Vec<&str> = transcription
+            .diarization
+            .iter()
+            .map(|turn| turn.speaker.as_str())
+            .collect();
+        assert_eq!(speakers, vec!["SPEAKER_01", "SPEAKER_03"]);
+    }
+
+    #[test]
     fn assembler_maps_relative_segment_times() {
         let timeline = TimelineMap::from_anchors(vec![
             TimelineAnchor {
@@ -2784,6 +2966,7 @@ mod tests {
         ]);
         let mut assembler = TranscriptAssembler::new(timeline, SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000, 32_000),
             text: "hello".to_string(),
             segments: vec![Segment {
@@ -2795,6 +2978,7 @@ mod tests {
                 speaker_person_id: None,
                 speaker_snapshot_label: None,
                 words: vec![WordTimestamp {
+                    speaker: None,
                     word: "hello".to_string(),
                     start: 0.1,
                     end: 0.4,
@@ -2836,6 +3020,7 @@ mod tests {
             },
         ]);
         let word = WordTimestamp {
+            speaker: None,
             word: "stretch".to_string(),
             start: 4.95,
             end: 6.45,
@@ -2886,6 +3071,7 @@ mod tests {
             },
         ]);
         let word = WordTimestamp {
+            speaker: None,
             word: "stretch".to_string(),
             start: 4.0,
             end: 5.05,
@@ -2915,6 +3101,7 @@ mod tests {
         // cap 1.5 + 0.2) must not shrink; a sub-limit word maps through.
         let timeline = TimelineMap::identity();
         let at_limit = WordTimestamp {
+            speaker: None,
             word: "wide".to_string(),
             start: 2.0,
             end: 3.7,
@@ -2934,6 +3121,7 @@ mod tests {
         assert_eq!(mapped.end, 3.7);
 
         let narrow = WordTimestamp {
+            speaker: None,
             word: "narrow".to_string(),
             start: 4.0,
             end: 4.3,
@@ -2964,6 +3152,7 @@ mod tests {
         // touching only the end.
         let timeline = TimelineMap::identity();
         let stretched = WordTimestamp {
+            speaker: None,
             word: "tail".to_string(),
             start: 0.0,
             end: 20.0,
@@ -2985,6 +3174,7 @@ mod tests {
         // A wide window away from both clamps keeps its start exactly and
         // trims only its end.
         let mid = WordTimestamp {
+            speaker: None,
             word: "mid".to_string(),
             start: 8.0,
             end: 15.0,
@@ -3020,6 +3210,7 @@ mod tests {
         const TILE_SECONDS: f32 = 2.5;
         for index in 0..8 {
             let word = WordTimestamp {
+                speaker: None,
                 word: format!("word{index}"),
                 start: index as f32 * TILE_SECONDS,
                 end: (index + 1) as f32 * TILE_SECONDS,
@@ -3068,6 +3259,7 @@ mod tests {
         let mut assembler = TranscriptAssembler::new(timeline, SegmentMergePolicy::default())
             .with_max_word_span_original_seconds(Some(1.7));
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 160_000),
             text: "stretch".to_string(),
             segments: vec![Segment {
@@ -3079,6 +3271,7 @@ mod tests {
                 speaker_person_id: None,
                 speaker_snapshot_label: None,
                 words: vec![WordTimestamp {
+                    speaker: None,
                     word: "stretch".to_string(),
                     start: 4.95,
                     end: 6.45,
@@ -3116,6 +3309,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result_with_speaker_scope(
             SliceTranscript {
+                diarization: Vec::new(),
                 slice: slice(0, 480_000),
                 text: "first owner".to_string(),
                 segments: vec![labeled_segment(29.6, 29.9, "first owner")],
@@ -3125,6 +3319,7 @@ mod tests {
         );
         assembler.push_slice_result_with_speaker_scope(
             SliceTranscript {
+                diarization: Vec::new(),
                 slice: slice(472_000, 496_000),
                 text: "second owner".to_string(),
                 segments: vec![labeled_segment(0.6, 0.9, "second owner")],
@@ -3145,6 +3340,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "hello world from openasr".to_string(),
             segments: vec![Segment {
@@ -3160,6 +3356,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(15_000, 31_000),
             text: "hello world from openasr".to_string(),
             segments: vec![Segment {
@@ -3185,6 +3382,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         for index in 0..3 {
             assembler.push_slice_result(SliceTranscript {
+                diarization: Vec::new(),
                 slice: slice(index * 16_000, (index + 1) * 16_000),
                 text: text.to_string(),
                 segments: Vec::new(),
@@ -3203,6 +3401,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 48_000),
             text: std::iter::repeat_n(text, 3).collect::<Vec<_>>().join(" "),
             segments: (0..3)
@@ -3234,6 +3433,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 32_000),
             text: "hello world".to_string(),
             segments: vec![
@@ -3247,12 +3447,14 @@ mod tests {
                     speaker_snapshot_label: None,
                     words: vec![
                         WordTimestamp {
+                            speaker: None,
                             word: "hello".to_string(),
                             start: 0.1,
                             end: 0.4,
                             confidence: None,
                         },
                         WordTimestamp {
+                            speaker: None,
                             word: "world".to_string(),
                             start: 0.5,
                             end: 0.9,
@@ -3270,12 +3472,14 @@ mod tests {
                     speaker_snapshot_label: None,
                     words: vec![
                         WordTimestamp {
+                            speaker: None,
                             word: "from".to_string(),
                             start: 1.1,
                             end: 1.4,
                             confidence: None,
                         },
                         WordTimestamp {
+                            speaker: None,
                             word: "openasr".to_string(),
                             start: 1.5,
                             end: 1.9,
@@ -3302,12 +3506,14 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "first chunk".to_string(),
             segments: Vec::new(),
             time_domain: SegmentTimeDomain::RelativeToSliceContent,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000, 32_000),
             text: "second chunk".to_string(),
             segments: Vec::new(),
@@ -3323,6 +3529,7 @@ mod tests {
 
     fn word(text: &str, start: f32, end: f32) -> WordTimestamp {
         WordTimestamp {
+            speaker: None,
             word: text.to_string(),
             start,
             end,
@@ -3332,6 +3539,7 @@ mod tests {
 
     fn word_conf(text: &str, start: f32, end: f32, confidence: f32) -> WordTimestamp {
         WordTimestamp {
+            speaker: None,
             word: text.to_string(),
             start,
             end,
@@ -3402,6 +3610,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "hello world".to_string(),
             segments: vec![absolute_segment(
@@ -3413,6 +3622,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(12_000, 32_000),
             text: "If, mad indeed would".to_string(),
             segments: vec![absolute_segment(
@@ -3446,6 +3656,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "hello world".to_string(),
             segments: vec![absolute_segment(
@@ -3457,6 +3668,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(12_000, 32_000),
             text: "If,".to_string(),
             segments: vec![
@@ -3518,6 +3730,7 @@ mod tests {
     fn push_hook_slice2(assembler: &mut TranscriptAssembler, head_word: &str) {
         let text = format!("{head_word} glad you are here");
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(128_000, 400_000),
             text: text.clone(),
             segments: vec![absolute_segment(
@@ -3547,6 +3760,7 @@ mod tests {
     /// Slice 1 of the seam shape with a cap-pinned tail 'relax.'.
     fn push_hook_slice1_cap_pinned(assembler: &mut TranscriptAssembler) {
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 160_000),
             text: "please relax.".to_string(),
             segments: vec![absolute_segment(
@@ -3592,6 +3806,7 @@ mod tests {
     /// (0.8s window): the cap-pin premise is absent.
     fn push_hook_slice1_plain(assembler: &mut TranscriptAssembler) {
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 160_000),
             text: "please relax.".to_string(),
             segments: vec![absolute_segment(
@@ -3697,6 +3912,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "hello world".to_string(),
             segments: vec![absolute_segment(
@@ -3708,6 +3924,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(12_000, 32_000),
             text: "straddle tail".to_string(),
             segments: vec![absolute_segment(
@@ -3733,6 +3950,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "hello world".to_string(),
             segments: vec![absolute_segment(
@@ -3744,6 +3962,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(12_000, 32_000),
             text: "straddle tail".to_string(),
             segments: vec![absolute_segment(
@@ -3770,6 +3989,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "hello world".to_string(),
             segments: vec![absolute_segment(
@@ -3781,6 +4001,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(12_000, 32_000),
             text: "straddle tail".to_string(),
             segments: vec![absolute_segment(
@@ -3808,6 +4029,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "hello world".to_string(),
             segments: vec![absolute_segment(
@@ -3819,6 +4041,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(12_000, 32_000),
             text: "straddle tail".to_string(),
             segments: vec![absolute_segment(
@@ -3890,6 +4113,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "green again!".to_string(),
             segments: vec![absolute_segment(
@@ -3901,6 +4125,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(14_000, 30_000),
             text: "My tan".to_string(),
             segments: vec![absolute_segment(
@@ -3928,6 +4153,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(1_992_000, 2_010_400),
             text: "Is there a hope?".to_string(),
             segments: vec![absolute_segment(
@@ -3944,6 +4170,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(1_994_400, 2_350_400),
             text: "His air hose broke.".to_string(),
             segments: vec![absolute_segment(
@@ -3982,6 +4209,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 59),
             text: "The old dead".to_string(),
             segments: vec![absolute_segment(
@@ -3997,6 +4225,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 58, 16_000 * 90),
             text: "deadline passed.".to_string(),
             segments: vec![absolute_segment(
@@ -4031,6 +4260,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 39 + 576),
             text: "Yep left to run.".to_string(),
             segments: vec![absolute_segment(
@@ -4046,6 +4276,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 38, 16_000 * 58),
             text: "run. You".to_string(),
             segments: vec![absolute_segment(
@@ -4076,6 +4307,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 39),
             text: "Yep left to run.".to_string(),
             segments: vec![absolute_segment(
@@ -4091,6 +4323,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 38, 16_000 * 58),
             text: "run. You".to_string(),
             segments: vec![absolute_segment(
@@ -4120,6 +4353,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 39),
             text: "Yep left to run.".to_string(),
             segments: vec![absolute_segment(
@@ -4135,6 +4369,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 38, 16_000 * 58),
             text: "run. You".to_string(),
             segments: vec![absolute_segment(
@@ -4160,6 +4395,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 39),
             text: "Yep left to run.".to_string(),
             segments: vec![absolute_segment(
@@ -4175,6 +4411,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 38, 16_000 * 58),
             text: "run. You".to_string(),
             segments: vec![absolute_segment(
@@ -4198,6 +4435,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 39),
             text: "Yep left to run.".to_string(),
             segments: vec![absolute_segment(
@@ -4213,6 +4451,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 38, 16_000 * 58),
             text: "run. You".to_string(),
             segments: vec![absolute_segment(
@@ -4239,6 +4478,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 176_000),
             text: "a red plane".to_string(),
             segments: vec![absolute_segment(
@@ -4254,6 +4494,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(171_200, 200_000),
             text: "crane to fly".to_string(),
             segments: vec![absolute_segment(
@@ -4281,6 +4522,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 176_000),
             text: "a red plane".to_string(),
             segments: vec![absolute_segment(
@@ -4296,6 +4538,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(171_200, 200_000),
             text: "crane to fly".to_string(),
             segments: vec![absolute_segment(
@@ -4329,6 +4572,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "green again!".to_string(),
             segments: vec![absolute_segment(
@@ -4340,6 +4584,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(14_000, 30_000),
             text: "My tan".to_string(),
             segments: vec![absolute_segment(
@@ -4365,6 +4610,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "green again!".to_string(),
             segments: vec![absolute_segment(
@@ -4376,6 +4622,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(14_000, 30_000),
             text: "again! My tan".to_string(),
             segments: vec![absolute_segment(
@@ -4404,6 +4651,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "green again!".to_string(),
             segments: vec![absolute_segment(
@@ -4415,6 +4663,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(14_000, 30_000),
             text: "... My tan".to_string(),
             segments: vec![absolute_segment(
@@ -4442,6 +4691,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "hello world".to_string(),
             segments: vec![absolute_segment(
@@ -4453,6 +4703,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000, 32_000),
             text: "next words here".to_string(),
             segments: vec![absolute_segment(
@@ -4485,6 +4736,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
                 .with_max_word_span_original_seconds(Some(1.7));
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000),
             text: "hear the dead ne?".to_string(),
             segments: vec![absolute_segment(
@@ -4501,6 +4753,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(48_000, 64_000),
             text: "dead ne? again".to_string(),
             segments: vec![absolute_segment(
@@ -4537,6 +4790,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 48_000),
             text: "But it is actually a war cry. I need to go. I need to go.".to_string(),
             segments: vec![absolute_segment(
@@ -4564,6 +4818,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(32_000, 80_000),
             text: "I need to go. I need to go. I am kind of.".to_string(),
             segments: vec![absolute_segment(
@@ -4610,6 +4865,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 48_000),
             text: "I need to go. I need to go.".to_string(),
             segments: vec![absolute_segment(
@@ -4630,6 +4886,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(32_000, 80_000),
             text: "I need to go. I need to go. I am kind of.".to_string(),
             segments: vec![absolute_segment(
@@ -4674,6 +4931,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
                 .with_max_word_span_original_seconds(Some(1.7));
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 54_400),
             text: "hear the dead ne?".to_string(),
             segments: vec![absolute_segment(
@@ -4690,6 +4948,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(28_800, 46_400),
             text: "No you dead ne?".to_string(),
             segments: vec![absolute_segment(
@@ -4733,6 +4992,7 @@ mod tests {
         ]);
         let mut assembler = TranscriptAssembler::new(timeline, SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: AudioSlice {
                 index: 0,
                 kind: AudioSliceKind::Energy,
@@ -4794,6 +5054,7 @@ mod tests {
         ];
         for (index, (text, (start, end))) in slices.iter().zip(bounds).enumerate() {
             assembler.push_slice_result(SliceTranscript {
+                diarization: Vec::new(),
                 slice: energy_slice(index, start, end),
                 text: (*text).to_string(),
                 segments: Vec::new(),
@@ -4807,12 +5068,14 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 0, 16_000 * 25 + 8_000),
             text: previous.to_string(),
             segments: Vec::new(),
             time_domain: SegmentTimeDomain::RelativeToSliceContent,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 25, 16_000 * 50 + 8_000),
             text: current.to_string(),
             segments: Vec::new(),
@@ -4829,12 +5092,14 @@ mod tests {
             let mut assembler =
                 TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
             assembler.push_slice_result(SliceTranscript {
+                diarization: Vec::new(),
                 slice: energy_slice(0, 0, 16_000 * 25 + 8_000),
                 text: previous.to_string(),
                 segments: Vec::new(),
                 time_domain: SegmentTimeDomain::RelativeToSliceContent,
             });
             assembler.push_slice_result(SliceTranscript {
+                diarization: Vec::new(),
                 slice: energy_slice(1, 16_000 * 25, 16_000 * 69 + 9_600),
                 text: current.to_string(),
                 segments: Vec::new(),
@@ -4888,6 +5153,7 @@ mod tests {
                 TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
                     .with_approximate_word_timestamps(approximate);
             assembler.push_slice_result(SliceTranscript {
+                diarization: Vec::new(),
                 slice: energy_slice(0, 0, 16_000 * 25 + 8_000),
                 text: previous.into(),
                 segments: vec![absolute_segment(
@@ -4900,6 +5166,7 @@ mod tests {
             });
             let original_words = interpolated_words(current, 0.0, 20.0);
             assembler.push_slice_result(SliceTranscript {
+                diarization: Vec::new(),
                 slice: energy_slice(1, 16_000 * 25, 16_000 * 45),
                 text: current.into(),
                 segments: vec![absolute_segment(current, 0.0, 20.0, original_words.clone())],
@@ -4959,6 +5226,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 0, 16_000 * 25 + 8_000),
             text: previous.to_string(),
             segments: vec![absolute_segment(
@@ -4970,6 +5238,7 @@ mod tests {
             time_domain: SegmentTimeDomain::RelativeToSliceContent,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 25, 16_000 * 69 + 9_600),
             text: current.to_string(),
             segments: vec![absolute_segment(
@@ -5043,6 +5312,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 16_000 * 212, 16_000 * 239),
             text: prev_text.to_string(),
             segments: vec![absolute_segment(
@@ -5065,6 +5335,7 @@ mod tests {
             time_domain: SegmentTimeDomain::RelativeToSliceContent,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 238 + 8_000, 16_000 * 265),
             text: cur_text.to_string(),
             segments: vec![absolute_segment(
@@ -5120,6 +5391,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 16_000 * 265, 16_000 * 292),
             text: prev_text.to_string(),
             segments: vec![absolute_segment(
@@ -5137,6 +5409,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 291, 16_000 * 319),
             text: cur_text.to_string(),
             segments: vec![absolute_segment(
@@ -5220,6 +5493,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 16_000 * 75, 16_000 * 100),
             text: prev_text.to_string(),
             segments: vec![absolute_segment(
@@ -5236,6 +5510,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 99 + 8_000, 16_000 * 126),
             text: cur_text.to_string(),
             segments: vec![absolute_segment(
@@ -5298,6 +5573,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 16_000 * 75, 16_000 * 100),
             text: prev_text.to_string(),
             segments: vec![absolute_segment(
@@ -5314,6 +5590,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 99 + 8_000, 16_000 * 126),
             text: cur_text.to_string(),
             segments: vec![absolute_segment(
@@ -5370,6 +5647,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 16_000 * 75, 16_000 * 100),
             text: prev_text.to_string(),
             segments: vec![absolute_segment(
@@ -5387,6 +5665,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 99 + 8_000, 16_000 * 126),
             text: cur_text.to_string(),
             segments: vec![absolute_segment(
@@ -5435,6 +5714,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 16_000 * 265, 16_000 * 292),
             text: prev_text.to_string(),
             segments: vec![absolute_segment(
@@ -5452,6 +5732,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 291, 16_000 * 319),
             text: cur_text.to_string(),
             segments: vec![absolute_segment(
@@ -5510,6 +5791,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 72 + 8_800),
             text: "that's my philosophy too.".to_string(),
             segments: vec![absolute_segment(
@@ -5526,6 +5808,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 72 + 8_800, 16_000 * 75),
             text: "too, man. would i like to".to_string(),
             segments: vec![absolute_segment(
@@ -5690,6 +5973,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 504),
             text: previous_text.to_string(),
             segments: vec![absolute_segment(
@@ -5701,6 +5985,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 504 + 552, 16_000 * 531),
             text: current_text.to_string(),
             segments: vec![absolute_segment(
@@ -5799,6 +6084,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 477, 16_000 * 504),
             text: previous_text.to_string(),
             segments: vec![absolute_segment(
@@ -5810,6 +6096,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 503 + 8_000, 16_000 * 531),
             text: current_text.to_string(),
             segments: vec![absolute_segment(current_text, 503.5, 530.5, current_words)],
@@ -5887,6 +6174,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 477, 16_000 * 504),
             text: previous_text.to_string(),
             segments: vec![absolute_segment(
@@ -5898,6 +6186,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 503 + 8_000, 16_000 * 531),
             text: current_text.to_string(),
             segments: vec![absolute_segment(current_text, 503.5, 530.5, current_words)],
@@ -5936,6 +6225,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 451),
             text: "mhm. yeah.".to_string(),
             segments: vec![absolute_segment(
@@ -5947,6 +6237,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 451, 16_000 * 477),
             text: "yeah. i've been there".to_string(),
             segments: vec![absolute_segment(
@@ -5986,6 +6277,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 371 + 8_000),
             text: "happy independence day america!".to_string(),
             segments: vec![absolute_segment(
@@ -6001,6 +6293,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 371 + 8_000, 16_000 * 398),
             text: "america! america! hello!".to_string(),
             segments: vec![absolute_segment(
@@ -6040,6 +6333,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 159 + 8_000),
             text: "there we go. good.".to_string(),
             segments: vec![absolute_segment(
@@ -6056,6 +6350,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 159 + 8_000, 16_000 * 186),
             text: "good. good. that's it.".to_string(),
             segments: vec![absolute_segment(
@@ -6121,6 +6416,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
                 .with_approximate_word_timestamps(true);
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 72 + 8_800),
             text: previous.to_string(),
             segments: vec![absolute_segment(
@@ -6132,6 +6428,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 72 + 8_800, 16_000 * 75),
             text: current.to_string(),
             segments: vec![absolute_segment(
@@ -6158,6 +6455,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 179 + 8_000),
             text: "we know.".to_string(),
             segments: vec![absolute_segment(
@@ -6172,6 +6470,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 179, 16_000 * 183),
             text: "And I know what you mean.".to_string(),
             segments: vec![absolute_segment(
@@ -6231,6 +6530,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 291),
             text: "she's like,".to_string(),
             segments: vec![absolute_segment(
@@ -6245,6 +6545,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 290 + 8_000, 16_000 * 320),
             text: "eh. Then, mom,".to_string(),
             segments: vec![absolute_segment(
@@ -6289,6 +6590,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 145_500 / 1000),
             text: "We gotta go.".to_string(),
             segments: vec![absolute_segment(
@@ -6304,6 +6606,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 145, 16_000 * 175),
             text: "Oh. He just".to_string(),
             segments: vec![absolute_segment(
@@ -6373,6 +6676,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 182 + 1_760),
             text: "into the tunnel.".to_string(),
             segments: vec![absolute_segment(
@@ -6388,6 +6692,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 181 + 8_000, 16_000 * 190),
             text: "normal. But yeah, it happened.".to_string(),
             segments: vec![absolute_segment(
@@ -6447,6 +6752,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 182 + 1_760),
             text: "into the tunnel.".to_string(),
             segments: vec![absolute_segment(
@@ -6462,6 +6768,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 181 + 8_000, 16_000 * 190),
             text: "So, I'm going back to normal. But yeah.".to_string(),
             segments: vec![absolute_segment(
@@ -6531,6 +6838,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 231 + 4_480),
             text: "RTC is that what it's called? RTC.".to_string(),
             segments: vec![absolute_segment(
@@ -6550,6 +6858,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 230 + 12_480, 16_000 * 257 + 4_480),
             text: "RTC. Car to trash to feed.".to_string(),
             segments: vec![absolute_segment(
@@ -6604,6 +6913,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 159 + 8_000),
             text: "I am so good. Good.".to_string(),
             segments: vec![absolute_segment(
@@ -6621,6 +6931,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 159 + 3_000, 16_000 * 180),
             text: "Good. That's it.".to_string(),
             segments: vec![absolute_segment(
@@ -6654,6 +6965,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 146 + 13_216),
             text: "We Rock!".to_string(),
             segments: vec![absolute_segment(
@@ -6668,6 +6980,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 146, 16_000 * 170),
             text: "Rock! Rock! Lobster!".to_string(),
             segments: vec![absolute_segment(
@@ -6700,6 +7013,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 100 + 8_000),
             text: "I Mmh.".to_string(),
             segments: vec![absolute_segment(
@@ -6714,6 +7028,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 100, 16_000 * 125),
             text: "Mmh. Onward.".to_string(),
             segments: vec![absolute_segment(
@@ -6745,6 +7060,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 101 + 1_760),
             text: "say RTC.".to_string(),
             segments: vec![absolute_segment(
@@ -6759,6 +7075,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 100, 16_000 * 125),
             text: "RTC. Go.".to_string(),
             segments: vec![absolute_segment(
@@ -6790,6 +7107,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 101),
             text: "we Tap.".to_string(),
             segments: vec![absolute_segment(
@@ -6804,6 +7122,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 100, 16_000 * 125),
             text: "Tap. Now.".to_string(),
             segments: vec![absolute_segment(
@@ -6837,6 +7156,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 100 + 8_000),
             text: "go and.".to_string(),
             segments: vec![absolute_segment(
@@ -6848,6 +7168,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 100, 16_000 * 125),
             text: "and. Go.".to_string(),
             segments: vec![absolute_segment(
@@ -6888,6 +7209,7 @@ mod tests {
     /// window is pinned out to the slice end and the token decodes weakly.
     fn push_cut_word_slice1(assembler: &mut TranscriptAssembler) {
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 57 - 4_800),
             text: "Show us this Mario.".to_string(),
             segments: vec![absolute_segment(
@@ -6909,6 +7231,7 @@ mod tests {
     /// continuation.
     fn push_cut_word_slice2(assembler: &mut TranscriptAssembler) {
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 56, 16_000 * 60),
             text: "Mario, show us the light.".to_string(),
             segments: vec![absolute_segment(
@@ -7013,6 +7336,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 451),
             text: "i said it?".to_string(),
             segments: vec![absolute_segment(
@@ -7028,6 +7352,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 450 + 12_000, 16_000 * 454),
             text: "if? then we left.".to_string(),
             segments: vec![absolute_segment(
@@ -7065,6 +7390,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 64 + 4_800),
             text: "working on your".to_string(),
             segments: vec![absolute_segment(
@@ -7080,6 +7406,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 64, 16_000 * 67),
             text: "free time is no longer".to_string(),
             segments: vec![absolute_segment(
@@ -7117,6 +7444,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 318 + 15_040),
             text: "i work.".to_string(),
             segments: vec![absolute_segment(
@@ -7131,6 +7459,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 318 + 8_000, 16_000 * 321),
             text: "Right again.".to_string(),
             segments: vec![absolute_segment(
@@ -7167,6 +7496,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
                 .with_approximate_word_timestamps(true);
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 179 + 8_000),
             text: "we know.".to_string(),
             segments: vec![absolute_segment(
@@ -7181,6 +7511,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 179, 16_000 * 183),
             text: "And I know what you mean.".to_string(),
             segments: vec![absolute_segment(
@@ -7217,6 +7548,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 504),
             text: "i blacked out.".to_string(),
             segments: vec![absolute_segment(
@@ -7232,6 +7564,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 503 + 12_000, 16_000 * 508),
             text: "out, rest.".to_string(),
             segments: vec![absolute_segment(
@@ -7283,12 +7616,14 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 0, 16_000 * 25 + 8_000),
             text: "周末的时候，我。".to_string(),
             segments: Vec::new(),
             time_domain: SegmentTimeDomain::RelativeToSliceContent,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 25, 16_000 * 50 + 8_000),
             text: "的时候，我通常会读书或者看一部电影，放松一下。".to_string(),
             segments: Vec::new(),
@@ -7333,12 +7668,14 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 0, 16_000 * 25 + 8_000),
             text: previous.to_string(),
             segments: Vec::new(),
             time_domain: SegmentTimeDomain::RelativeToSliceContent,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 25, 16_000 * 50 + 8_000),
             text: current.to_string(),
             segments: Vec::new(),
@@ -7372,12 +7709,14 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 0, 16_000 * 25 + 8_000),
             text: previous.to_string(),
             segments: vec![absolute_segment(previous, 0.0, 25.5, Vec::new())],
             time_domain: SegmentTimeDomain::RelativeToSliceContent,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 25, 16_000 * 50 + 8_000),
             text: current.to_string(),
             segments: vec![absolute_segment(current, 0.0, 25.5, Vec::new())],
@@ -7458,12 +7797,14 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 0, 16_000),
             text: "今天好".to_string(),
             segments: Vec::new(),
             time_domain: SegmentTimeDomain::RelativeToSliceContent,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000, 32_000),
             text: "今天坏".to_string(),
             segments: Vec::new(),
@@ -7481,12 +7822,13 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 0, 16_000 * 50 + 8_000),
             text: "晚上我们还计划去一家新开的川菜馆吃饭。听说那里的麻婆豆腐特别正宗。".to_string(),
             segments: Vec::new(),
             time_domain: SegmentTimeDomain::RelativeToSliceContent,
         });
-        assembler.push_slice_result(SliceTranscript {
+        assembler.push_slice_result(SliceTranscript { diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 50, 16_000 * 69),
             text: "吃饭。听说那里的麻婆豆腐特别正宗。周末的时候，我通常会读书或者看一部电影，放松一下。".to_string(),
             segments: Vec::new(),
@@ -7530,12 +7872,14 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 0, 16_000 * 50 + 8_000),
             text: "晚上我们还计划去一家新开的川菜馆吃饭".to_string(),
             segments: Vec::new(),
             time_domain: SegmentTimeDomain::RelativeToSliceContent,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 50, 16_000 * 69),
             text: "饭，听说那里的麻婆豆腐特别正宗。".to_string(),
             segments: Vec::new(),
@@ -7605,6 +7949,7 @@ mod tests {
         let mut assembler =
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 0, 16_000 * 6),
             text: "that is how it ended in the end in the end we all agreed".to_string(),
             segments: vec![
@@ -7768,6 +8113,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
                 .with_max_word_span_original_seconds(Some(1.7));
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 354 + 6_400),
             text: "Here's my thing.".to_string(),
             segments: vec![absolute_segment(
@@ -7783,6 +8129,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 354 + 6_400, 16_000 * 382 + 4_000),
             text: "stingray. There goes".to_string(),
             segments: vec![absolute_segment(
@@ -7825,6 +8172,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
                 .with_max_word_span_original_seconds(Some(1.7));
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 28 + 800),
             text: "wipe your teeth.".to_string(),
             segments: vec![absolute_segment(
@@ -7840,6 +8188,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 28 + 800, 16_000 * 54 + 9_600),
             text: "between the eyes.".to_string(),
             segments: vec![absolute_segment(
@@ -7877,6 +8226,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
                 .with_max_word_span_original_seconds(Some(1.7));
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 251 + 3_200),
             text: "snapper Lippers".to_string(),
             segments: vec![absolute_segment(
@@ -7891,6 +8241,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 251 + 3_200, 16_000 * 277 + 12_000),
             text: "flipping. Ooh-ah.".to_string(),
             segments: vec![absolute_segment(
@@ -7928,6 +8279,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
                 .with_max_word_span_original_seconds(Some(1.7));
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 330 + 13_600),
             text: "Everybody's progen.".to_string(),
             segments: vec![absolute_segment(
@@ -7942,6 +8294,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 330 + 13_600, 16_000 * 354 + 6_400),
             text: "broken. Picking".to_string(),
             segments: vec![absolute_segment(
@@ -7978,6 +8331,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
                 .with_max_word_span_original_seconds(Some(1.7));
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 376 + 7_200),
             text: "to being".to_string(),
             segments: vec![absolute_segment(
@@ -7992,6 +8346,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 376 + 7_200, 16_000 * 390),
             text: "done? I".to_string(),
             segments: vec![absolute_segment(
@@ -8024,6 +8379,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
                 .with_max_word_span_original_seconds(Some(1.7));
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 28 + 800),
             text: "wipe your teeth.".to_string(),
             segments: vec![absolute_segment(
@@ -8039,6 +8395,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 28 + 800, 16_000 * 54 + 9_600),
             text: "between the eyes.".to_string(),
             segments: vec![absolute_segment(
@@ -8077,6 +8434,7 @@ mod tests {
             TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
                 .with_max_word_span_original_seconds(Some(1.7));
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(0, 16_000 * 354 + 6_400),
             text: "Here's my thing.".to_string(),
             segments: vec![absolute_segment(
@@ -8092,6 +8450,7 @@ mod tests {
             time_domain: SegmentTimeDomain::AbsoluteOriginal,
         });
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: slice(16_000 * 354 + 6_400, 16_000 * 382 + 4_000),
             text: "stingray. There goes".to_string(),
             segments: vec![absolute_segment(
@@ -8172,6 +8531,7 @@ mod tests {
         let prev_words = interpolated_words(previous, 0.0, 20.0);
         let prev_word_count = prev_words.len();
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(0, 0, 16_000 * 20),
             text: previous.into(),
             segments: vec![absolute_segment(previous, 0.0, 20.0, prev_words)],
@@ -8179,6 +8539,7 @@ mod tests {
         });
         let curr_words = interpolated_words(current, 0.0, 20.0);
         assembler.push_slice_result(SliceTranscript {
+            diarization: Vec::new(),
             slice: energy_slice(1, 16_000 * 18, 16_000 * 38),
             text: current.into(),
             segments: vec![absolute_segment(current, 0.0, 20.0, curr_words)],
@@ -8215,6 +8576,7 @@ mod tests {
                     slice.end_sample += extra_padding;
                 }
                 assembler.push_slice_result(SliceTranscript {
+                    diarization: Vec::new(),
                     slice,
                     text: text.into(),
                     segments: vec![absolute_segment(
@@ -8250,6 +8612,7 @@ mod tests {
             }
             let text = format!("松一下{punctuation}");
             assembler.push_slice_result(SliceTranscript {
+                diarization: Vec::new(),
                 slice: previous,
                 text: text.clone(),
                 segments: vec![absolute_segment(&text, 0.0, 27.0, words)],
@@ -8266,6 +8629,7 @@ mod tests {
                 word("And", 1.64, 1.68),
             ];
             assembler.push_slice_result(SliceTranscript {
+                diarization: Vec::new(),
                 slice: current,
                 text: text.into(),
                 segments: vec![absolute_segment(text, 0.0, 24.0, words)],
@@ -8308,6 +8672,7 @@ mod tests {
         for (index, start, end, text) in slices {
             let dur = (end - start) as f32 / 16_000.0;
             assembler.push_slice_result(SliceTranscript {
+                diarization: Vec::new(),
                 slice: energy_slice(index, start, end),
                 text: text.into(),
                 segments: vec![absolute_segment(

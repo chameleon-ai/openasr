@@ -539,6 +539,170 @@ fn log_attribution(
     );
 }
 
+/// Align a raw in-decoder turn list with the labels the transcript shows.
+///
+/// In-decoder turns and text segments are numbered in separate passes (turns
+/// per slice in turn order, segments per slice in text order), so the same
+/// recording-local counter can name two different people across the two
+/// lists. The transcript's labels are what a consumer renders, so each turn
+/// adopts the label of the segment it overlaps most; a turn no segment covers
+/// adopts the nearest segment's label. Unlabeled segments and an empty
+/// segment list leave the turn untouched.
+pub(crate) fn reconcile_turn_labels_with_segments(
+    turns: &mut [crate::api::backend::DiarizationTurn],
+    segments: &[Segment],
+) {
+    if segments.is_empty() {
+        return;
+    }
+    for turn in turns.iter_mut() {
+        let mut best: Option<(String, f32)> = None;
+        for segment in segments {
+            let Some(label) = segment.speaker_label.as_deref() else {
+                continue;
+            };
+            let overlap = (turn.end.min(segment.end) - turn.start.max(segment.start)).max(0.0);
+            if overlap > 0.0 && best.as_ref().is_none_or(|(_, score)| overlap > *score) {
+                best = Some((label.to_string(), overlap));
+            }
+        }
+        if best.is_none() {
+            let midpoint = (turn.start + turn.end) * 0.5;
+            let nearest = segments
+                .iter()
+                .filter_map(|segment| {
+                    let label = segment.speaker_label.as_deref()?;
+                    let distance = if midpoint < segment.start {
+                        segment.start - midpoint
+                    } else if midpoint > segment.end {
+                        midpoint - segment.end
+                    } else {
+                        0.0
+                    };
+                    Some((label.to_string(), distance))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            best = nearest;
+        }
+        if let Some((label, _)) = best {
+            turn.speaker = label;
+        }
+    }
+}
+
+/// Renames transcript labels to a recording-wide timeline's labels and
+/// publishes that timeline on the transcript.
+///
+/// Every segment (and every word, by its own span) adopts the timeline
+/// speaker it overlaps most; a span no turn covers adopts the nearest turn's
+/// label. The in-decoder tag stream already carved the text into turns, so
+/// this only unifies the namespace -- it never re-splits text.
+pub(crate) fn reconcile_transcript_with_timeline(
+    transcription: &mut crate::Transcription,
+    timeline: &[crate::api::backend::DiarizationTurn],
+) {
+    if timeline.is_empty() {
+        return;
+    }
+    for segment in transcription
+        .segments
+        .iter_mut()
+        .chain(transcription.subtitle_cues.iter_mut())
+    {
+        if let Some(label) = best_timeline_label(segment.start, segment.end, timeline) {
+            segment.speaker = Some(label.clone());
+            segment.speaker_label = Some(label);
+        }
+        for word in &mut segment.words {
+            if let Some(label) = best_timeline_label(word.start, word.end, timeline) {
+                word.speaker = Some(label);
+            }
+        }
+    }
+    transcription.diarization = timeline.to_vec();
+}
+
+/// Applies a recording-wide timeline and its resolved identities to the
+/// transcript: each segment and word adopts the timeline speaker it overlaps
+/// most (the nearest when none), then the segment takes that speaker's display
+/// assignment. Words keep the recording-local label; only segments carry the
+/// matched person. Text is never re-carved, so this cannot fail on a word/text
+/// mismatch the way `assign_speakers` can.
+pub(crate) fn apply_timeline_identities(
+    transcription: &mut crate::Transcription,
+    timeline: &[crate::api::backend::DiarizationTurn],
+    assignments: &BTreeMap<SpeakerId, SpeakerDisplayAssignment>,
+) {
+    if timeline.is_empty() {
+        return;
+    }
+    for segment in transcription
+        .segments
+        .iter_mut()
+        .chain(transcription.subtitle_cues.iter_mut())
+    {
+        if let Some(label) = best_timeline_label(segment.start, segment.end, timeline) {
+            let id = speaker_id_from_label(&label);
+            match id.and_then(|id| assignments.get(&id)) {
+                Some(assignment) => {
+                    segment.speaker = Some(assignment.speaker.clone());
+                    segment.speaker_label = Some(assignment.speaker_label.clone());
+                    segment.speaker_person_id = assignment.speaker_person_id.clone();
+                    segment.speaker_snapshot_label = assignment.speaker_snapshot_label.clone();
+                }
+                None => {
+                    segment.speaker = Some(label.clone());
+                    segment.speaker_label = Some(label);
+                }
+            }
+        }
+        for word in &mut segment.words {
+            if let Some(label) = best_timeline_label(word.start, word.end, timeline) {
+                word.speaker = Some(label);
+            }
+        }
+    }
+    transcription.diarization = timeline.to_vec();
+}
+
+fn speaker_id_from_label(label: &str) -> Option<SpeakerId> {
+    label
+        .strip_prefix("SPEAKER_")
+        .and_then(|digits| digits.parse::<u32>().ok())
+        .map(SpeakerId)
+}
+
+/// The timeline label a span overlaps most, or the nearest one when it
+/// overlaps none.
+fn best_timeline_label(
+    start: f32,
+    end: f32,
+    timeline: &[crate::api::backend::DiarizationTurn],
+) -> Option<String> {
+    let mut best: Option<(&str, f32)> = None;
+    for turn in timeline {
+        let overlap = (end.min(turn.end) - start.max(turn.start)).max(0.0);
+        if overlap > 0.0 && best.is_none_or(|(_, score)| overlap > score) {
+            best = Some((turn.speaker.as_str(), overlap));
+        }
+    }
+    if let Some((label, _)) = best {
+        return Some(label.to_string());
+    }
+    let midpoint = (start + end) * 0.5;
+    let gap = |turn: &crate::api::backend::DiarizationTurn| {
+        if midpoint < turn.start {
+            turn.start - midpoint
+        } else {
+            (midpoint - turn.end).max(0.0)
+        }
+    };
+    timeline
+        .iter()
+        .min_by(|a, b| gap(a).total_cmp(&gap(b)))
+        .map(|turn| turn.speaker.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,6 +737,7 @@ mod tests {
 
     fn word(text: &str, start: f32, end: f32) -> WordTimestamp {
         WordTimestamp {
+            speaker: None,
             word: text.to_string(),
             start,
             end,
@@ -599,6 +764,153 @@ mod tests {
         identities: &BTreeMap<SpeakerId, SpeakerDisplayAssignment>,
     ) -> Vec<Segment> {
         assign_speakers(turns, segments, identities).expect("speaker attribution must succeed")
+    }
+
+    #[test]
+    fn transcript_labels_reconcile_to_the_recording_timeline() {
+        use crate::api::backend::DiarizationTurn;
+        let timeline = vec![
+            DiarizationTurn {
+                speaker: "SPEAKER_00".into(),
+                start: 0.0,
+                end: 2.0,
+                overlap: false,
+            },
+            DiarizationTurn {
+                speaker: "SPEAKER_01".into(),
+                start: 2.0,
+                end: 6.0,
+                overlap: true,
+            },
+        ];
+        let mut first = seg(0.0, 1.5);
+        first.speaker = Some("SPEAKER_04".into());
+        first.speaker_label = Some("SPEAKER_04".into());
+        first.words = vec![
+            WordTimestamp {
+                word: "a".into(),
+                start: 0.0,
+                end: 0.5,
+                confidence: None,
+                speaker: Some("SPEAKER_04".into()),
+            },
+            WordTimestamp {
+                word: "b".into(),
+                start: 3.0,
+                end: 3.5,
+                confidence: None,
+                speaker: Some("SPEAKER_05".into()),
+            },
+        ];
+        let mut second = seg(5.0, 6.0);
+        second.speaker = Some("SPEAKER_05".into());
+        second.speaker_label = Some("SPEAKER_05".into());
+        let mut transcription = crate::Transcription {
+            text: "x".into(),
+            segments: vec![first, second],
+            ..Default::default()
+        };
+        reconcile_transcript_with_timeline(&mut transcription, &timeline);
+        assert_eq!(
+            transcription.segments[0].speaker_label.as_deref(),
+            Some("SPEAKER_00")
+        );
+        assert_eq!(
+            transcription.segments[0].words[0].speaker.as_deref(),
+            Some("SPEAKER_00")
+        );
+        // The word itself sits in the second turn even though its segment starts in the first.
+        assert_eq!(
+            transcription.segments[0].words[1].speaker.as_deref(),
+            Some("SPEAKER_01")
+        );
+        assert_eq!(
+            transcription.segments[1].speaker_label.as_deref(),
+            Some("SPEAKER_01")
+        );
+        assert_eq!(transcription.diarization, timeline);
+    }
+
+    #[test]
+    fn timeline_identities_name_segments_and_keep_word_labels() {
+        use crate::api::backend::DiarizationTurn;
+        let timeline = vec![DiarizationTurn {
+            speaker: "SPEAKER_00".into(),
+            start: 0.0,
+            end: 2.0,
+            overlap: false,
+        }];
+        let mut segment = seg(0.0, 1.5);
+        segment.words = vec![WordTimestamp {
+            word: "a".into(),
+            start: 0.0,
+            end: 0.5,
+            confidence: None,
+            speaker: None,
+        }];
+        let mut transcription = crate::Transcription {
+            text: "a".into(),
+            segments: vec![segment],
+            ..Default::default()
+        };
+        let mut assignments = BTreeMap::new();
+        assignments.insert(
+            SpeakerId(0),
+            SpeakerDisplayAssignment {
+                speaker_id: SpeakerId(0),
+                speaker: "Alice".into(),
+                speaker_label: "SPEAKER_00".into(),
+                speaker_person_id: Some("person-1".into()),
+                speaker_snapshot_label: Some("Alice".into()),
+            },
+        );
+        apply_timeline_identities(&mut transcription, &timeline, &assignments);
+        let segment = &transcription.segments[0];
+        assert_eq!(segment.speaker.as_deref(), Some("Alice"));
+        assert_eq!(segment.speaker_label.as_deref(), Some("SPEAKER_00"));
+        assert_eq!(segment.speaker_person_id.as_deref(), Some("person-1"));
+        // Words stay in the recording-local label namespace.
+        assert_eq!(segment.words[0].speaker.as_deref(), Some("SPEAKER_00"));
+        assert_eq!(transcription.diarization, timeline);
+    }
+
+    #[test]
+    fn turn_labels_reconcile_to_the_segment_namespace() {
+        use crate::api::backend::DiarizationTurn;
+        let mut turns = vec![
+            DiarizationTurn {
+                speaker: "SPEAKER_00".into(),
+                start: 0.0,
+                end: 1.0,
+                overlap: false,
+            },
+            DiarizationTurn {
+                speaker: "SPEAKER_01".into(),
+                start: 7.0,
+                end: 8.0,
+                overlap: false,
+            },
+        ];
+        let mut first = seg(0.0, 1.0);
+        first.speaker_label = Some("SPEAKER_07".into());
+        let mut second = seg(4.9, 6.1);
+        second.speaker_label = Some("SPEAKER_02".into());
+        reconcile_turn_labels_with_segments(&mut turns, &[first, second]);
+        assert_eq!(turns[0].speaker, "SPEAKER_07", "overlap wins");
+        assert_eq!(
+            turns[1].speaker, "SPEAKER_02",
+            "nearest segment when none overlaps"
+        );
+
+        // No segments (diarization-only): the turn timeline is authoritative.
+        let mut untouched = vec![DiarizationTurn {
+            speaker: "SPEAKER_03".into(),
+            start: 0.0,
+            end: 1.0,
+            overlap: false,
+        }];
+        reconcile_turn_labels_with_segments(&mut untouched, &[]);
+        assert_eq!(untouched[0].speaker, "SPEAKER_03");
     }
 
     #[test]

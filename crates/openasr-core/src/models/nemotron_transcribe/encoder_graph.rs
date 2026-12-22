@@ -501,6 +501,25 @@ pub(crate) struct NemotronTranscribeEncoderOutput {
     pub speaker_probs10: Vec<f32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkingSetKind {
+    /// The fused ASR + diar + head encoder graph.
+    Fused,
+    /// The streaming speaker window graph.
+    Speaker,
+}
+
+/// One streaming speaker window's host-visible outputs.
+pub(crate) struct NemotronTranscribeSpeakerWindowOutput {
+    /// `d_model * T'` pre-encoded rows for the window (the cache contribution).
+    pub chunk: Vec<f32>,
+    /// `8 * L` 80 ms speaker probabilities, speaker-major (`[spk * L + row]`).
+    pub p80: Vec<f32>,
+    /// `8 * 8 * L` 10 ms speaker probabilities, frame-major
+    /// (`[t10 * 8 + spk]`), 8 sub-frames per 80 ms row.
+    pub p10: Vec<f32>,
+}
+
 /// What to do with the scheduler working set before building the next encoder
 /// graph, given the shape the retained set was sized for.
 ///
@@ -521,9 +540,12 @@ enum WorkingSetDisposition {
     AdmitFresh,
 }
 
-fn working_set_disposition(retained: Option<usize>, frames: usize) -> WorkingSetDisposition {
+fn working_set_disposition(
+    retained: Option<(WorkingSetKind, usize)>,
+    shape: (WorkingSetKind, usize),
+) -> WorkingSetDisposition {
     match retained {
-        Some(retained) if retained == frames => WorkingSetDisposition::Reuse,
+        Some(retained) if retained == shape => WorkingSetDisposition::Reuse,
         Some(_) => WorkingSetDisposition::ReleaseThenAdmit,
         None => WorkingSetDisposition::AdmitFresh,
     }
@@ -540,12 +562,15 @@ pub(crate) struct NemotronTranscribeEncoderRuntime {
     /// same buffers to the next graph, so no admission happens, while a
     /// different shape must free the old set first or the two would coexist
     /// (and the broker lease would under-count the native growth).
-    retained_graph_frames: Option<usize>,
+    retained_graph_shape: Option<(WorkingSetKind, usize)>,
     /// Whether this runtime asked its scheduler for the one-time
     /// compute-scratch arena (`GgmlCpuGraphRunner::enable_scheduler_arena`).
     /// A release drops the arena with the scheduler, so this remembers to
     /// re-arm it for the next admission.
     arena_requested: bool,
+    /// Sortformer's learned silence row (`diar.head.learnable_sil_emb`), read
+    /// once from the pack. `compress_cache` fills pruned cache slots with it.
+    silence_embedding: Vec<f32>,
 }
 
 impl NemotronTranscribeEncoderRuntime {
@@ -572,11 +597,31 @@ impl NemotronTranscribeEncoderRuntime {
         let loaded = runner
             .load_gguf_weight_context_from_preflight(preflight)
             .map_err(ggml_err("load_gguf_weight_context"))?;
+        // The learned silence row is host state for the streaming cache
+        // compressor, never part of a graph, so read it once here.
+        let silence_embedding = {
+            let reader =
+                crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight(
+                    preflight,
+                )
+                .map_err(|error| NemotronTranscribeEncoderError::Shape {
+                    reason: format!("silence embedding reader: {error}"),
+                })?;
+            reader
+                .host_tensor_f32_copy_dequantized_by_name(
+                    "diar.head.learnable_sil_emb",
+                    &[NEMOTRON_TRANSCRIBE_DIAR_CONFIG.d_model as u64],
+                )
+                .map_err(|error| NemotronTranscribeEncoderError::MissingWeight {
+                    name: format!("diar.head.learnable_sil_emb ({error})"),
+                })?
+        };
         let mut runtime = Self {
             runner,
             loaded,
-            retained_graph_frames: None,
+            retained_graph_shape: None,
             arena_requested: scratch_arena_t_mel.is_some(),
+            silence_embedding,
         };
         if let Some(t_mel) = scratch_arena_t_mel {
             runtime.runner.enable_scheduler_arena();
@@ -614,6 +659,21 @@ impl NemotronTranscribeEncoderRuntime {
         name: &'static str,
     ) -> Result<GgmlCpuTensor<'a>, NemotronTranscribeEncoderError> {
         config.validate(name)?;
+        let rows = Self::build_rope_pre_encode(graph, weights, mel, t_out)?;
+        Self::build_rope_encode_rows(graph, weights, config, rows, positions, t_out, name)
+    }
+
+    /// The expert's feature-stacking + pre-encode projection: mel rows in,
+    /// `d_model` rows out (one per 80 ms frame), before `embed_norm`. Split
+    /// from the layer stack because NeMo's `pre_encode` is exactly this much:
+    /// the streaming speaker graph prepends cached pre-encoded rows to these
+    /// and runs `encode_rows` (embed_norm + layers) over the concatenation.
+    fn build_rope_pre_encode<'a>(
+        graph: &mut GgmlCpuGraphBuilder<'a>,
+        weights: &RopeTransformerWeights<'a>,
+        mel: GgmlCpuTensor<'a>,
+        t_out: usize,
+    ) -> Result<GgmlCpuTensor<'a>, NemotronTranscribeEncoderError> {
         // Feature stacking: (feat_in * sub, T') pure reshape of the
         // zero-padded mel. `mel` arrives as (feat_in, t_frames, 1) with
         // t_frames == t_out * sub (the host zero-pads).
@@ -625,12 +685,26 @@ impl NemotronTranscribeEncoderRuntime {
                 1,
             )
             .map_err(ggml_err("pe_stack"))?;
-        let mut hidden = linear_no_bias(graph, weights.pre_encode_w, stacked, "pe_pre_encode")?;
+        linear_no_bias(graph, weights.pre_encode_w, stacked, "pe_pre_encode")
+    }
+
+    /// NeMo's `encode_rows`: `embed_norm` (when the expert has it) over every
+    /// row -- cached rows included -- then every layer and the final norm.
+    fn build_rope_encode_rows<'a>(
+        graph: &mut GgmlCpuGraphBuilder<'a>,
+        weights: &RopeTransformerWeights<'a>,
+        config: &RopeTransformerConfig,
+        rows_in: GgmlCpuTensor<'a>,
+        positions: GgmlCpuTensor<'a>,
+        rows: usize,
+        name: &'static str,
+    ) -> Result<GgmlCpuTensor<'a>, NemotronTranscribeEncoderError> {
+        let mut hidden = rows_in;
         if let (Some(w), Some(b)) = (weights.embed_norm_w, weights.embed_norm_b) {
             hidden = add_norm_weight(graph, hidden, w, b, "pe_embed_norm")?;
         }
         for layer in &weights.layers {
-            hidden = rope_transformer_block(graph, hidden, positions, config, name, layer, t_out)?;
+            hidden = rope_transformer_block(graph, hidden, positions, config, name, layer, rows)?;
         }
         add_norm_weight(
             graph,
@@ -639,6 +713,97 @@ impl NemotronTranscribeEncoderRuntime {
             weights.final_norm_b,
             "pe_final_norm",
         )
+    }
+
+    /// Sortformer head: 512-d diar rows -> (80 ms probabilities [8 x rows],
+    /// 10 ms probabilities [8 x 8*rows]). Shared by the fused encoder graph and
+    /// the streaming speaker window graph so both keep the exact same math.
+    fn build_speaker_head<'a>(
+        graph: &mut GgmlCpuGraphBuilder<'a>,
+        speaker: &SpeakerHeadWeights<'a>,
+        diar_out: GgmlCpuTensor<'a>,
+        rows: usize,
+    ) -> Result<(GgmlCpuTensor<'a>, GgmlCpuTensor<'a>), NemotronTranscribeEncoderError> {
+        let map = ggml_err("pe_speaker");
+        let speaker_proj = linear_with_bias(
+            graph,
+            speaker.encoder_proj_w,
+            diar_out,
+            speaker.encoder_proj_b,
+            "pe_speaker_proj",
+        )?;
+        // (192, T') -> (T', 192) for the time-major conv, then back.
+        let up_in = graph
+            .cont(graph.permute(speaker_proj, 1, 0, 2, 3).map_err(map)?)
+            .map_err(map)?;
+        let up = graph
+            .conv_1d(speaker.subpixel_upsample_w, up_in, 1, 1, 1)
+            .map_err(map)?;
+        // The conv returns (time, channels); broadcast the bias over ne1.
+        let bias_t = graph
+            .reshape_2d(
+                speaker.subpixel_upsample_b,
+                1,
+                NEMOTRON_TRANSCRIBE_TF_D_MODEL * NEMOTRON_TRANSCRIBE_UPSAMPLE_FACTOR,
+            )
+            .map_err(map)?;
+        let up = graph.add(up, bias_t).map_err(map)?;
+        let up_c = graph
+            .cont(graph.permute(up, 1, 0, 2, 3).map_err(map)?)
+            .map_err(map)?;
+        let hi = graph
+            .reshape_3d(
+                up_c,
+                NEMOTRON_TRANSCRIBE_TF_D_MODEL,
+                rows * NEMOTRON_TRANSCRIBE_UPSAMPLE_FACTOR,
+                1,
+            )
+            .map_err(map)?;
+        let h1 = linear_with_bias(
+            graph,
+            speaker.first_hidden_w,
+            graph.relu(hi).map_err(map)?,
+            speaker.first_hidden_b,
+            "pe_speaker_hidden",
+        )?;
+        let logits = linear_with_bias(
+            graph,
+            speaker.single_hidden_w,
+            graph.relu(h1).map_err(map)?,
+            speaker.single_hidden_b,
+            "pe_speaker_spks",
+        )?;
+        let probs = graph.sigmoid(logits).map_err(map)?;
+
+        // ---- 10 ms -> 80 ms: mean of 8 consecutive high-res frames ----
+        let esz = std::mem::size_of::<f32>();
+        // probs: (8 speakers [ne0, stride 1], 8*rows 10 ms frames [ne1, stride 8]).
+        // Group 8 consecutive frames per speaker into one 80 ms bin:
+        // v[spk, sub, bin] = probs[spk, 8*bin + sub]; strides (1, 8, 64).
+        let v = graph
+            .view_3d(
+                probs,
+                NEMOTRON_TRANSCRIBE_NUM_SPEAKERS,
+                NEMOTRON_TRANSCRIBE_UPSAMPLE_FACTOR,
+                rows,
+                NEMOTRON_TRANSCRIBE_NUM_SPEAKERS * esz,
+                NEMOTRON_TRANSCRIBE_NUM_SPEAKERS * NEMOTRON_TRANSCRIBE_UPSAMPLE_FACTOR * esz,
+                0,
+            )
+            .map_err(map)?;
+        // Move subs to ne0 so sum_rows can reduce them.
+        let v = graph.permute(v, 1, 0, 2, 3).map_err(map)?;
+        let v = graph.cont(v).map_err(map)?;
+        let sums = graph.sum_rows(v).map_err(map)?;
+        let mean = graph
+            .scale(sums, 1.0 / NEMOTRON_TRANSCRIBE_UPSAMPLE_FACTOR as f32)
+            .map_err(map)?;
+        let mean = graph.permute(mean, 2, 1, 0, 3).map_err(map)?;
+        let mean = graph.cont(mean).map_err(map)?;
+        let p80 = graph
+            .reshape_2d(mean, NEMOTRON_TRANSCRIBE_NUM_SPEAKERS, rows)
+            .map_err(map)?;
+        Ok((p80, probs))
     }
 
     /// Encode one single-window utterance. `mel` is the frontend's log-mel,
@@ -684,6 +849,146 @@ impl NemotronTranscribeEncoderRuntime {
         }
     }
 
+    /// One streaming-speaker window: raw log-mel rows for the window plus the
+    /// previous `[cache | FIFO]` pre-encoded rows. Returns the window's own
+    /// pre-encoded rows (what the cache/FIFO store) and the 80 ms + 10 ms
+    /// speaker probabilities over the whole `[previous | window]`
+    /// concatenation -- NeMo's `build_speaker_step` host path, without batch
+    /// padding (one window, so no `kmask`).
+    pub(crate) fn encode_speaker_window(
+        &mut self,
+        previous: &[f32],
+        mel: &[f32],
+        t_mel: usize,
+    ) -> Result<NemotronTranscribeSpeakerWindowOutput, NemotronTranscribeEncoderError> {
+        let sub = NEMOTRON_TRANSCRIBE_SUBSAMPLING_FACTOR;
+        let feat_in = NEMOTRON_TRANSCRIBE_FEAT_IN;
+        let t_out = t_mel.div_ceil(sub);
+        let t_padded = t_out * sub;
+        if mel.len() != t_padded * feat_in {
+            return Err(NemotronTranscribeEncoderError::Shape {
+                reason: format!(
+                    "speaker window mel mismatch: {} values for {}x{}",
+                    mel.len(),
+                    t_padded,
+                    feat_in
+                ),
+            });
+        }
+        let d_model = NEMOTRON_TRANSCRIBE_DIAR_CONFIG.d_model;
+        if !previous.len().is_multiple_of(d_model) {
+            return Err(NemotronTranscribeEncoderError::Shape {
+                reason: format!(
+                    "speaker window previous rows: {} values is not a multiple of {d_model}",
+                    previous.len()
+                ),
+            });
+        }
+        let previous_rows = previous.len() / d_model;
+        let rows = previous_rows + t_out;
+        let positions_values = rope_positions(rows);
+        let weights = build_encoder_weights(&self.loaded)?;
+        let shape = (WorkingSetKind::Speaker, t_padded + previous_rows * sub);
+        if !self.runner.scheduler_arena_established()
+            && working_set_disposition(self.retained_graph_shape, shape)
+                == WorkingSetDisposition::ReleaseThenAdmit
+        {
+            self.release_transient_compute_memory()?;
+        }
+
+        let mut graph = self.runner.start_graph();
+        let mel_t = graph
+            .new_tensor_2d_f32(feat_in, t_padded, "spk_mel")
+            .map_err(ggml_err("spk_mel_alloc"))?;
+        let pos_t = graph
+            .new_tensor_1d_i32(rows, "spk_pos")
+            .map_err(ggml_err("spk_pos_alloc"))?;
+        let prev_t = if previous_rows > 0 {
+            Some(
+                graph
+                    .new_tensor_2d_f32(d_model, previous_rows, "spk_prev")
+                    .map_err(ggml_err("spk_prev_alloc"))?,
+            )
+        } else {
+            None
+        };
+        graph
+            .set_input(mel_t)
+            .map_err(ggml_err("set_input(spk_mel)"))?;
+        graph
+            .set_input(pos_t)
+            .map_err(ggml_err("set_input(spk_pos)"))?;
+        if let Some(prev_t) = prev_t {
+            graph
+                .set_input(prev_t)
+                .map_err(ggml_err("set_input(spk_prev)"))?;
+        }
+
+        let chunk = Self::build_rope_pre_encode(&mut graph, &weights.diar, mel_t, t_out)?;
+        let hidden = match prev_t {
+            Some(prev_t) => graph
+                .concat(prev_t, chunk, 1)
+                .map_err(ggml_err("spk_concat_prev"))?,
+            None => chunk,
+        };
+        let hidden = Self::build_rope_encode_rows(
+            &mut graph,
+            &weights.diar,
+            &NEMOTRON_TRANSCRIBE_DIAR_CONFIG,
+            hidden,
+            pos_t,
+            rows,
+            "diar",
+        )?;
+        let (p80, p10) = Self::build_speaker_head(&mut graph, &weights.speaker, hidden, rows)?;
+
+        let taps: Vec<(GgmlCpuTensor<'_>, usize)> = vec![
+            (chunk, d_model * t_out),
+            (p80, rows * NEMOTRON_TRANSCRIBE_NUM_SPEAKERS),
+            (
+                p10,
+                rows * NEMOTRON_TRANSCRIBE_UPSAMPLE_FACTOR * NEMOTRON_TRANSCRIBE_NUM_SPEAKERS,
+            ),
+        ];
+        graph
+            .set_output(p80)
+            .map_err(ggml_err("set_output(spk_p80)"))?;
+        graph
+            .set_output(p10)
+            .map_err(ggml_err("set_output(spk_p10)"))?;
+        let probe_outputs: Vec<GgmlCpuTensor<'_>> =
+            taps.iter().map(|(tensor, _)| *tensor).collect();
+        graph
+            .prepare_outputs_for_upload(&probe_outputs)
+            .map_err(ggml_err("prepare_speaker_window"))?;
+        graph
+            .set_f32_slice(mel_t, mel, "spk_mel")
+            .map_err(ggml_err("upload_spk_mel"))?;
+        graph
+            .set_i32_slice(pos_t, &positions_values, "spk_pos")
+            .map_err(ggml_err("upload_spk_pos"))?;
+        if let Some(prev_t) = prev_t {
+            graph
+                .set_f32_slice(prev_t, previous, "spk_prev")
+                .map_err(ggml_err("upload_spk_prev"))?;
+        }
+        let outputs = graph
+            .compute_outputs_f32(&taps)
+            .map_err(ggml_err("compute_speaker_window"))?;
+        self.retained_graph_shape = Some(shape);
+        let mut outputs = outputs;
+        Ok(NemotronTranscribeSpeakerWindowOutput {
+            chunk: outputs.remove(0),
+            p80: outputs.remove(0),
+            p10: outputs.remove(0),
+        })
+    }
+
+    /// The Sortformer learned silence row, used by the cache compressor.
+    pub(crate) fn silence_embedding(&self) -> &[f32] {
+        &self.silence_embedding
+    }
+
     /// One encode pass. `reserve_only` stops right after the graph is prepared
     /// (reserved and bound) and uploads/computes nothing: that is the arena
     /// probe, which must pay the admission but not a full encoder pass.
@@ -718,7 +1023,7 @@ impl NemotronTranscribeEncoderRuntime {
         // established the set is never released: every graph that fits binds
         // into the one admission, and one that does not is retried by `encode`.
         if !self.runner.scheduler_arena_established()
-            && working_set_disposition(self.retained_graph_frames, t_padded)
+            && working_set_disposition(self.retained_graph_shape, (WorkingSetKind::Fused, t_padded))
                 == WorkingSetDisposition::ReleaseThenAdmit
         {
             self.release_transient_compute_memory()?;
@@ -762,88 +1067,7 @@ impl NemotronTranscribeEncoderRuntime {
         )?;
 
         // ---- Sortformer speaker head (high-resolution 10 ms) ----
-        let speaker = &weights.speaker;
-        let map = ggml_err("pe_speaker");
-        let speaker_proj = linear_with_bias(
-            &graph,
-            speaker.encoder_proj_w,
-            diar_out,
-            speaker.encoder_proj_b,
-            "pe_speaker_proj",
-        )?;
-        // (192, T') -> (T', 192) for the time-major conv, then back.
-        let up_in = graph
-            .cont(graph.permute(speaker_proj, 1, 0, 2, 3).map_err(map)?)
-            .map_err(map)?;
-        let up = graph
-            .conv_1d(speaker.subpixel_upsample_w, up_in, 1, 1, 1)
-            .map_err(map)?;
-        // The conv returns (time, channels); broadcast the bias over ne1.
-        let bias_t = graph
-            .reshape_2d(
-                speaker.subpixel_upsample_b,
-                1,
-                NEMOTRON_TRANSCRIBE_TF_D_MODEL * NEMOTRON_TRANSCRIBE_UPSAMPLE_FACTOR,
-            )
-            .map_err(map)?;
-        let up = graph.add(up, bias_t).map_err(map)?;
-        let up_c = graph
-            .cont(graph.permute(up, 1, 0, 2, 3).map_err(map)?)
-            .map_err(map)?;
-        let hi = graph
-            .reshape_3d(
-                up_c,
-                NEMOTRON_TRANSCRIBE_TF_D_MODEL,
-                t_out * NEMOTRON_TRANSCRIBE_UPSAMPLE_FACTOR,
-                1,
-            )
-            .map_err(map)?;
-        let h1 = linear_with_bias(
-            &graph,
-            speaker.first_hidden_w,
-            graph.relu(hi).map_err(map)?,
-            speaker.first_hidden_b,
-            "pe_speaker_hidden",
-        )?;
-        let logits = linear_with_bias(
-            &graph,
-            speaker.single_hidden_w,
-            graph.relu(h1).map_err(map)?,
-            speaker.single_hidden_b,
-            "pe_speaker_spks",
-        )?;
-        let probs = graph.sigmoid(logits).map_err(map)?;
-
-        // ---- 10 ms -> 80 ms: mean of 8 consecutive high-res frames ----
-        let esz = std::mem::size_of::<f32>();
-        let p80 = {
-            // probs: (8 speakers [ne0, stride 1], 8*t_out 10 ms frames [ne1, stride 8]).
-            // Group 8 consecutive frames per speaker into one 80 ms bin:
-            // v[spk, sub, bin] = probs[spk, 8*bin + sub]; strides (1, 8, 64).
-            let v = graph
-                .view_3d(
-                    probs,
-                    NEMOTRON_TRANSCRIBE_NUM_SPEAKERS,
-                    NEMOTRON_TRANSCRIBE_UPSAMPLE_FACTOR,
-                    t_out,
-                    NEMOTRON_TRANSCRIBE_NUM_SPEAKERS * esz,
-                    NEMOTRON_TRANSCRIBE_NUM_SPEAKERS * NEMOTRON_TRANSCRIBE_UPSAMPLE_FACTOR * esz,
-                    0,
-                )
-                .map_err(map)?;
-            // Move subs to ne0 so sum_rows can reduce them.
-            let v = graph.permute(v, 1, 0, 2, 3).map_err(map)?;
-            let v = graph.cont(v).map_err(map)?;
-            let sums = graph.sum_rows(v).map_err(map)?;
-            let mean = graph
-                .scale(sums, 1.0 / NEMOTRON_TRANSCRIBE_UPSAMPLE_FACTOR as f32)
-                .map_err(map)?;
-            let mean = graph.permute(mean, 2, 1, 0, 3).map_err(map)?;
-            let mean = graph.cont(mean).map_err(map)?;
-            graph
-                .reshape_2d(mean, NEMOTRON_TRANSCRIBE_NUM_SPEAKERS, t_out)
-                .map_err(map)?
-        };
+        let (p80, probs) = Self::build_speaker_head(&mut graph, &weights.speaker, diar_out, t_out)?;
 
         // ---- fusion ----
         let fusion = &weights.fusion;
@@ -937,7 +1161,7 @@ impl NemotronTranscribeEncoderRuntime {
         // a same-shaped next graph reuses it instead of re-admitting. The
         // caller decides whether to actually keep it resident by calling
         // `release_transient_compute_memory` (which clears this marker).
-        self.retained_graph_frames = Some(t_padded);
+        self.retained_graph_shape = Some((WorkingSetKind::Fused, t_padded));
         let mut outputs = outputs;
         let projections = outputs.remove(0);
         let speaker_probs = outputs.remove(0);
@@ -958,7 +1182,7 @@ impl NemotronTranscribeEncoderRuntime {
         // Clear the marker first: even a failed native release leaves the
         // retained set in an unknown state, and a later encode must not treat
         // it as reusable.
-        self.retained_graph_frames = None;
+        self.retained_graph_shape = None;
         self.runner
             .release_transient_scheduler_working_set()
             .map_err(ggml_err("release_transient_scheduler_working_set"))?;
@@ -985,20 +1209,27 @@ mod tests {
     /// grow a retained buffer in place outside the broker lease.
     #[test]
     fn working_set_is_reused_only_for_the_retained_shape() {
+        let fused = |frames| (WorkingSetKind::Fused, frames);
         assert_eq!(
-            working_set_disposition(None, 2008),
+            working_set_disposition(None, fused(2008)),
             WorkingSetDisposition::AdmitFresh
         );
         assert_eq!(
-            working_set_disposition(Some(2008), 2008),
+            working_set_disposition(Some(fused(2008)), fused(2008)),
             WorkingSetDisposition::Reuse
         );
         assert_eq!(
-            working_set_disposition(Some(2008), 1600),
+            working_set_disposition(Some(fused(2008)), fused(1600)),
             WorkingSetDisposition::ReleaseThenAdmit
         );
         assert_eq!(
-            working_set_disposition(Some(1600), 2008),
+            working_set_disposition(Some(fused(1600)), fused(2008)),
+            WorkingSetDisposition::ReleaseThenAdmit
+        );
+        // The speaker window graph never reuses the fused graph's set, even
+        // at a numerically equal size: they are different graphs.
+        assert_eq!(
+            working_set_disposition(Some(fused(2008)), (WorkingSetKind::Speaker, 2008)),
             WorkingSetDisposition::ReleaseThenAdmit
         );
     }

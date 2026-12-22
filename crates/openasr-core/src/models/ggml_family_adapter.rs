@@ -134,6 +134,11 @@ pub struct GgmlFamilyAdapterDescriptor {
     /// Whether this family emits usable word anchors itself or needs the
     /// shared forced-aligner capability pack.
     pub word_timestamp_source: crate::arch::WordTimestampSource,
+    /// Whether the family's own encoder can produce one whole-recording
+    /// speaker timeline, not just per-decode tag markup. When true the
+    /// shared layer may decode plainly and attribute speakers from that
+    /// timeline instead of asking the decoder for tags.
+    pub in_model_speaker_timeline: bool,
 }
 
 impl GgmlFamilyAdapterDescriptor {

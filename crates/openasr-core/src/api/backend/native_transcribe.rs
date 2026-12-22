@@ -789,6 +789,7 @@ struct SlicePlanItem {
 struct DecodedSlice {
     text: String,
     segments: Vec<Segment>,
+    diarization: Vec<crate::api::backend::DiarizationTurn>,
     truncation: Option<DecodeTruncation>,
     fallback: Option<SliceExecutionFallback>,
 }
@@ -1020,6 +1021,7 @@ fn run_concurrent_slice_pipeline(pipeline: ConcurrentSlicePipeline) -> Result<()
                         .map(|(result, fallback)| DecodedSlice {
                             text: result.transcription.text,
                             segments: result.transcription.segments,
+                            diarization: result.transcription.diarization,
                             truncation: result.decode_truncation,
                             fallback,
                         });
@@ -1063,6 +1065,7 @@ fn run_concurrent_slice_pipeline(pipeline: ConcurrentSlicePipeline) -> Result<()
         if item.silent {
             *suppressed_slice_count += 1;
             assembler.push_slice_result(SliceTranscript {
+                diarization: Vec::new(),
                 slice: item.slice,
                 text: String::new(),
                 segments: Vec::new(),
@@ -1073,6 +1076,7 @@ fn run_concurrent_slice_pipeline(pipeline: ConcurrentSlicePipeline) -> Result<()
         if item.vad_gated {
             *suppressed_slice_count += 1;
             assembler.push_slice_result(SliceTranscript {
+                diarization: Vec::new(),
                 slice: item.slice,
                 text: String::new(),
                 segments: Vec::new(),
@@ -1119,6 +1123,7 @@ fn run_concurrent_slice_pipeline(pipeline: ConcurrentSlicePipeline) -> Result<()
                 }
                 *ran_any_slice = true;
                 let transcript = SliceTranscript {
+                    diarization: decoded.diarization,
                     slice: item.slice,
                     text: decoded.text,
                     segments: decoded.segments,
@@ -1198,6 +1203,10 @@ struct SpeakerFinalizationContext {
     /// Built from clustering centroids while the embedder is still live, then
     /// attached after attribution. `None` unless the caller opted in.
     speaker_embeddings: Option<SpeakerEmbeddingPayload>,
+    /// Recording-wide speaker timeline from the family's own streaming pass
+    /// (stage 4b). When present, in-decoder labels are reconciled to it and
+    /// it replaces the per-slice turn list.
+    in_model_timeline: Option<Vec<crate::api::backend::DiarizationTurn>>,
 }
 
 impl SpeakerFinalizationContext {
@@ -2435,6 +2444,7 @@ fn assign_local_aligned_words(segment: &mut Segment, items: &[ForcedAlignItem]) 
                 .max(start);
             let (start, end) = widen_thin_word(start, end, floor, offset, segment_end);
             WordTimestamp {
+                speaker: None,
                 word: item.text.clone(),
                 start: start as f32,
                 end: end as f32,
@@ -2466,6 +2476,7 @@ fn assign_aligned_words_to_segments(segments: &mut [Segment], items: &[ForcedAli
             .rposition(|segment| f64::from(segment.start) <= item.start_time_s)
             .unwrap_or(0);
         buckets[segment_index].push(WordTimestamp {
+            speaker: None,
             word: item.text.clone(),
             start: item.start_time_s as f32,
             end: item.end_time_s as f32,
@@ -2510,7 +2521,10 @@ impl SpeakerPlan {
     fn needs_embedder(self, nemotron: bool, name_enrolled: bool, export: bool) -> bool {
         match self {
             Self::Off => false,
-            Self::InDecoder => true,
+            // In-decoder diarization is the model's own separation: anonymous
+            // labels need no embedder. Naming enrolled people (or exporting
+            // centroids) still does, and so does cross-scope stitching by voice.
+            Self::InDecoder => name_enrolled || export,
             Self::External => !nemotron || name_enrolled || export,
         }
     }
@@ -2736,6 +2750,23 @@ fn run_native_transcription_impl(
         request.voice_id || request.anonymous_diarize,
         selected_family.speaker_segmentation,
     );
+    // Diarization-only returns the encoder's timeline and no transcript:
+    // identity/naming has nothing to attach to, so no speaker pack is needed.
+    let speaker_plan = if request.diarization_only {
+        // Diarization-only needs a family whose own decode produces speaker
+        // structure; the capability comes from the descriptor, never a
+        // hard-coded family id.
+        if !selected_family.speaker_segmentation.is_in_decoder() {
+            return Err(BackendError::RequestOptionUnsupportedByModel {
+                adapter: selected_family.adapter_id,
+                option: "diarization_only",
+                reason: "Only a family whose own encoder produces a speaker timeline supports diarization-only requests.",
+            });
+        }
+        SpeakerPlan::Off
+    } else {
+        speaker_plan
+    };
     let selected_nemotron =
         request.voice_id_segmenter == crate::config::VoiceIdSegmenterPreference::Nemotron;
     if selected_nemotron {
@@ -3033,7 +3064,18 @@ fn run_native_transcription_impl(
         }
         _ => None,
     };
-    let longform_resolution = if let Some((options, _, provenance)) = &planned_file {
+    let longform_resolution = if request.diarization_only {
+        // The streaming speaker pass needs the whole recording in one
+        // execution: it is window-bounded by itself, so slicing it would
+        // only fragment speaker identity at every seam.
+        NativeLongformPolicyResolution {
+            options: LongFormOptions {
+                mode: LongFormMode::Off,
+                ..LongFormOptions::default()
+            },
+            provenance: vec!["diarization-only".to_owned()],
+        }
+    } else if let Some((options, _, provenance)) = &planned_file {
         NativeLongformPolicyResolution {
             options: options.clone(),
             provenance: vec![(*provenance).to_owned()],
@@ -3130,11 +3172,50 @@ fn run_native_transcription_impl(
     // OADP Phase 0: the request-level adapter path rides the execution options
     // down to the family executor (env stays the server-side fallback).
     request_options.adapter_path = request.adapter_path.clone();
+    // Diarization-only is a family-owned request shape: the family's encoder
+    // produces the timeline and the decoder is skipped entirely.
+    request_options.diarization_only = request.diarization_only;
+    // Stage 4b: one recording-wide speaker timeline for anonymous in-decoder
+    // diarization. The family's own speaker branch runs over the whole audio
+    // first; the per-slice labels are reconciled to it after assembly. Slices
+    // keep their own decode -- only the identity namespace becomes global.
+    let in_model_timeline = if speaker_plan == SpeakerPlan::InDecoder
+        && selected_family.in_model_speaker_timeline
+        && !request.diarization_only
+        && audio_duration_seconds > DEFAULT_NATIVE_LONGFORM_AUTO_TRIGGER_SECONDS
+    {
+        Some(run_in_model_diarization_pass(
+            dispatch,
+            execution_services,
+            verified_pack.as_ref(),
+            &selected_family,
+            &prepared_audio,
+            &request_options,
+            &execution_plan,
+            auto_gpu_policy,
+            &execution_context,
+        )?)
+    } else {
+        None
+    };
     // Only the in-decoder path consumes this flag; the external
     // VAD + speaker-embedder pass runs separately. `SpeakerPlan` already made
     // the two mutually exclusive, and this is where that decision reaches the
     // family executor.
-    request_options.in_decoder_speakers = speaker_plan == SpeakerPlan::InDecoder;
+    //
+    // Once the whole-recording timeline exists, the decoder does not need to
+    // write `<spk:N>` tags for anonymous diarization: the plain prompt scores
+    // strictly better text/timing and the speakers are attributed from the
+    // timeline afterwards. Keep the tag prompt when there is no timeline
+    // (short clips) or when enrolled-person naming needs the tag streams.
+    let in_model_timeline_family =
+        speaker_plan == SpeakerPlan::InDecoder && selected_family.in_model_speaker_timeline;
+    request_options.in_decoder_speakers =
+        speaker_plan == SpeakerPlan::InDecoder && !in_model_timeline_family;
+    // The timeline is wanted by every diarization request: for in-model
+    // families it is also the whole attribution source on the plain path.
+    request_options.speaker_timeline_requested =
+        speaker_plan != SpeakerPlan::Off || request.diarization_only;
     let primary_candidate = execution_plan
         .candidates()
         .first()
@@ -3336,6 +3417,7 @@ fn run_native_transcription_impl(
                     scope_by_segment: Vec::new(),
                     name_enrolled: request.voice_id,
                     speaker_embeddings,
+                    in_model_timeline: None,
                 },
                 progress_backend: backend_class,
                 progress_segmenter: segmenter_kind,
@@ -3564,6 +3646,7 @@ fn run_native_transcription_impl(
                     {
                         suppressed_slice_count += 1;
                         assembler.push_slice_result(SliceTranscript {
+                            diarization: Vec::new(),
                             slice,
                             text: String::new(),
                             segments: Vec::new(),
@@ -3575,6 +3658,7 @@ fn run_native_transcription_impl(
                     if gated {
                         suppressed_slice_count += 1;
                         assembler.push_slice_result(SliceTranscript {
+                            diarization: Vec::new(),
                             slice,
                             text: String::new(),
                             segments: Vec::new(),
@@ -4079,6 +4163,7 @@ fn run_native_transcription_impl(
                                 head_word_end as f64 / rate,
                             );
                             assembler.push_slice_result(SliceTranscript {
+                                diarization: head_transcription.diarization,
                                 slice: head,
                                 text: head_transcription.text,
                                 segments: head_transcription.segments,
@@ -4105,6 +4190,7 @@ fn run_native_transcription_impl(
                             transcript_slice.content_end_sample.min(cut_end);
                     }
                     let transcript = SliceTranscript {
+                        diarization: transcription.diarization,
                         slice: transcript_slice,
                         text: transcription.text,
                         segments: transcription.segments,
@@ -4259,6 +4345,7 @@ fn run_native_transcription_impl(
                         scope_by_segment: Vec::new(),
                         name_enrolled: request.voice_id,
                         speaker_embeddings,
+                        in_model_timeline: None,
                     },
                     progress_backend: backend_class,
                     progress_segmenter: segmenter_kind,
@@ -4283,6 +4370,7 @@ fn run_native_transcription_impl(
                     scope_by_segment: speaker_scope_by_segment,
                     name_enrolled: request.voice_id,
                     speaker_embeddings,
+                    in_model_timeline: in_model_timeline.clone(),
                 },
                 progress_backend: backend_class,
                 progress_segmenter: segmenter_kind,
@@ -4392,6 +4480,7 @@ fn run_native_transcription_impl(
             scope_by_segment: Vec::new(),
             name_enrolled: request.voice_id,
             speaker_embeddings,
+            in_model_timeline,
         },
         progress_backend: backend_class,
         progress_segmenter: segmenter_kind,
@@ -4569,6 +4658,7 @@ fn try_recover_degenerate_repeat_slice(
         }
         let transcription = result.transcription;
         let part = SliceTranscript {
+            diarization: Vec::new(),
             slice,
             text: transcription.text,
             segments: transcription.segments,
@@ -5909,6 +5999,71 @@ fn prepare_native_transcription(
     with_reported_language(transcription, reported_language)
 }
 
+/// The contract timeline behind an in-model turn list. Labels are
+/// `SPEAKER_NN`; a label that does not parse is skipped rather than guessed.
+fn speaker_timeline_from_turns(
+    turns: &[crate::api::backend::DiarizationTurn],
+) -> crate::diarize::contract::SpeakerTimeline {
+    use crate::diarize::contract::{SpeakerId, SpeakerTimeline, SpeakerTurn, TimeRange};
+    SpeakerTimeline {
+        turns: turns
+            .iter()
+            .filter_map(|turn| {
+                let id = turn
+                    .speaker
+                    .strip_prefix("SPEAKER_")
+                    .and_then(|digits| digits.parse::<u32>().ok())?;
+                Some(SpeakerTurn {
+                    range: TimeRange::new(turn.start as f64, turn.end as f64),
+                    speaker: SpeakerId(id),
+                    overlap: turn.overlap,
+                })
+            })
+            .collect(),
+        centroids: Vec::new(),
+    }
+}
+
+/// Resolve enrolled-person identity from the in-model timeline and re-label the
+/// transcript through the shared attribution stage, instead of per-slice tag
+/// scopes. Anonymous requests never call this (nothing to name).
+fn resolve_in_model_timeline_identity(
+    transcription: &mut Transcription,
+    turns: &[crate::api::backend::DiarizationTurn],
+    embedder: &dyn crate::diarize::embed::SpeakerEmbedder,
+    samples: &[f32],
+    progress: &ProgressReporter,
+) -> Result<(), BackendError> {
+    let timeline = speaker_timeline_from_turns(turns);
+    if timeline.turns.is_empty() {
+        return Ok(());
+    }
+    progress.enter_stage(TranscriptionStage::IdentifySpeakers);
+    let identity_progress = progress.clone();
+    let observer = crate::api::backend::WorkProgressObserver::new(move |done, total| {
+        identity_progress.report_units(done as u64, total.max(1) as u64);
+    });
+    let identity =
+        crate::diarize::voice_id::resolve_timeline_identities_with_embedder_and_progress(
+            embedder,
+            &timeline,
+            samples,
+            true,
+            false,
+            Some(&observer),
+        )
+        .map_err(speaker_identity_error_to_backend)?;
+    crate::diarize::attribution::apply_timeline_identities(
+        transcription,
+        turns,
+        &identity.assignments,
+    );
+    transcription.unnamed_speakers = identity.unnamed_speakers;
+    transcription.diarization = turns.to_vec();
+    progress.complete_stage();
+    Ok(())
+}
+
 /// Complete speaker attribution and identity only after punctuation and any
 /// required word alignment have run. This ordering is the contract: external
 /// timelines may require word anchors to project a coarse ASR segment without
@@ -5930,6 +6085,35 @@ fn finalize_native_transcription(
         transcription = apply_speaker_attribution(transcription, &speaker.attribution)?;
     }
     match speaker.plan {
+        SpeakerPlan::InDecoder
+            if speaker.name_enrolled
+                && (speaker.in_model_timeline.is_some()
+                    || !transcription.diarization.is_empty()) =>
+        {
+            // The family's timeline is one namespace: resolve enrolled people
+            // from its clean turns and let the shared attribution stage label
+            // the text, rather than reconciling per-slice tag scopes.
+            let embedder =
+                speaker
+                    .embedder
+                    .as_deref()
+                    .ok_or(BackendError::VoiceIdIdentityFailed(
+                        crate::diarize::voice_id::SpeakerIdentityError::EmbedderPackMissing,
+                    ))?;
+            let turns = speaker
+                .in_model_timeline
+                .as_deref()
+                .filter(|timeline| !timeline.is_empty())
+                .unwrap_or(&transcription.diarization)
+                .to_vec();
+            resolve_in_model_timeline_identity(
+                &mut transcription,
+                &turns,
+                embedder,
+                prepared_audio,
+                progress,
+            )?;
+        }
         SpeakerPlan::InDecoder if speaker.name_enrolled => {
             // Each independently decoded slice is a label scope. The shared
             // identity stage disambiguates those local counters, gathers
@@ -5975,7 +6159,54 @@ fn finalize_native_transcription(
         SpeakerPlan::Off => {
             transcription.unnamed_speakers.clear();
         }
-        SpeakerPlan::InDecoder => {}
+        SpeakerPlan::InDecoder => {
+            // Anonymous in-decoder diarization: the model separated the
+            // speakers, so there is no voice evidence to gather -- but each
+            // slice numbered its labels from zero, and those counters are
+            // separate namespaces. Renumber them into one globally distinct
+            // series (split only, never merge) so `SPEAKER_00` from two slices
+            // does not silently name two different people.
+            let mut scopes = speaker_scopes_by_provenance(
+                &mut transcription.segments,
+                &speaker.scope_by_segment,
+                prepared_audio,
+            )?;
+            crate::diarize::voice_id::disambiguate_across_scopes_without_embedder(&mut scopes);
+            transcription.unnamed_speakers.clear();
+        }
+    }
+    if speaker.plan == SpeakerPlan::InDecoder && !speaker.name_enrolled {
+        // The timeline may come from the pre-pass (multi-slice recordings) or
+        // from this run's own fused encoder (single-window clips).
+        let timeline = speaker
+            .in_model_timeline
+            .as_deref()
+            .filter(|timeline| !timeline.is_empty())
+            .or_else(|| {
+                (!transcription.diarization.is_empty())
+                    .then_some(transcription.diarization.as_slice())
+            });
+        match timeline {
+            Some(timeline) if !speaker.name_enrolled => {
+                let timeline = timeline.to_vec();
+                // The family's timeline is the identity namespace. Rename
+                // every label to it and publish it, so the transcript and the
+                // turn list cannot disagree.
+                crate::diarize::attribution::reconcile_transcript_with_timeline(
+                    &mut transcription,
+                    &timeline,
+                );
+            }
+            _ => {
+                // Turns and text segments are numbered in separate passes;
+                // make the turn list speak the same label namespace the
+                // transcript shows.
+                crate::diarize::attribution::reconcile_turn_labels_with_segments(
+                    &mut transcription.diarization,
+                    &transcription.segments,
+                );
+            }
+        }
     }
     // Identity runs before reading/cue projection. Besides avoiding redundant
     // embedding work over presentation-only cue fragments, this preserves the
@@ -7294,6 +7525,64 @@ fn run_dispatch_once(
     Ok(result)
 }
 
+/// Runs the family's own streaming speaker pass over the whole recording
+/// before the sliced ASR run.
+///
+/// In-decoder families number their speakers per decode scope, so a long
+/// recording ends up with one namespace per slice and no way to tell that two
+/// `SPEAKER_00`s are the same person. The family's speaker branch can produce
+/// one recording-wide timeline by itself (the same pass a diarization-only
+/// request runs); this function drives that pass once, then the transcript's
+/// labels are reconciled to it. Returns an empty timeline when the family
+/// produced none.
+#[allow(clippy::too_many_arguments)]
+fn run_in_model_diarization_pass(
+    dispatch: &GgmlAsrExecutionDispatch,
+    execution_services: &Arc<NativeExecutionServices>,
+    verified_pack: &VerifiedPack,
+    selected_family: &GgmlFamilyAdapterDescriptor,
+    prepared_audio: &PcmBuffer,
+    request_options: &GgmlAsrExecutionOptions,
+    execution_plan: &ExecutionPlan,
+    auto_gpu_policy: crate::ggml_runtime::AutoGpuPolicy,
+    execution_context: &Arc<crate::RequestExecutionContext>,
+) -> Result<Vec<crate::api::backend::DiarizationTurn>, BackendError> {
+    let candidate = execution_plan
+        .candidates()
+        .first()
+        .expect("execution policy plans are non-empty");
+    let mut options = request_options.clone();
+    // Same request shape as `--diarization-only`: the encoder is the product,
+    // the decoder is skipped, and the KV span shrinks to one position.
+    options.diarization_only = true;
+    options.in_decoder_speakers = false;
+    options.word_timestamps = false;
+    let started = std::time::Instant::now();
+    let result = run_dispatch_once(
+        dispatch,
+        execution_services,
+        verified_pack,
+        selected_family,
+        candidate,
+        prepared_audio.full_slice(),
+        options,
+        super::coarse_backend_preference_for_candidate(candidate),
+        crate::models::device_greedy_token::request_backend_preference_for_candidate(candidate),
+        auto_gpu_policy,
+        execution_context,
+    )?;
+    // The pass actor carries a different KV span than the sliced ASR run.
+    // Drop it now so the two weight contexts are never resident together on a
+    // discrete card; the ASR run re-admits its own.
+    execution_services.evict_prepared_runtime_content_id(verified_pack.content_id());
+    crate::stage_timing::log_stage(
+        "native_transcribe",
+        "in_model_diarization_pass",
+        started.elapsed(),
+    );
+    Ok(result.transcription.diarization)
+}
+
 fn resolve_native_execution_plan(
     execution_services: &NativeExecutionServices,
     selected_family: &GgmlFamilyAdapterDescriptor,
@@ -7600,6 +7889,7 @@ mod guard_tail_tests {
                     .iter()
                     .enumerate()
                     .map(|(i, end)| WordTimestamp {
+                        speaker: None,
                         word: format!("w{i}"),
                         start: end - 0.2,
                         end: *end,
@@ -7971,6 +8261,7 @@ mod guard_tail_tests {
                 words: spans
                     .iter()
                     .map(|&(start, end)| WordTimestamp {
+                        speaker: None,
                         word: "w".to_string(),
                         start,
                         end,
@@ -8391,6 +8682,7 @@ mod guard_tail_tests {
 
     fn word(start: f32, end: f32, text: &str) -> WordTimestamp {
         WordTimestamp {
+            speaker: None,
             word: text.to_string(),
             start,
             end,
@@ -10846,6 +11138,11 @@ mod tests {
         assert!(SpeakerPlan::External.needs_embedder(true, true, false));
         assert!(SpeakerPlan::External.needs_embedder(true, false, true));
         assert!(SpeakerPlan::External.needs_embedder(false, false, false));
+        // In-decoder diarization is the model's own separation: anonymous
+        // labels need no embedder, naming or export still does.
+        assert!(!SpeakerPlan::InDecoder.needs_embedder(false, false, false));
+        assert!(SpeakerPlan::InDecoder.needs_embedder(false, true, false));
+        assert!(SpeakerPlan::InDecoder.needs_embedder(false, false, true));
         assert!(!SpeakerPlan::Off.needs_embedder(true, true, true));
     }
 
@@ -13262,6 +13559,7 @@ mod tests {
             speaker_person_id: None,
             speaker_snapshot_label: None,
             words: vec![WordTimestamp {
+                speaker: None,
                 word: text.to_string(),
                 start,
                 end,
@@ -13285,12 +13583,14 @@ mod tests {
                 speaker_snapshot_label: None,
                 words: vec![
                     WordTimestamp {
+                        speaker: None,
                         word: "ok".to_string(),
                         start: 0.0,
                         end: 1.0,
                         confidence: None,
                     },
                     WordTimestamp {
+                        speaker: None,
                         word: "wide".to_string(),
                         start: 1.0,
                         end: 29.0,
@@ -14467,6 +14767,7 @@ mod tests {
                 ]
                 .into_iter()
                 .map(|(word, start, end)| WordTimestamp {
+                    speaker: None,
                     word: word.to_string(),
                     start,
                     end,
@@ -15158,6 +15459,7 @@ mod tests {
 
     fn word_at(word: &str, start: f32, end: f32) -> WordTimestamp {
         WordTimestamp {
+            speaker: None,
             word: word.to_string(),
             start,
             end,
@@ -15167,6 +15469,7 @@ mod tests {
 
     fn word_at_conf(word: &str, start: f32, end: f32, confidence: f32) -> WordTimestamp {
         WordTimestamp {
+            speaker: None,
             word: word.to_string(),
             start,
             end,

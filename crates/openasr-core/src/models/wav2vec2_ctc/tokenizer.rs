@@ -138,6 +138,7 @@ fn push_word_timestamp(
     let confidence = (*probability_count > 0)
         .then(|| (*probability_sum / *probability_count as f32).clamp(0.0, 1.0));
     words.push(WordTimestamp {
+        speaker: None,
         word: current_word.trim().to_string(),
         start,
         end: end.max(start),

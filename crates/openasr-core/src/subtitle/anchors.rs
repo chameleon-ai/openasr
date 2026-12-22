@@ -344,6 +344,7 @@ mod tests {
 
     fn word(text: &str, start: f32, end: f32) -> WordTimestamp {
         WordTimestamp {
+            speaker: None,
             word: text.to_string(),
             start,
             end,

@@ -106,6 +106,7 @@ pub(crate) struct TranscribeCommandOptions<'a> {
     pub(crate) runtime_paths: RuntimePathOverrides,
     pub(crate) diarize: bool,
     pub(crate) anonymous_diarize: bool,
+    pub(crate) diarization_only: bool,
     pub(crate) speaker_segmenter: Option<openasr_core::config::VoiceIdSegmenterPreference>,
     pub(crate) speakers: Option<u8>,
     /// Opt-out of the auto-gated punctuation-restoration stage (`--no-punctuate`).
@@ -153,6 +154,7 @@ pub(crate) struct BatchRunContext<'a> {
     pub(crate) longform: Option<openasr_core::LongFormOptions>,
     pub(crate) diarize: bool,
     pub(crate) anonymous_diarize: bool,
+    pub(crate) diarization_only: bool,
     pub(crate) voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference,
     pub(crate) voice_id_segmenter: openasr_core::config::VoiceIdSegmenterPreference,
     pub(crate) speakers: Option<u8>,
@@ -550,6 +552,12 @@ pub(crate) enum Command {
         /// Separate speakers without looking up locally enrolled voices.
         #[arg(long, conflicts_with = "diarize")]
         anonymous_diarize: bool,
+        /// Return only the speaker timeline, with no transcript. Requires a
+        /// model that separates speakers in its own decode (for example
+        /// nemotron-transcribe); the turns appear under `diarization` in
+        /// verbose_json.
+        #[arg(long, hide_short_help = true)]
+        diarization_only: bool,
         /// Override the file diarizer (auto, segmentation_3_0, nemotron-3-diarization).
         #[arg(long, value_parser = parse_speaker_segmenter)]
         speaker_segmenter: Option<openasr_core::config::VoiceIdSegmenterPreference>,

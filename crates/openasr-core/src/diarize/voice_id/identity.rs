@@ -1029,20 +1029,66 @@ fn disambiguate_labels_across_scopes(scopes: &mut [SpeakerScope<'_>]) {
     let mut next_index = 0_u32;
     for scope in scopes.iter_mut() {
         let mut renamed: BTreeMap<String, String> = BTreeMap::new();
-        for segment in scope.segments.iter_mut() {
-            let Some(label) = segment.speaker_label.as_deref() else {
-                continue;
-            };
-            let global = renamed.entry(label.to_string()).or_insert_with(|| {
-                let global = crate::diarize::contract::SpeakerId(next_index).label();
-                next_index += 1;
-                global
-            });
-            if segment.speaker.as_deref() == segment.speaker_label.as_deref() {
-                segment.speaker = Some(global.clone());
+        // Segment labels first, in segment order, so the numbering a caller
+        // already sees for segments does not move.
+        for segment in scope.segments.iter() {
+            if let Some(label) = segment.speaker_label.as_deref() {
+                renamed.entry(label.to_string()).or_insert_with(|| {
+                    let global = crate::diarize::contract::SpeakerId(next_index).label();
+                    next_index += 1;
+                    global
+                });
             }
-            segment.speaker_label = Some(global.clone());
         }
+        // Per-word labels share the same slice-local namespace and must be
+        // renumbered with it, or a word would keep naming a speaker that no
+        // longer exists after disambiguation.
+        for segment in scope.segments.iter() {
+            for word in &segment.words {
+                if let Some(label) = word.speaker.as_deref() {
+                    renamed.entry(label.to_string()).or_insert_with(|| {
+                        let global = crate::diarize::contract::SpeakerId(next_index).label();
+                        next_index += 1;
+                        global
+                    });
+                }
+            }
+        }
+        for segment in scope.segments.iter_mut() {
+            if let Some(label) = segment.speaker_label.as_deref()
+                && let Some(global) = renamed.get(label)
+            {
+                if segment.speaker.as_deref() == segment.speaker_label.as_deref() {
+                    segment.speaker = Some(global.clone());
+                }
+                segment.speaker_label = Some(global.clone());
+            }
+            for word in &mut segment.words {
+                if let Some(label) = word.speaker.as_deref()
+                    && let Some(global) = renamed.get(label)
+                {
+                    word.speaker = Some(global.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The no-embedder half of [`name_speakers_across_scopes_with_progress`]:
+/// normalize each scope's local labels, then renumber them into one globally
+/// distinct series.
+///
+/// Used by in-decoder anonymous diarization, where the model supplies the
+/// separation and no speaker pack is installed. It deliberately only splits
+/// (never merges) across scope seams, so the result over-counts rather than
+/// attributing one person's voice to another; without voice evidence there is
+/// nothing to justify a merge.
+pub(crate) fn disambiguate_across_scopes_without_embedder(scopes: &mut [SpeakerScope<'_>]) {
+    for scope in scopes.iter_mut() {
+        normalize_local_labels(scope.segments);
+    }
+    if scopes.len() > 1 {
+        disambiguate_labels_across_scopes(scopes);
     }
 }
 
