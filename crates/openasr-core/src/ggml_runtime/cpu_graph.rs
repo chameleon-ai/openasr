@@ -1858,7 +1858,7 @@ pub enum GgmlCpuGraphError {
     #[error("ggml cpu graph input tensors are unsupported: {reason}")]
     UnsupportedInputs { reason: &'static str },
     #[error(
-        "ggml type {ggml_type} is outside 0..GGML_TYPE_COUNT or is a retired slot (tensor: {tensor})"
+        "ggml type {ggml_type} is outside 0..GGML_TYPE_COUNT or is an unassigned or retired slot (tensor: {tensor})"
     )]
     InvalidGgmlType { ggml_type: i64, tensor: String },
     #[error("ggml cpu graph tensor allocation failed for '{tensor}'")]
@@ -3149,6 +3149,18 @@ pub(crate) struct GgmlCpuTensor<'a> {
     #[allow(dead_code)]
     owner_context: Option<NonNull<c_void>>,
     _marker: PhantomData<&'a ()>,
+}
+
+impl GgmlCpuTensor<'_> {
+    fn set_accumulation_precision(self, precision: c_int) -> Result<(), GgmlCpuGraphError> {
+        // SAFETY: the graph owns this live, non-null output during construction.
+        if !unsafe { ffi::ggml_prec_set_acc(self.raw.as_ptr(), precision) } {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "ggml_prec_set_acc rejected accumulation precision",
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Typed, lifecycle-bound declaration for one graph output. This is the only
@@ -6257,7 +6269,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             unsafe { ffi::ggml_mul_mat(self.context.as_ptr(), lhs.raw.as_ptr(), rhs.raw.as_ptr()) };
         let output = self.new_tensor_checked(raw, "ggml_mul_mat")?;
         if force_f32 {
-            let _ = unsafe { ffi::ggml_prec_set_acc(output.raw.as_ptr(), ffi::GGML_PREC_F32) };
+            output.set_accumulation_precision(ffi::GGML_PREC_F32)?;
         }
         Ok(output)
     }
@@ -6893,10 +6905,9 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                 logit_softcap,
             )
         };
-        if !raw.is_null() {
-            let _ = unsafe { ffi::ggml_prec_set_acc(raw, precision.ffi_value()) };
-        }
-        self.new_tensor_checked(raw, "ggml_flash_attn_ext")
+        let output = self.new_tensor_checked(raw, "ggml_flash_attn_ext")?;
+        output.set_accumulation_precision(precision.ffi_value())?;
+        Ok(output)
     }
 
     /// CPU-only fused Transformer-XL relative-position attention
@@ -21440,6 +21451,51 @@ mod tests {
     }
 
     #[test]
+    fn q8_matmul_preserves_column_order_across_the_single_column_boundary() {
+        use crate::ggml_runtime::GgmlKvElementType;
+
+        // Each 32-value block has scale 1. Integer sums stay exact, even with
+        // different reduction orders. Exercise tails on both matrix axes.
+        const K: usize = 96;
+        const M: usize = 17;
+        let values = |rows: usize, seed: usize| -> Vec<f32> {
+            (0..rows * K)
+                .map(|i| match i % 32 {
+                    0 => 127.0,
+                    1 => -127.0,
+                    _ => ((i * seed + i / 32) % 203) as f32 - 101.0,
+                })
+                .collect()
+        };
+        let weights = values(M, 7);
+        let packed = GgmlKvElementType::Q8_0
+            .quantize_rows_from_f32(&weights, K, M)
+            .expect("pack Q8_0 weights");
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).expect("CPU");
+        for n in [1, 2, 9] {
+            let inputs = values(n, 13);
+            let mut graph = runner.start_graph();
+            let a = graph
+                .new_tensor_2d_typed(K, M, ffi::GGML_TYPE_Q8_0, "a")
+                .unwrap();
+            let b = graph.new_tensor_2d_f32(K, n, "b").unwrap();
+            graph.set_input(a).unwrap();
+            graph.set_input(b).unwrap();
+            let product = graph.mul_mat(a, b).unwrap();
+            graph.set_output(product).unwrap();
+            graph.set_bytes_slice(a, &packed, "a").unwrap();
+            graph.set_f32_slice(b, &inputs, "b").unwrap();
+            let actual = graph.compute_output_f32(product, M * n).unwrap();
+            for (col, input) in inputs.chunks_exact(K).enumerate() {
+                for (row, weight) in weights.chunks_exact(K).enumerate() {
+                    let dot: f32 = input.iter().zip(weight).map(|(x, y)| x * y).sum();
+                    assert_eq!(actual[col * M + row], dot, "n={n}, col={col}, row={row}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn graph_can_use_static_f16_weight_tensor() {
         let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
             .expect("cpu graph runner should initialize");
@@ -21607,6 +21663,41 @@ mod tests {
             .unwrap();
         graph.set_f32_slice(input, &[40_000.0; 2], "input").unwrap();
         assert_eq!(graph.compute_output_f32(out, 1).unwrap(), [80_000.0]);
+    }
+
+    #[test]
+    fn accumulation_precision_rejects_unsupported_ops() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let graph = runner.start_graph();
+        let input = graph.new_tensor_2d_f32(2, 1, "input").unwrap();
+        assert!(matches!(
+            input.set_accumulation_precision(ffi::GGML_PREC_F32),
+            Err(GgmlCpuGraphError::UnsupportedInputs { .. })
+        ));
+    }
+
+    #[test]
+    fn explicit_flash_attn_precision_reaches_native_op_params() {
+        use super::GgmlFlashAttentionPrecision;
+
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let graph = runner.start_graph();
+        let q = graph.new_tensor_2d_f32(64, 2, "q").unwrap();
+        let k = graph.new_tensor_2d_f32(64, 2, "k").unwrap();
+        let v = graph.new_tensor_2d_f32(64, 2, "v").unwrap();
+        for (precision, expected) in [
+            (
+                GgmlFlashAttentionPrecision::Default,
+                ffi::GGML_PREC_UNDEFINED,
+            ),
+            (GgmlFlashAttentionPrecision::F32, ffi::GGML_PREC_F32),
+        ] {
+            let output = graph
+                .flash_attn_ext_with_precision(q, k, v, None, 1.0, 0.0, 0.0, precision)
+                .expect("precision-tagged attention should build");
+            let layout = unsafe { *(output.raw.as_ptr() as *const ffi::GgmlTensorAllocPrefix) };
+            assert_eq!(layout.op_params[3], expected);
+        }
     }
 
     #[test]

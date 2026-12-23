@@ -353,7 +353,7 @@ impl std::fmt::Display for InvalidGgmlType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "ggml type {} is outside 0..{GGML_TYPE_COUNT} or is a retired slot",
+            "ggml type {} is outside 0..{GGML_TYPE_COUNT} or is an unassigned or retired slot",
             self.raw
         )
     }
@@ -380,6 +380,10 @@ fn checked_ggml_type_i64(raw: i64) -> Result<c_int, InvalidGgmlType> {
         return Err(InvalidGgmlType { raw });
     }
     let ty = raw as c_int;
+    // Unassigned ids have no type name or usable traits. Never query them.
+    if ty > GGML_TYPE_F8_E4M3 && ty < GGML_TYPE_PTQ1_0 {
+        return Err(InvalidGgmlType { raw });
+    }
     // One FFI probe: retired ggml slots keep a type_traits entry with
     // blck_size == 0. Calling ggml_row_size on those is integer-divide-by-zero
     // under NDEBUG.
@@ -1176,15 +1180,18 @@ mod ggml_type_tests {
     };
 
     #[test]
-    fn checked_ggml_type_accepts_count_minus_one() {
-        assert_eq!(
-            checked_ggml_type((GGML_TYPE_COUNT - 1) as u32),
-            Ok(GGML_TYPE_COUNT - 1)
-        );
-        assert_eq!(
-            checked_ggml_type_i32(GGML_TYPE_COUNT - 1),
-            Ok(GGML_TYPE_COUNT - 1)
-        );
+    fn checked_ggml_type_rejects_sparse_gap_between_live_types() {
+        for raw in 44..=142 {
+            let expected = Err(InvalidGgmlType {
+                raw: i64::from(raw),
+            });
+            assert_eq!(checked_ggml_type(raw as u32), expected);
+            assert_eq!(checked_ggml_type_i32(raw), expected);
+        }
+        for raw in [43, 143] {
+            assert_eq!(checked_ggml_type(raw as u32), Ok(raw));
+            assert_eq!(checked_ggml_type_i32(raw), Ok(raw));
+        }
     }
 
     #[test]
@@ -1236,11 +1243,9 @@ mod ggml_type_tests {
             "ggml_type_name(COUNT-1) must name a live type"
         );
         let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
-        let upper = name.to_ascii_uppercase();
-        assert!(
-            !upper.contains("REMOVED") && !upper.contains("DEPRECATED"),
-            "ggml_type_name(COUNT-1) was {name:?}"
-        );
+        assert_eq!(name, "ptq1_0");
+        assert_eq!(super::ggml_blck_size_checked(143), Ok(128));
+        assert_eq!(super::ggml_is_quantized_checked(143), Ok(true));
     }
 }
 
