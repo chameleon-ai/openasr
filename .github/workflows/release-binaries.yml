@@ -1317,8 +1317,9 @@ jobs:
     # shape. See scripts/build-xcframework.sh and docs/SDK_IOS_MACOS.md for
     # the build itself -- this job only adds release packaging (zip + sha256)
     # around it. Mirrors (and supersedes for tagged releases) the
-    # workflow_dispatch-only `xcframework` job in ci.yml, which stays for
-    # ad-hoc dev-time builds off any branch; see the comment there.
+    # workflow_dispatch-only `xcframework` job in xcframework-manual.yml,
+    # which stays for ad-hoc dev-time builds off any branch; see the comment
+    # there.
     runs-on: macos-latest
     timeout-minutes: 60
     # This job only packages and uploads an immutable workflow artifact.

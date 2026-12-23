@@ -45,32 +45,10 @@ jobs:
     permissions:
       contents: read
     outputs:
-      skip_audio: ${{ steps.diff.outputs.skip_audio }}
-      skip_ios: ${{ steps.diff.outputs.skip_ios }}
       skip_windows: ${{ steps.diff.outputs.skip_windows }}
       delivery_only: ${{ steps.diff.outputs.delivery_only }}
       no_core: ${{ steps.diff.outputs.no_core }}
-      apple: ${{ steps.apple.outputs.runner }}
     steps:
-      # The local dispatcher renews a short lease. New runs use hosted Macs
-      # when it is offline. Routing is not a security boundary: use isolated,
-      # single-job VMs and require approval for all external contributors.
-      - id: apple
-        if: >-
-          github.repository == 'QuintinShaw/openasr' &&
-          github.actor == github.repository_owner &&
-          github.triggering_actor == github.repository_owner &&
-          (github.event_name == 'workflow_dispatch' ||
-           (github.event_name == 'pull_request' &&
-            github.event.pull_request.head.repo.full_name == github.repository &&
-            github.event.pull_request.user.login == github.repository_owner))
-        env:
-          LEASE: ${{ vars.OPENASR_APPLE_LEASE }}
-        run: |
-          now=$(date +%s)
-          if [[ $LEASE =~ ^[1-9][0-9]{9}$ ]] && (( LEASE > now && LEASE <= now + 300 )); then
-            echo "runner=oa-mac-$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/checkout@v7
         id: checkout
         if: github.event_name == 'pull_request'
@@ -284,63 +262,15 @@ jobs:
       - name: Compare native host ABI with the planned Windows pack source
         run: python tooling/release-manifest/hosted_backend.py probe target/debug/openasr-backend-host-abi-v1.json
 
-  system-audio-macos:
-    needs: inputs
-    if: github.event_name != 'schedule' && needs.inputs.outputs.skip_audio != 'true'
-    runs-on: ${{ needs.inputs.outputs.apple || 'macos-latest' }}
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        if: runner.environment == 'github-hosted'
-      # The Linux gate (job `test`) compiles the Linux backend natively and
-      # cross-checks Windows, but the macOS CoreAudio backend (the largest
-      # system-audio module) had no compile coverage. Build + test it on a real
-      # macOS runner so a CoreAudio-backend break fails CI.
-      - name: macOS system-audio backend gate
-        run: |
-          cargo clippy --locked -p openasr-system-audio --all-targets -- -D warnings
-          cargo test --locked -p openasr-system-audio -- --nocapture
-          cargo test --locked --manifest-path tooling/system-audio-check/Cargo.toml -- --nocapture
-
-  ios-compile:
-    needs: inputs
-    if: github.event_name != 'schedule' && needs.inputs.outputs.skip_ios != 'true'
-    name: iOS compile gate (aarch64-apple-ios)
-    runs-on: ${{ needs.inputs.outputs.apple || 'macos-latest' }}
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          targets: aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-        if: runner.environment == 'github-hosted'
-      # Phase 1: a compile-only gate for the iOS device build of the engine
-      # crate -- no xcframework packaging, no app target. GitHub-hosted macOS
-      # runners ship a full Xcode with the iphoneos SDK, so this exercises the
-      # real cross-compile path: ggml via CMake's built-in Apple platform
-      # support (crates/openasr-core/build.rs), plus the Rust dependency tree
-      # incl. reqwest/ring's iOS asm build. openasr-cli/-server/-system-audio
-      # are desktop/CLI-shaped (system audio capture, HTTP server) and are not
-      # part of this gate; openasr-core alone represents the inference engine.
-      # Phase 2 adds openasr-ffi (the xcframework SDK's C ABI crate, see
-      # crates/openasr-ffi) to the same check -- it wraps openasr-core so its
-      # own iOS cross-compile health rides along here for free, cheaper than
-      # the full xcframework build (see .github/workflows/xcframework-manual.yml).
-      - name: Check openasr-core and openasr-ffi for aarch64-apple-ios
-        run: cargo check -p openasr-core -p openasr-ffi --target aarch64-apple-ios
+  # Disabled: the macOS/iOS jobs (system-audio-macos, ios-compile) queued
+  # for the full 15-minute runner-acquisition timeout and failed with
+  # "job was not acquired by Runner of type hosted" / macOS arm64 capacity
+  # constraints (e.g. run 51379186430), blocking every PR. They are removed
+  # rather than gated off so re-enabling requires restoring the jobs plus
+  # their inputs/platform-selector plumbing. On-demand Apple builds remain
+  # available via xcframework-manual.yml and the release-binaries xcframework
+  # job; the macOS CoreAudio and aarch64-apple-ios compile health are no
+  # longer covered on PRs until Apple capacity returns.
 
   dependency-policy:
     if: github.event_name != 'schedule'

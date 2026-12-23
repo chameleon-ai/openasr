@@ -8,8 +8,9 @@ import unittest
 
 
 SELECTOR = Path(__file__).with_name('platforms.sh').resolve()
-APPLE = {'skip_audio', 'skip_ios'}
-NATIVE = APPLE | {'skip_windows'}
+# The macOS/iOS jobs (skip_audio/skip_ios) are disabled in ci.yml, so the
+# selector only still emits skip_windows alongside the delivery/core flags.
+NATIVE = {'skip_windows'}
 
 
 class PlatformSelection(unittest.TestCase):
@@ -47,10 +48,10 @@ class PlatformSelection(unittest.TestCase):
         for path, expected in [
             ('tooling/modelbench/bench.py', NATIVE),
             ('tooling/publish-model/scripts/render_card.py', NATIVE),
-            ('crates/openasr-cli/src/main.rs', APPLE | {'no_core'}),
-            ('crates/openasr-core/src/audio/model.rs', {'skip_audio'}),
-            ('tooling/release-manifest/hosted_backend.py', APPLE | {'delivery_only', 'no_core'}),
-            ('tooling/release-manifest/backend_reuse.json', APPLE),
+            ('crates/openasr-cli/src/main.rs', {'no_core'}),
+            ('crates/openasr-core/src/audio/model.rs', set()),
+            ('tooling/release-manifest/hosted_backend.py', {'delivery_only', 'no_core'}),
+            ('tooling/release-manifest/backend_reuse.json', set()),
             ('scripts/deploy-catalog-edgeone.sh', NATIVE | {'delivery_only', 'no_core'}),
             ('tooling/system-audio-check/src/lib.rs', set()),
             ('crates/openasr-system-audio/src/macos.rs', set()),
@@ -66,7 +67,7 @@ class PlatformSelection(unittest.TestCase):
         self.fixture()
         tool = 'tooling/modelbench/runner.py'
         self.assertEqual(self.select(tool, mismatch=True), set())
-        self.assertEqual(self.select(tool, 'crates/openasr-core/src/lib.rs'), {'skip_audio'})
+        self.assertEqual(self.select(tool, 'crates/openasr-core/src/lib.rs'), set())
         self.assertEqual(self.select('Cargo.toml'), set())
 
     def test_rename_out_of_audio(self):

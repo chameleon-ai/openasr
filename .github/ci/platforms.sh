@@ -51,21 +51,6 @@ tools=("${delivery[@]}"
 if only "${tools[@]}"; then
   echo skip_windows=true
 fi
-apple=("${tools[@]}" "${cli[@]}" "$release_py" ':(exclude)tooling/release-manifest/backend_reuse.json')
-if only "${apple[@]}"; then
-  echo skip_ios=true
-fi
-# Neither the CoreAudio crate nor its standalone harness depends on the
-# inference engine. Workspace manifests, build inputs and unknown paths stay in.
-if only "${apple[@]}" \
-    ':(exclude,glob)crates/openasr-core/src/**/*.rs' \
-    ':(exclude,glob)crates/openasr-server/src/**/*.rs' \
-    ':(exclude,glob)crates/openasr-client/src/**/*.rs' \
-    ':(exclude,glob)crates/openasr-ffi/src/**/*.rs' \
-    ':(exclude,glob)crates/openasr-cli/tests/**/*.rs' \
-    ':(exclude,glob)crates/openasr-server/tests/**/*.rs' \
-    ':(exclude,glob)model-registry/catalog.*' \
-    ':(exclude,glob)tooling/publish-model/models-*.toml' \
-    ':(exclude)tooling/model-family-inventory.v1.json'; then
-  echo skip_audio=true
-fi
+# The macOS/iOS jobs (skip_ios/skip_audio) were removed from ci.yml after
+# macOS arm64 runner capacity starvation; restore their selector blocks
+# here if those jobs return.

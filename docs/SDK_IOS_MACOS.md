@@ -93,7 +93,7 @@ scripts/build-xcframework.sh
 
 **Command Line Tools alone (no full Xcode) cannot build the device/simulator
 slices or run `xcodebuild -create-xcframework` at all** -- this is the same
-constraint the Phase 1 `ios-compile` CI gate already documented (no
+constraint the former `ios-compile` CI gate documented (no
 `iphoneos`/`iphonesimulator` SDK under CLT). The script detects this, skips
 the slices it cannot build, and -- if `xcodebuild` itself cannot run --
 degrades to just staging the buildable static lib(s) and header under
@@ -102,10 +102,10 @@ degrades to just staging the buildable static lib(s) and header under
 locally, or use CI: `.github/workflows/xcframework-manual.yml`
 (`workflow_dispatch`, `macos-latest`, full Xcode) produces all three slices and
 uploads `OpenASR.xcframework` as a build artifact, while formal release
-packaging runs in `.github/workflows/release-binaries.yml`. It is
-intentionally not part of the per-PR gate -- `ios-compile` already covers
-`openasr-ffi`'s aarch64-apple-ios compile health on every push/PR at a
-fraction of the cost.
+packaging runs in `.github/workflows/release-binaries.yml`. The per-PR
+`ios-compile` gate is disabled in `ci.yml` (macOS arm64 runner capacity), so
+this manual workflow is the on-demand coverage for `openasr-ffi`'s
+aarch64-apple-ios compile health.
 
 ## C API
 

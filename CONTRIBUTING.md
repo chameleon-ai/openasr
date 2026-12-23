@@ -122,19 +122,17 @@ Do not add or commit:
 - fake/unverified URL/hash metadata;
 - secrets or signing seeds, or private audio.
 
-## Apple CI routing
+## Apple CI
 
-External PRs use GitHub-hosted Macs. For owner-authored same-repository PRs
-and owner-triggered manual CI, a live `OPENASR_APPLE_LEASE` (Unix expiry in
-seconds, at most five minutes ahead) can route the two Apple checks to
-isolated single-job Macs with prewarmed dependencies. The checks are the
-same on both paths. Keep fork workflow approval enabled for all external
-contributors; review workflow changes before approving a run. Runner labels
-do not enforce access control.
-
-An absent or expired lease selects hosted Macs when CI evaluates the platform
-selector. Already queued jobs cannot migrate. If the dispatcher is unavailable,
-let the lease expire and rerun **all** CI jobs to reevaluate the selector.
+The per-PR Apple checks in `.github/workflows/ci.yml` (`system-audio-macos`
+and `ios-compile`) are disabled: macOS arm64 runners were not acquired within
+the 15-minute queue timeout, failing otherwise-green runs. The
+`OPENASR_APPLE_LEASE` routing and the `skip_ios`/`skip_audio` platform
+selector are removed with them. Apple builds remain available on demand via
+`xcframework-manual.yml` and the `xcframework` job in
+`release-binaries.yml`. Re-enabling the PR checks requires restoring both
+jobs and their selector plumbing. Keep fork workflow approval enabled for
+all external contributors; review workflow changes before approving a run.
 
 ## Branch naming
 
