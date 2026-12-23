@@ -27,28 +27,41 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
-// Pinned to the stock ggml v1.1.0 Linux x86_64 build (unchanged from v1.0.0).
-// The previous hash tracked the vendored fork (v0.17.0) CPU kernels, which are
-// not bit-identical to stock's. ggml CPU kernels need not be bit-identical across targets, so
-// this check runs on the Linux CI runner only; the macOS reference could not
-// be re-verified in the stock-ggml migration environment and must be
-// regenerated on the macOS runner.
+// Stock ggml CPU kernels need not be bit-identical across x86_64 runners:
+// AVX2 and AVX-512 builds reduce the F32 accumulations in different orders,
+// so an exact byte hash captured on one host fails on another. Bound the
+// rounding instead (upstream #471): the first frame is bit-exact on both
+// reference builds, the second frame moves by at most one ULP. The reference
+// vector below is the stock ggml 1.3.0 AVX2 (Ryzen 5900X) capture; its hash
+// is pinned by the self-check in assert_encoder_prelude_golden. This check
+// runs on Linux only; the macOS reference could not be re-verified in the
+// stock-ggml migration environment and must be regenerated on the macOS
+// runner.
 #[cfg(target_os = "linux")]
-const GOLDEN_DIFF_TINY_WHISPER_ENCODER_PRELUDE_SHA256: &str =
-    "657fd64183be914d55c0837f375e3e41e5a396a024aec98ae2d35860f00794e8";
+const TINY_WHISPER_PRELUDE: [f32; 16] = [
+    -2.2280273, 3.5140123, 2.1796875, 0.84375, -0.4921875, -1.828125, -3.1640625, 3.5039063,
+    96.81848, 91.91941, 87.02035, 82.121284, 77.22221, 80.32705, 83.4319, 78.53283,
+];
 
 #[cfg(target_os = "linux")]
-fn assert_encoder_prelude_golden(values: &[f32]) {
+fn assert_encoder_prelude_golden(values: &[f32], hidden_size: usize) {
     assert_eq!(
-        sha256_f32_le(values),
-        GOLDEN_DIFF_TINY_WHISPER_ENCODER_PRELUDE_SHA256
+        sha256_f32_le(&TINY_WHISPER_PRELUDE),
+        "657fd64183be914d55c0837f375e3e41e5a396a024aec98ae2d35860f00794e8"
     );
+    assert_eq!(values.len(), TINY_WHISPER_PRELUDE.len());
+    for (i, (&actual, expected)) in values.iter().zip(TINY_WHISPER_PRELUDE).enumerate() {
+        let max_ulps = u32::from(i >= hidden_size);
+        assert!(
+            actual.to_bits().abs_diff(expected.to_bits()) <= max_ulps,
+            "prelude[{i}] expected {expected}, got {actual} (limit {max_ulps} ULP)"
+        );
+    }
 }
 
-// Stock ggml CPU kernels are not bit-identical across targets; the byte
-// identity is pinned to the Linux CI runner only.
+// Stock ggml CPU kernels are not bit-identical across targets.
 #[cfg(not(target_os = "linux"))]
-fn assert_encoder_prelude_golden(_values: &[f32]) {}
+fn assert_encoder_prelude_golden(_values: &[f32], _hidden_size: usize) {}
 // Reference-platform (macOS aarch64) bit-identity golden. ggml CPU float
 // compute is not bit-identical across architectures (libm / SIMD / reduction
 // order differ), nor across ggml versions. The encoder-prelude golden above
@@ -1273,7 +1286,7 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
             assert_eq!(output_frames, smoke_shape.output_frames);
             assert_eq!(output_hidden_size, smoke_shape.hidden_size);
             assert_tiny_whisper_encoder_output_shape_and_finite(&output_hidden_f32, smoke_shape);
-            assert_encoder_prelude_golden(&output_hidden_f32);
+            assert_encoder_prelude_golden(&output_hidden_f32, output_hidden_size);
         }
     };
     let mut cached_prelude = WhisperEncoderPreludeCachedRuntime::build(
@@ -1291,6 +1304,7 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
     let (
         WhisperEncoderPreludeSeamResult::GraphExecuted {
             output_hidden_f32: first_values,
+            output_hidden_size: first_hidden_size,
             ..
         },
         WhisperEncoderPreludeSeamResult::GraphExecuted {
@@ -1302,7 +1316,7 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
         first_values, second_values,
         "owner-thread cached prelude must be byte-identical across reuse"
     );
-    assert_encoder_prelude_golden(&first_values);
+    assert_encoder_prelude_golden(&first_values, first_hidden_size);
 
     let services = crate::models::native_execution_services::test_native_execution_services();
     let broker = Arc::clone(services.memory_broker());
