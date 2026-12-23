@@ -351,7 +351,7 @@ fn discard_staging(mut temp: tempfile::NamedTempFile) -> Option<String> {
 }
 
 fn mark_staging_for_deletion(file: &fs::File) -> io::Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: the live file owns DELETE access. Mark that exact file for
     // deletion before closing it; never delete by a reusable staging pathname.
     if unsafe {
