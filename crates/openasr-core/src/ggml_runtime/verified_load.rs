@@ -252,19 +252,25 @@ pub(crate) fn load_best_verified(
     provider: ProviderKind,
 ) -> Result<(), VerifiedLoadError> {
     let mut scored = Vec::with_capacity(paths.len());
+    // Every path is caller-verified before this call, so an unloadable
+    // candidate (missing file, missing dependency, bad score) must not
+    // veto a later verified candidate. Keep the first failure only to
+    // report it if no candidate scores at all.
+    let mut first_failure: Option<VerifiedLoadError> = None;
     for path in paths {
         match score_candidate(path, provider, &[]) {
             Ok(candidate) => scored.push(candidate),
-            Err(VerifiedLoadError::ScoreRejected { .. }) => continue,
-            Err(error) => return Err(error),
+            Err(error) => {
+                first_failure.get_or_insert(error);
+            }
         }
     }
     scored.sort_by_key(|candidate| std::cmp::Reverse(candidate.score));
     let Some(best) = scored.into_iter().next() else {
-        return Err(VerifiedLoadError::LoadFailed {
+        return Err(first_failure.unwrap_or(VerifiedLoadError::LoadFailed {
             provider: provider.as_str().to_string(),
             detail: "no candidate plugin scored above zero".to_string(),
-        });
+        }));
     };
     load_and_register(&best.path, provider, &[])
 }
