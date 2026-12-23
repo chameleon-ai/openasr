@@ -72,11 +72,14 @@ def verify(target, source, root, *, full):
     ref_path = root / REFERENCE
     gh.download_assets(tag, [REFERENCE, "SHA256SUMS"], root, repository=REPO)
     subjects = release.verified_build_subjects(target, root, tag_commit(target), ref_path)
-    # A skip-apple release carries no xcframework; derive the expectation
-    # from the release's own assets instead of the full matrix.
+    # A skip-apple/skip-windows release carries no xcframework/neutral host;
+    # derive the expectation from the release's own assets instead of the
+    # full matrix.
     matrix = release.load_matrix()
     if not any(name.endswith("-xcframework.zip") for name in actual):
         matrix = release.without_apple_rows(matrix)
+    if not any(name.endswith("-windows-x86_64-neutral.zip") for name in actual):
+        matrix = release.without_windows_rows(matrix)
     verify_set(target, actual, subjects, (root / "SHA256SUMS").read_text(), matrix)
     qualification._require_attested(subjects, ref_path)
     with tempfile.TemporaryDirectory() as tmp:

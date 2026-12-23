@@ -73,9 +73,16 @@ python3 tooling/release-manifest/release_completeness.py compare \
   --actual-file "$actual_file" \
   "${pack_args[@]}" "${apple_args[@]}"
 
-qualification_args=()
-if [ "${REQUIRE_QUALIFICATION_SIGNATURES:-false}" = true ] || grep -q -- '-qualification-index.signature.json$' "$actual_file"; then
-  qualification_args+=(--signed)
+# A Windows-free release emits no qualification metadata at all, so there is
+# nothing to download or unpack. This also keeps legacy releases that publish
+# individual manifests (pre-index) on their existing path. A release with
+# backend entries is still held to the index by the compare step above (it
+# fails there if it is missing).
+if grep -q -- '-qualification-.*\.json$' "$actual_file"; then
+  qualification_args=()
+  if [ "${REQUIRE_QUALIFICATION_SIGNATURES:-false}" = true ] || grep -q -- '-qualification-index.signature.json$' "$actual_file"; then
+    qualification_args+=(--signed)
+  fi
+  python3 tooling/release-manifest/gh_release.py download-qualifications "$tag" "$pack_dir" \
+    --repo "$repository" "${qualification_args[@]}"
 fi
-python3 tooling/release-manifest/gh_release.py download-qualifications "$tag" "$pack_dir" \
-  --repo "$repository" "${qualification_args[@]}"

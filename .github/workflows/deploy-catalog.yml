@@ -99,8 +99,16 @@ jobs:
           [ "$expected" = "$TRANSITION" ]
           version="${{ steps.backend.outputs.version }}"
           mkdir -p staging/release
+          # A Windows-free release carries no neutral Windows host: download
+          # nothing so the empty-entries branch below can assert the candidate
+          # shape instead of failing on 21 missing packs.
+          pack_args=()
+          if ! gh release view "v$version" --repo "$GITHUB_REPOSITORY" --json assets \
+               --jq '.assets[].name' | grep -q -- '-windows-x86_64-neutral\.zip$'; then
+            pack_args=(--skip-windows)
+          fi
           python3 tooling/release-manifest/gh_release.py download-packs \
-            "v$version" staging/release
+            "v$version" staging/release "${pack_args[@]}"
           mapfile -t entries < <(find staging/release -name 'backend-pack-*.json' -type f | sort)
           if [ "${#entries[@]}" -eq 0 ]; then
             # Skip-windows release: no new backend packs were published, so

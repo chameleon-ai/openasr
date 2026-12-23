@@ -342,13 +342,16 @@ def check_locked_layout(
     version = tag.removeprefix("v")
     assets = gh_release.list_assets(tag, repository)
     remote = {row["name"]: row for row in assets}
-    # A skip-apple release carries no xcframework SDK artifact. Derive the
-    # matrix expectation from the release's own assets (mirroring the
-    # skip-windows gates) so an Apple-free draft is checked against the set it
-    # should hold; a full draft still requires every Apple subject.
+    # Derive the matrix expectation from the release's own assets, mirroring
+    # the downstream skip gates: an xcframework means Apple legs, a neutral
+    # Windows host means Windows legs. A full draft still requires both; an
+    # Apple-free or Windows-free draft is checked against the set it should
+    # hold, and anything in between fails closed.
     matrix = load_matrix()
     if not any(name.endswith("-xcframework.zip") for name in remote):
         matrix = without_apple_rows(matrix)
+    if not any(name.endswith("-windows-x86_64-neutral.zip") for name in remote):
+        matrix = without_windows_rows(matrix)
     if publishing and (root / "windows-backend-reference.json").is_file():
         import hosted_backend
 

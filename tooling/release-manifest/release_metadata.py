@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -34,8 +35,20 @@ def indexed_packs(version: str) -> bool:
 
 
 def _cells() -> list[tuple[str, str]]:
-    matrix = Path(__file__).with_name("release_binaries_matrix.json")
-    return sorted(compiler.expected_artifact_cells(json.loads(matrix.read_bytes())))
+    # Inside release-binaries the SELECTED matrix is the contract: it has
+    # already applied the temporary partial-matrix filters (skip-windows/
+    # skip-apple), so a Windows-free release expects no qualification cells.
+    # Local callers fall back to the committed matrix.
+    selected = os.environ.get("SELECTED_MATRIX", "").strip()
+    if selected:
+        matrix = json.loads(selected)
+        if not isinstance(matrix, list):
+            raise ValueError("SELECTED_MATRIX must contain a JSON array")
+    else:
+        matrix = json.loads(
+            Path(__file__).with_name("release_binaries_matrix.json").read_bytes()
+        )
+    return sorted(compiler.expected_artifact_cells(matrix))
 
 
 def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -159,6 +172,11 @@ def unpack_index(root: Path, version: str, signatures: bool = False) -> None:
 def stage(root: Path, version: str) -> None:
     # Retain individual Sigstore subjects, but publish checksums only for
     # actual downloads. Every omitted entry must round-trip byte for byte.
+    if not _cells():
+        # A Windows-free release has no qualification subjects: emit no index
+        # at all rather than an empty one the signer and finalizer would have
+        # to unpack and require. There are also no backend packs to prune.
+        return
     write_index(root, version)
     if not indexed_packs(version):
         return

@@ -49,6 +49,17 @@ is_draft="$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)" \
   || fail "GitHub release ${tag} does not exist"
 [ "$is_draft" = "true" ] || fail "release ${tag} is not a draft; backend catalog must be live before publication"
 
+# A Windows-free draft carries no neutral Windows host, so there are no new
+# backend entries to merge, mirror-probe, or re-sign. Leave the committed
+# catalog untouched: its bytes are already live and the finalizer compares
+# against them.
+release_assets="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+if ! grep -q -- '-windows-x86_64-neutral\.zip$' <<< "$release_assets"; then
+  echo "==> ${tag} carries no Windows backend entries (skip-windows); catalog left unchanged"
+  echo "    next: dispatch Release core again; stage 2 deploys the catalog and publishes the draft."
+  exit 0
+fi
+
 echo "==> preflighting local catalog signer toolchain"
 cargo test -p openasr-core bundled_catalog_json_parses_and_matches_registry_cards --no-run >/dev/null
 

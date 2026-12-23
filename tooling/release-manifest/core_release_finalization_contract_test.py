@@ -407,7 +407,7 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
     def test_finalizer_never_publishes_before_all_gpu_provider_entries(self) -> None:
         finalize = (ROOT / "scripts/finalize-core-release.sh").read_text(encoding="utf-8")
         self.assertIn("backend-pack-*.json", finalize)
-        gate = "release_completeness.require_backend_packs(dest, packs)"
+        gate = "release_completeness.require_backend_packs(dest, wanted_packs)"
         self.assertIn("release_completeness.backend_pack_names(", finalize)
         self.assertLess(finalize.index("gh_release.download_qualifications"), finalize.index(gate))
         self.assertLess(finalize.index(gate), finalize.index("verify-catalog"))

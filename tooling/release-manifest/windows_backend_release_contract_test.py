@@ -786,12 +786,35 @@ class SkipWindowsContractTests(unittest.TestCase):
 
     def test_verify_derives_pack_expectations_from_the_release(self) -> None:
         self.assertIn("pack_args=(--skip-windows)", self.verify)
+        self.assertIn("-qualification-.*\\.json$", self.verify)
+
+    def test_signer_is_a_no_op_without_qualification_subjects(self) -> None:
+        signer = (ROOT / "scripts" / "sign-and-verify-qualification-manifests.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("nothing to sign", signer)
+        self.assertIn("-windows-qualification-index\\.json$", signer)
+        self.assertIn("carries a Windows host but no qualification index", signer)
+        self.assertLess(
+            signer.index("nothing to sign"),
+            signer.index("download_qualifications"),
+        )
+
+    def test_catalog_preparation_is_a_no_op_without_a_windows_host(self) -> None:
+        prepare = (
+            ROOT / "scripts" / "prepare-windows-backend-catalog-release.sh"
+        ).read_text(encoding="utf-8")
+        self.assertIn("catalog left unchanged", prepare)
+        self.assertLess(
+            prepare.index("catalog left unchanged"), prepare.index("download-packs")
+        )
 
     def test_deploy_and_channels_derive_pack_expectations_from_the_release(self) -> None:
         self.assertIn(
             "skip-windows backend catalog candidate must carry a backends list",
             self.deploy,
         )
+        self.assertIn("pack_args=(--skip-windows)", self.deploy)
         self.assertIn("nothing to liveness-probe", self.deploy)
         self.assertIn("skipping backend distribution checks", self.verify_gate)
         self.assertIn('have_backends=false', self.verify_gate)

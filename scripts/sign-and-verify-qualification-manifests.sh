@@ -62,6 +62,17 @@ is_draft="$(gh release view "$tag" --repo "$repository" --json isDraft --jq .isD
   || fail "GitHub release ${tag} does not exist"
 [ "$is_draft" = "true" ] \
   || fail "qualification manifests must be signed while ${tag} is still a draft"
+# A Windows-free release carries no qualification index (and no backend
+# packs), so there is nothing to sign or re-verify here. Fail instead if a
+# Windows host exists without its index: that is a half-built matrix.
+release_assets="$(gh release view "$tag" --repo "$repository" --json assets --jq '.assets[].name')"
+if ! grep -q -- '-windows-qualification-index\.json$' <<< "$release_assets"; then
+  if grep -q -- '-windows-x86_64-neutral\.zip$' <<< "$release_assets"; then
+    fail "${tag} carries a Windows host but no qualification index to sign"
+  fi
+  echo "==> ${tag} carries no qualification subjects (skip-windows); nothing to sign"
+  exit 0
+fi
 
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/openasr-qualification-sign.XXXXXX")"
 verify_dir="$(mktemp -d "${TMPDIR:-/tmp}/openasr-qualification-verify.XXXXXX")"

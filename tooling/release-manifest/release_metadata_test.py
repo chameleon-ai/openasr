@@ -1,6 +1,7 @@
 """Release transport must preserve each original signed cell."""
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -88,6 +89,15 @@ class QualificationIndexTests(unittest.TestCase):
         self.signatures.unlink()
         self.download(signed=False)
         self.assertFalse(list(self.output.glob("*.signature.json")))
+
+    def test_stage_emits_no_index_for_a_windows_free_selected_matrix(self):
+        selected = json.dumps([{"target": "x86_64-unknown-linux-gnu"}])
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, {"SELECTED_MATRIX": selected}
+        ):
+            root = Path(tmp)
+            metadata.stage(root, "0.2.8")
+            self.assertEqual(list(root.iterdir()), [])
 
     def test_missing_extra_or_misbound_cells_fail_closed(self):
         source = self.index.read_bytes()
