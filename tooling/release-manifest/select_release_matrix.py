@@ -55,11 +55,41 @@ def without_windows_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return kept
 
 
+def is_apple_release_row(row: dict[str, Any]) -> bool:
+    """Whether a matrix row builds an Apple (macOS) CLI leg.
+
+    Single predicate for every skip-apple consumer so the row set cannot
+    drift between selection and completeness accounting. Matches the
+    `apple-darwin` Rust-target infix shared by the Intel and arm64 rows; the
+    separately-jobbed xcframework SDK artifact follows the same flag in the
+    workflow rather than appearing in this matrix.
+    """
+    target = row.get("target")
+    return isinstance(target, str) and "apple-darwin" in target
+
+
+def without_apple_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the matrix without Apple legs.
+
+    Fail-closed: refusing to produce an empty matrix rather than letting a
+    caller release nothing and call it success.
+    """
+    kept = [row for row in rows if not is_apple_release_row(row)]
+    if not kept:
+        raise SystemExit("skip-apple filtered every matrix row; refusing an empty release matrix")
+    return kept
+
+
 def select_matrix(
-    rows: list[dict[str, Any]], only_target: str, skip_windows: bool = False
+    rows: list[dict[str, Any]],
+    only_target: str,
+    skip_windows: bool = False,
+    skip_apple: bool = False,
 ) -> list[dict[str, Any]]:
     if skip_windows:
         rows = without_windows_rows(rows)
+    if skip_apple:
+        rows = without_apple_rows(rows)
     # The input also defines the per-target qualification cells. Keep it
     # intact for diagnostics and signing. Coalesce only the physical builds.
     if only_target:
@@ -81,9 +111,12 @@ def select_matrix(
         return builds
     selected = [row for row in builds if row.get("target") == only_target]
     if not selected:
-        if skip_windows:
+        if skip_windows or skip_apple:
+            filters = " and ".join(
+                name for name, active in (("skip-windows", skip_windows), ("skip-apple", skip_apple)) if active
+            )
             raise SystemExit(
-                f"unknown only_target {only_target!r} under skip-windows; expected one of: "
+                f"unknown only_target {only_target!r} under {filters}; expected one of: "
                 + ", ".join(known_targets(rows + builds))
             )
         expected = ", ".join(known_targets(rows + builds))
@@ -102,8 +135,16 @@ def main() -> int:
         help="Drop every pc-windows-msvc leg (temporary: no Azure signing). "
         "Formal releases allow only this filter; diagnostics combine it with --only-target.",
     )
+    parser.add_argument(
+        "--skip-apple",
+        action="store_true",
+        help="Drop every apple-darwin leg (temporary: no Apple runner capacity). "
+        "Formal releases allow only this filter; diagnostics combine it with --only-target.",
+    )
     args = parser.parse_args()
-    selected = select_matrix(load_matrix(), args.only_target, args.skip_windows)
+    selected = select_matrix(
+        load_matrix(), args.only_target, args.skip_windows, args.skip_apple
+    )
     sys.stdout.write(json.dumps(selected, separators=(",", ":")))
     return 0
 

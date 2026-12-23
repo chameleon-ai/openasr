@@ -678,7 +678,10 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
         xcframework = self.workflow.split("\n  xcframework:\n", 1)[1].split(
             "\n  checksums:\n", 1
         )[0]
-        self.assertIn("if: ${{ inputs.formal_release == true }}", xcframework)
+        self.assertIn(
+            "if: ${{ inputs.formal_release == true && !inputs.skip_apple }}",
+            xcframework,
+        )
 
     def test_windows_arm64_cross_build_disables_openmp(self) -> None:
         openmp_contract = self.core_build_rs.split(
@@ -792,6 +795,74 @@ class SkipWindowsContractTests(unittest.TestCase):
         self.assertIn("nothing to liveness-probe", self.deploy)
         self.assertIn("skipping backend distribution checks", self.verify_gate)
         self.assertIn('have_backends=false', self.verify_gate)
+
+
+class SkipAppleContractTests(unittest.TestCase):
+    """Temporary no-Apple-capacity control: an explicit per-dispatch filter.
+
+    The Apple matrix rows stay in the file; skip_apple filters the computed
+    include, drops the xcframework SDK job, and teaches every downstream gate
+    to derive its expectation from the release's own artifacts.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.binaries = WORKFLOW.read_text(encoding="utf-8")
+        cls.core = (ROOT / ".github" / "workflows" / "release-core.yml").read_text(
+            encoding="utf-8"
+        )
+        cls.family = (ROOT / ".github" / "workflows" / "family-regression.yml").read_text(
+            encoding="utf-8"
+        )
+        cls.finalize = (ROOT / "scripts" / "finalize-core-release.sh").read_text(
+            encoding="utf-8"
+        )
+        cls.verify = (ROOT / "scripts" / "verify-release-completeness.sh").read_text(
+            encoding="utf-8"
+        )
+
+    def test_apple_rows_are_filtered_never_deleted(self) -> None:
+        matrix = json.loads(MATRIX.read_text(encoding="utf-8"))
+        apple = [row for row in matrix if "apple-darwin" in str(row.get("target", ""))]
+        self.assertGreater(len(apple), 0)
+
+    def test_formal_select_step_accepts_the_skip_apple_filter(self) -> None:
+        select = self.binaries.split("Select matrix include", 1)[1].split(
+            "include<<INCLUDE_EOF", 1
+        )[0]
+        self.assertIn("skip_apple", select)
+        self.assertIn("--skip-apple", select)
+        self.assertIn("skip_apple must be true or false", select)
+
+    def test_xcframework_and_aggregation_follow_skip_apple(self) -> None:
+        xcframework = self.binaries.split("\n  xcframework:\n", 1)[1].split(
+            "\n  checksums:\n", 1
+        )[0]
+        self.assertIn("!inputs.skip_apple", xcframework)
+        checksums = self.binaries.split("\n  checksums:\n", 1)[1].split(
+            "\n  upload-to-release:\n", 1
+        )[0]
+        self.assertIn(
+            "(inputs.skip_apple && needs.xcframework.result == 'skipped')", checksums
+        )
+
+    def test_release_core_dispatch_threads_skip_apple(self) -> None:
+        self.assertIn("skip_apple:", self.core)
+        self.assertIn("Drop every apple-darwin leg", self.core)
+        self.assertEqual(self.core.count("skip_apple: ${{ inputs.skip_apple }}"), 2)
+
+    def test_family_regression_drops_the_macos_lane_under_skip_apple(self) -> None:
+        self.assertIn("skip_apple:", self.family)
+        self.assertIn("!inputs.skip_apple", self.family)
+        self.assertIn("fromJSON(inputs.skip_apple", self.family)
+        self.assertIn("needs.build-cli-macos.result == 'skipped'", self.family)
+
+    def test_verify_and_finalize_derive_apple_expectations_from_the_release(self) -> None:
+        self.assertIn("apple_args=(--skip-apple)", self.verify)
+        self.assertIn(
+            'skip_apple = not any(name.endswith("-xcframework.zip") for name in actual)',
+            self.finalize,
+        )
 
 
 if __name__ == "__main__":

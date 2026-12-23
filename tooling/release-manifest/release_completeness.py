@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from select_release_matrix import without_windows_rows
+from select_release_matrix import is_apple_release_row, without_apple_rows, without_windows_rows
 
 import gh_release
 from backend_catalog import release_activation
@@ -49,10 +49,17 @@ def _archive_name(version: str, row: dict[str, Any]) -> str:
 
 
 def required_cli_archives(version: str, matrix: list[dict[str, Any]]) -> set[str]:
-    names = {
-        f"openasr-{version}-xcframework.zip",
-        f"openasr-{version}-xcframework.zip.sha256",
-    }
+    names: set[str] = set()
+    # The xcframework is the Apple SDK artifact: it is built and required
+    # exactly when the matrix carries Apple CLI legs. A skip-apple matrix has
+    # none, so demanding it (or accepting it as an extra) would both be wrong.
+    if any(isinstance(row, dict) and is_apple_release_row(row) for row in matrix):
+        names.update(
+            {
+                f"openasr-{version}-xcframework.zip",
+                f"openasr-{version}-xcframework.zip.sha256",
+            }
+        )
     for row in matrix:
         if not isinstance(row, dict) or row.get("experimental") or row.get("distribution") == "plugin":
             continue
@@ -134,16 +141,25 @@ def verified_subjects(verified: object) -> dict[str, str]:
 
 
 def verify_publication_subjects(
-    version: str, root: Path, verified: object, actual: set[str], *, skip_windows: bool = False
+    version: str,
+    root: Path,
+    verified: object,
+    actual: set[str],
+    *,
+    skip_windows: bool = False,
+    skip_apple: bool = False,
 ) -> None:
     """Bind the physical downloads and logical backend packs to one release build.
 
-    ``skip_windows`` derives the expectation from the Windows-free matrix so a
-    fork release without Azure signing is held to the same fail-closed set.
+    ``skip_windows``/``skip_apple`` derive the expectation from the filtered
+    matrix so a fork release without Azure signing or Apple runner capacity is
+    held to the same fail-closed set.
     """
     matrix = load_matrix()
     if skip_windows:
         matrix = without_windows_rows(matrix)
+    if skip_apple:
+        matrix = without_apple_rows(matrix)
     entries = load_pack_entries(root)
     missing, extra, _ = compare_assets(
         version=version, actual=actual, matrix=matrix, pack_entries=entries
@@ -326,13 +342,20 @@ def check_locked_layout(
     version = tag.removeprefix("v")
     assets = gh_release.list_assets(tag, repository)
     remote = {row["name"]: row for row in assets}
+    # A skip-apple release carries no xcframework SDK artifact. Derive the
+    # matrix expectation from the release's own assets (mirroring the
+    # skip-windows gates) so an Apple-free draft is checked against the set it
+    # should hold; a full draft still requires every Apple subject.
+    matrix = load_matrix()
+    if not any(name.endswith("-xcframework.zip") for name in remote):
+        matrix = without_apple_rows(matrix)
     if publishing and (root / "windows-backend-reference.json").is_file():
         import hosted_backend
 
         if not hosted_backend.plan(version):
             raise CompletenessError("unexpected backend reference")
         lock = f"openasr-{version}{LOCK_ASSET_SUFFIX}"
-        names = hosted_backend.expected(version, {p.name for p in root.iterdir()}) | {
+        names = hosted_backend.expected(version, {p.name for p in root.iterdir()}, matrix) | {
             lock, "SHA256SUMS", f"openasr-{version}-build-provenance.bundle.json",
         }
         if len(remote) != len(assets) or remote.keys() != names:
@@ -341,7 +364,7 @@ def check_locked_layout(
     else:
         entries = load_pack_entries(root)
         missing, extra, lock = compare_assets(
-            version=version, actual=set(remote), matrix=load_matrix(), pack_entries=entries
+            version=version, actual=set(remote), matrix=matrix, pack_entries=entries
         )
         if len(remote) != len(assets) or missing or extra or not lock:
             raise CompletenessError(f"unexpected locked draft layout: missing={missing}, extra={extra}, lock={lock}")
@@ -386,6 +409,11 @@ def main() -> int:
         action="store_true",
         help="Account only non-Windows legs (temporary: no Azure signing).",
     )
+    compare.add_argument(
+        "--skip-apple",
+        action="store_true",
+        help="Account only non-Apple legs and no xcframework (temporary: no Apple runner capacity).",
+    )
     compare.add_argument("--pack-dir", type=Path, required=True)
     compare.add_argument("--actual-file", type=Path, required=True)
 
@@ -414,6 +442,8 @@ def main() -> int:
         matrix = load_matrix(args.matrix)
         if args.skip_windows:
             matrix = without_windows_rows(matrix)
+        if args.skip_apple:
+            matrix = without_apple_rows(matrix)
         pack_entries = load_pack_entries(args.pack_dir)
         actual = {
             line

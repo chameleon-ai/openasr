@@ -70,6 +70,16 @@ class ReleaseCompletenessTests(unittest.TestCase):
         self.assertNotIn("openasr-0.1.37-windows-arm64.zip", names)
         self.assertNotIn("openasr-0.1.37-windows-x86_64-vulkan-generic-plugin.dll", names)
 
+    def test_skip_apple_matrix_requires_no_xcframework(self) -> None:
+        matrix = completeness.without_apple_rows(MATRIX)
+        names = completeness.required_cli_archives("0.1.37", matrix)
+        self.assertNotIn("openasr-0.1.37-xcframework.zip", names)
+        self.assertNotIn("openasr-0.1.37-xcframework.zip.sha256", names)
+        self.assertNotIn("openasr-0.1.37-macos-arm64.tar.gz", names)
+        self.assertNotIn("openasr-0.1.37-macos-x86_64.tar.gz", names)
+        self.assertIn("openasr-0.1.37-linux-x86_64.tar.gz", names)
+        self.assertIn("openasr-0.1.37-windows-x86_64-neutral.zip", names)
+
     def test_optional_experimental_archives_cover_musl_and_windows_arm64(self) -> None:
         names = completeness.optional_experimental_archives("0.1.37", MATRIX)
         self.assertEqual(

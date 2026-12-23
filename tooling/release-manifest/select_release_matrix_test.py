@@ -8,9 +8,11 @@ from pathlib import Path
 
 from select_release_matrix import (
     MATRIX_PATH,
+    is_apple_release_row,
     is_windows_release_row,
     load_matrix,
     select_matrix,
+    without_apple_rows,
     without_windows_rows,
 )
 
@@ -86,6 +88,48 @@ class SelectReleaseMatrixTests(unittest.TestCase):
         self.assertGreater(len(parsed), 0)
         for row in parsed:
             self.assertNotIn("pc-windows-msvc", row.get("target", ""))
+
+    def test_skip_apple_drops_every_apple_darwin_row(self) -> None:
+        rows = load_matrix()
+        apple = [row for row in rows if is_apple_release_row(row)]
+        self.assertGreater(len(apple), 0)
+        kept = without_apple_rows(rows)
+        self.assertEqual(len(kept), len(rows) - len(apple))
+        for row in kept:
+            self.assertNotIn("apple-darwin", row.get("target", ""))
+        for row in apple:
+            self.assertIn("apple-darwin", row.get("target", ""))
+
+    def test_skip_apple_with_only_target_keeps_single_non_apple_row(self) -> None:
+        selected = select_matrix(
+            load_matrix(), "x86_64-pc-windows-msvc-neutral", skip_apple=True
+        )
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["target"], "x86_64-pc-windows-msvc-neutral")
+
+    def test_skip_apple_with_apple_only_target_fails_closed(self) -> None:
+        with self.assertRaises(SystemExit):
+            select_matrix(load_matrix(), "x86_64-apple-darwin", skip_apple=True)
+
+    def test_both_skips_keep_only_non_windows_non_apple_rows(self) -> None:
+        kept = without_apple_rows(without_windows_rows(load_matrix()))
+        self.assertGreater(len(kept), 0)
+        for row in kept:
+            self.assertNotIn("pc-windows-msvc", row.get("target", ""))
+            self.assertNotIn("apple-darwin", row.get("target", ""))
+
+    def test_cli_skip_apple_prints_compact_json_without_apple_rows(self) -> None:
+        completed = subprocess.run(
+            [sys.executable, str(SCRIPT), "--skip-apple"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        parsed = json.loads(completed.stdout)
+        self.assertEqual(completed.stdout, json.dumps(parsed, separators=(",", ":")))
+        self.assertGreater(len(parsed), 0)
+        for row in parsed:
+            self.assertNotIn("apple-darwin", row.get("target", ""))
 
     def test_windows_arm64_uses_v143_runner(self) -> None:
         row, = select_matrix(load_matrix(), "aarch64-pc-windows-msvc")

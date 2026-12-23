@@ -60,11 +60,18 @@ fi
 if grep -q '^backend-pack-.*\.json$' "$actual_file"; then
   python3 tooling/release-manifest/gh_release.py download-packs "$tag" "$pack_dir" --repo "$repository" "${pack_args[@]}"
 fi
+# A skip-apple release carries no xcframework SDK artifact. The xcframework is
+# required exactly when the matrix has Apple legs, so derive that from the
+# release's own asset list; a full release is still held to every Apple subject.
+apple_args=()
+if ! grep -q "^openasr-${version}-xcframework\.zip$" "$actual_file"; then
+  apple_args=(--skip-apple)
+fi
 python3 tooling/release-manifest/release_completeness.py compare \
   --version "$version" \
   --pack-dir "$pack_dir" \
   --actual-file "$actual_file" \
-  "${pack_args[@]}"
+  "${pack_args[@]}" "${apple_args[@]}"
 
 qualification_args=()
 if [ "${REQUIRE_QUALIFICATION_SIGNATURES:-false}" = true ] || grep -q -- '-qualification-index.signature.json$' "$actual_file"; then

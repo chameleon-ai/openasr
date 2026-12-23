@@ -35,6 +35,11 @@ on:
         required: false
         type: boolean
         default: false
+      skip_apple:
+        description: "Drop every apple-darwin leg and the xcframework SDK job (temporary: no Apple runner capacity). The release ships no macOS/iOS artifacts."
+        required: false
+        type: boolean
+        default: false
       stage:
         description: "Build a draft, stage its CDN assets, publish, or recover the historical catalog"
         type: choice
@@ -278,6 +283,7 @@ jobs:
       formal_release: true
       ref: ${{ needs.resolve.outputs.tag }}
       skip_windows: ${{ inputs.skip_windows }}
+      skip_apple: ${{ inputs.skip_apple }}
     # Reusable workflows do NOT see the caller's repository secrets unless
     # they are passed explicitly; without this the called workflow's Windows
     # legs read empty AZURE_* secrets and fail closed at their "refuse to
@@ -315,6 +321,9 @@ jobs:
     with:
       pre_publication: true
       release_tag: ${{ needs.resolve.outputs.tag }}
+      # An Apple-free release has no macos-arm64 CLI for the macOS regression
+      # lane to consume, so the same dispatch flag must gate that lane.
+      skip_apple: ${{ inputs.skip_apple }}
     secrets: inherit
 
   authorize-publication:

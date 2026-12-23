@@ -199,10 +199,18 @@ import release_completeness
 root, version, repository, skip_windows = sys.argv[1:5]
 actual = set(gh_release.list_asset_names(f"v{version}", repository))
 verified = json.loads((root / "verified-build.json").read_bytes())
-# A skip-windows release has no Windows subjects; derive the expectation
-# from the filtered matrix, never from the full one.
+# A skip-windows/skip-apple release has no Windows/Apple subjects; derive the
+# expectation from the filtered matrix, never from the full one. The
+# xcframework is the Apple discriminator: it is required on a full release and
+# absent on a skip-apple one.
+skip_apple = not any(name.endswith("-xcframework.zip") for name in actual)
 release_completeness.verify_publication_subjects(
-    version, root, verified, actual, skip_windows=skip_windows == "true"
+    version,
+    root,
+    verified,
+    actual,
+    skip_windows=skip_windows == "true",
+    skip_apple=skip_apple,
 )
 PY_VERIFY
 

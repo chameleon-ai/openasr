@@ -42,14 +42,17 @@ def plan(target):
     return source
 
 
-def expected(target, actual):
-    matrix = [r for r in release.load_matrix() if r.get("distribution") != "plugin"]
+def expected(target, actual, matrix=None):
+    # The caller passes the release-derived matrix when a temporary filter
+    # (skip-windows/skip-apple) applies; the full file stays the default.
+    matrix = release.load_matrix() if matrix is None else matrix
+    matrix = [r for r in matrix if r.get("distribution") != "plugin"]
     optional = release.optional_experimental_archives(target, matrix)
     return release.required_cli_archives(target, matrix) | (optional & actual) | {REFERENCE}
 
 
-def verify_set(target, actual, subjects, checksums):
-    names = expected(target, actual)
+def verify_set(target, actual, subjects, checksums, matrix=None):
+    names = expected(target, actual, matrix)
     require(actual == names | {"SHA256SUMS", f"openasr-{target}-build-provenance.bundle.json"},
             "unexpected or missing release asset")
     require(subjects.keys() == names, "unexpected or missing attested subject")
@@ -69,7 +72,12 @@ def verify(target, source, root, *, full):
     ref_path = root / REFERENCE
     gh.download_assets(tag, [REFERENCE, "SHA256SUMS"], root, repository=REPO)
     subjects = release.verified_build_subjects(target, root, tag_commit(target), ref_path)
-    verify_set(target, actual, subjects, (root / "SHA256SUMS").read_text())
+    # A skip-apple release carries no xcframework; derive the expectation
+    # from the release's own assets instead of the full matrix.
+    matrix = release.load_matrix()
+    if not any(name.endswith("-xcframework.zip") for name in actual):
+        matrix = release.without_apple_rows(matrix)
+    verify_set(target, actual, subjects, (root / "SHA256SUMS").read_text(), matrix)
     qualification._require_attested(subjects, ref_path)
     with tempfile.TemporaryDirectory() as tmp:
         proof = ref.resolve(source, target, Path(tmp))

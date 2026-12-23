@@ -41,6 +41,11 @@ on:
         required: false
         type: boolean
         default: false
+      skip_apple:
+        description: "Drop every apple-darwin leg and the xcframework SDK job (temporary: no Apple runner capacity). Formal releases allow only this filter."
+        required: false
+        type: boolean
+        default: false
       cuda_gpu_targets:
         description: "Optional CUDA arch list for a diagnostic workflow_dispatch build (empty = release defaults)"
         required: false
@@ -111,6 +116,7 @@ jobs:
         env:
           ONLY_TARGET: ${{ inputs.only_target || '' }}
           SKIP_WINDOWS: ${{ inputs.skip_windows && '1' || '' }}
+          SKIP_APPLE: ${{ inputs.skip_apple && '1' || '' }}
           FORMAL_RELEASE: ${{ inputs.formal_release || false }}
           RELEASE_REF: ${{ inputs.ref || '' }}
           CUDA_GPU_TARGETS: ${{ inputs.cuda_gpu_targets || '' }}
@@ -128,11 +134,16 @@ jobs:
             [ -z "$CUDA_GPU_TARGETS" ] || {
               echo "formal release cannot override target-scoped CUDA rows" >&2; exit 1;
             }
-            # skip_windows is the only partial-matrix mechanism a formal
-            # release allows (temporary: no Azure signing). It drops every
-            # pc-windows-msvc leg; everything else builds exactly as listed.
+            # skip_windows/skip_apple are the only partial-matrix mechanisms a
+            # formal release allows (temporary: no Azure signing / no Apple
+            # capacity). They drop every pc-windows-msvc / apple-darwin leg and,
+            # for Apple, the xcframework job; everything else builds exactly as
+            # listed.
             [[ "$SKIP_WINDOWS" == "" || "$SKIP_WINDOWS" == "1" ]] || {
               echo "skip_windows must be true or false" >&2; exit 1;
+            }
+            [[ "$SKIP_APPLE" == "" || "$SKIP_APPLE" == "1" ]] || {
+              echo "skip_apple must be true or false" >&2; exit 1;
             }
             [[ "$RELEASE_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
               echo "formal release ref must be one exact vX.Y.Z tag" >&2; exit 1;
@@ -145,6 +156,9 @@ jobs:
           select_args=(--only-target "${ONLY_TARGET}")
           if [ "$SKIP_WINDOWS" = "1" ]; then
             select_args+=(--skip-windows)
+          fi
+          if [ "$SKIP_APPLE" = "1" ]; then
+            select_args+=(--skip-apple)
           fi
           include="$(python3 tooling/release-manifest/select_release_matrix.py "${select_args[@]}")"
           if [ "$FORMAL_RELEASE" = "true" ]; then
@@ -1309,8 +1323,9 @@ jobs:
     needs: [select-matrix]
     # A single-target diagnostic dispatch must consume only that platform's
     # runner. The SDK artifact belongs to complete releases, not to a Windows
-    # or Linux `only_target` probe.
-    if: ${{ inputs.formal_release == true }}
+    # or Linux `only_target` probe. skip_apple drops it together with the
+    # apple-darwin matrix legs so a release needs no macOS runner at all.
+    if: ${{ inputs.formal_release == true && !inputs.skip_apple }}
     # Not part of the `build` matrix above: it is a macOS/iOS SDK artifact
     # (three arch slices assembled via `xcodebuild -create-xcframework`), not
     # a CLI binary, so it gets its own job with its own toolchain/packaging
@@ -1395,7 +1410,8 @@ jobs:
     # Never assemble, attest, or upload a partial release. Experimental matrix
     # legs already express their own continue-on-error policy; every required
     # build and the complete-release xcframework must have reached its upload.
-    if: ${{ !cancelled() && inputs.formal_release == true && needs.select-matrix.result == 'success' && needs.build.result == 'success' && needs.xcframework.result == 'success' }}
+    # Under skip_apple the xcframework job is deliberately skipped, not failed.
+    if: ${{ !cancelled() && inputs.formal_release == true && needs.select-matrix.result == 'success' && needs.build.result == 'success' && (needs.xcframework.result == 'success' || (inputs.skip_apple && needs.xcframework.result == 'skipped')) }}
     runs-on: ubuntu-latest
     outputs:
       source_digest: ${{ needs.select-matrix.outputs.source_digest }}

@@ -135,6 +135,23 @@ not appear. Dispatching without the flag restores the full matrix with no
 code changes, so this is the only supported way to ship a windows-less
 release -- do not delete matrix rows or relax the signing gate instead.
 
+### Releasing without Apple legs (`skip_apple`)
+
+`Release core` accepts an optional `skip_apple` boolean (default `false`).
+Set it while macOS runner capacity is unavailable: the matrix selection drops
+both `apple-darwin` CLI legs (macOS Intel and arm64), the `xcframework` SDK
+job is skipped, and the pre-publication family regression drops its macOS
+lane. Downstream gates derive their expectation from the release's own
+artifacts -- the xcframework is required exactly when the matrix has Apple
+legs -- so a release carries either every Apple subject or none, and anything
+in between fails closed. A skip-apple release ships no macOS/iOS artifacts;
+the install notes render from real assets, so Apple platforms simply do not
+appear. Dispatching without the flag restores the full matrix with no code
+changes, so this is the only supported way to ship an Apple-free release --
+do not delete matrix rows instead. Pass the same `skip_apple` value on later
+`sync-cdn`/`publish` dispatches of the same draft, since the family gate uses
+it to drop the macOS lane.
+
 The core GitHub Release is created as a **draft**. This is load-bearing for the
 Windows plugin topology: provider payload hashes exist only after the release
 matrix has built them, while the neutral host resolves those hashes from the
