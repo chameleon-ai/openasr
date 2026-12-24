@@ -486,6 +486,13 @@ pub struct TranscriptionRequest {
     /// uses bounded clean speech windows to produce the requested vectors.
     /// In-decoder families fail closed because they have no centroids.
     pub return_speaker_embeddings: bool,
+    /// Return the speaker timeline only: run the encoder's diarization branch
+    /// and skip the decoder entirely. Implies diarization; the transcript text
+    /// and reading segments come back empty while [`Transcription::diarization`]
+    /// carries the turns. Only a family whose own decode supplies speaker
+    /// structure can honor it.
+    #[doc(hidden)]
+    pub diarization_only: bool,
     /// Recording-level segmenter preference. Local callers may override the
     /// host default. Remote device requests inherit the host policy.
     #[doc(hidden)]
@@ -576,6 +583,7 @@ impl TranscriptionRequest {
             voice_id: false,
             anonymous_diarize: false,
             return_speaker_embeddings: false,
+            diarization_only: false,
             voice_id_segmenter: crate::config::VoiceIdSegmenterPreference::Auto,
             voice_id_embedder: crate::config::VoiceIdEmbedderPreference::ReDimNet2,
             diarize_speakers: None,
@@ -763,6 +771,14 @@ impl TranscriptionRequest {
         self
     }
 
+    /// Ask for the speaker timeline only: the family's diarization branch
+    /// runs and the decoder is skipped. See
+    /// [`Transcription::diarization`](crate::Transcription::diarization).
+    pub fn with_diarization_only(mut self, diarization_only: bool) -> Self {
+        self.diarization_only = diarization_only;
+        self
+    }
+
     pub fn with_return_speaker_embeddings(mut self, return_speaker_embeddings: bool) -> Self {
         self.return_speaker_embeddings = return_speaker_embeddings;
         self
@@ -795,6 +811,12 @@ pub struct WordTimestamp {
     /// otherwise — never invented.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f32>,
+    /// Recording-local speaker label (`SPEAKER_NN`) the family attributed this
+    /// word to, when it has per-word speaker evidence. `None` when the family
+    /// does not separate speakers per word, or the word could not be placed on
+    /// a speaker stream; never invented from the surrounding segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -918,6 +940,22 @@ pub struct TruncatedDecode {
     pub truncation: DecodeTruncation,
 }
 
+///
+/// Kept separate from [`Segment`] because a turn list can express overlapping
+/// speech (two speakers active at once) while reading segments cannot, and
+/// because a diarization-only request has turns but no text to hang them on.
+/// Labels are recording-local Sortformer/segmenter columns, not identities:
+/// `SPEAKER_00` in two recordings names two different people.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiarizationTurn {
+    /// Recording-local label, `SPEAKER_NN`.
+    pub speaker: String,
+    pub start: f32,
+    pub end: f32,
+    /// Another speaker was active during this turn.
+    pub overlap: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Transcription {
     pub text: String,
@@ -962,6 +1000,11 @@ pub struct Transcription {
     /// Present only when the caller opted in; omitted from the default
     /// transcript and from every non-`verbose_json` renderer.
     pub speaker_embeddings: Option<SpeakerEmbeddingPayload>,
+    /// Overlap-aware speaker turns from a family's own diarization, when it
+    /// produced them. Empty on every path that did not diarize. Unlike
+    /// [`Self::segments`], turns may overlap; they are the raw timeline, not a
+    /// reading order.
+    pub diarization: Vec<DiarizationTurn>,
 }
 
 /// How vectors in [`SpeakerEmbeddingSpace`] are normalized. Production
@@ -1203,6 +1246,7 @@ fn derive_segment_word_timestamps(segment: &Segment) -> Vec<WordTimestamp> {
                 start: segment.start,
                 end: segment.start,
                 confidence: None,
+                speaker: None,
             })
             .collect();
     }
@@ -1228,6 +1272,7 @@ fn derive_segment_word_timestamps(segment: &Segment) -> Vec<WordTimestamp> {
                 start,
                 end,
                 confidence: None,
+                speaker: None,
             }
         })
         .collect()
@@ -1518,6 +1563,7 @@ mod tests {
             start: 0.15,
             end: 0.5,
             confidence: None,
+            speaker: None,
         }];
         assert!(Segment::from_timed_words("声", 1.5, Vec::new()).is_empty());
         assert!(Segment::from_timed_words("", 1.5, words.clone()).is_empty());
@@ -1546,6 +1592,7 @@ mod tests {
             start: 0.1,
             end: 0.4,
             confidence: Some(0.75),
+            speaker: None,
         }];
         let empty = Transcription::segment_if_nonempty(
             String::new(),

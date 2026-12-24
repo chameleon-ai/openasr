@@ -828,6 +828,7 @@ fn nemotron_transcript_words(
                     start: row.start as f32,
                     end: row.end as f32,
                     confidence: row.confidence,
+                    speaker: None,
                 }
             })
             .collect(),
@@ -1768,8 +1769,19 @@ impl NemotronTranscribeGgmlExecutor {
         } else {
             super::offload::HostResidencySpec::default()
         };
-        let actor =
-            self.checkout_unified_runtime(preflight, backend, required_span, t_padded, residency)?;
+        let actor = self.checkout_unified_runtime(
+            preflight,
+            backend,
+            required_span,
+            // A diarization-only pass runs bounded speaker windows, not the
+            // fused graph over the whole recording: no whole-recording arena.
+            if request.request_options.diarization_only {
+                0
+            } else {
+                t_padded
+            },
+            residency,
+        )?;
         let control = Arc::clone(&request.execution_context.control);
         let decode_work_progress = request
             .execution_context
@@ -1780,6 +1792,8 @@ impl NemotronTranscribeGgmlExecutor {
             .unstable_decode_text_observer()
             .cloned();
         let in_decoder_speakers = request.request_options.in_decoder_speakers;
+        let speaker_timeline_requested = request.request_options.speaker_timeline_requested;
+        let diarization_only = request.request_options.diarization_only;
         let task = request.request_options.task;
         let language = request.request_options.language.clone();
         let word_timestamps = request.request_options.word_timestamps;
@@ -1797,15 +1811,74 @@ impl NemotronTranscribeGgmlExecutor {
                 let prepared = &mut runtime.prepared;
 
                 // --- PE encoder ---
-                let encoder_output = prepared.encoder.encode(&diar_mel, &asr_mel, t_padded)?;
+                // A diarization-only request never builds the fused graph: it
+                // runs the streaming speaker branch window by window below,
+                // which is what keeps an hour-long recording bounded.
+                let encoder_output = if diarization_only {
+                    None
+                } else {
+                    Some(prepared.encoder.encode(&diar_mel, &asr_mel, t_padded)?)
+                };
                 // Keep the encoder's scheduler working set resident so the
                 // next same-shaped slice reuses it instead of freeing and
                 // re-admitting at every seam. Default on; the off switch
                 // (OPENASR_NEMOTRON_NO_RETAIN_ENCODE_SCRATCH=1) restores the
                 // historical per-slice release.
-                if !nemotron_retain_encode_scratch() {
+                if encoder_output.is_some() && !nemotron_retain_encode_scratch() {
                     prepared.encoder.release_transient_compute_memory()?;
                 }
+
+                // --- diarization-only: the encoder already answered ---
+                // The reference's `diarize()` ends at the encoder output: the
+                // 10 ms Sortformer activity is the product, no prompt and no
+                // decode run. Over a recording longer than one 40 s window the
+                // speaker branch carries its cache/FIFO state exactly as the
+                // reference does, so one speaker identity spans the whole
+                // recording. Turns are returned on the transcript's dedicated
+                // field (never as empty-text segments).
+                if diarization_only {
+                    let silence = prepared.encoder.silence_embedding().to_vec();
+                    let activity = super::speaker_stream::run_speaker_stream(
+                        &features,
+                        frames,
+                        super::frontend::NEMOTRON_TRANSCRIBE_N_MELS,
+                        &silence,
+                        |previous, window_mel, window_frames| {
+                            if control.is_canceled() {
+                                return Err(NemotronTranscribeGgmlExecutorError::EncoderFailed {
+                                    reason: "request canceled".to_string(),
+                                });
+                            }
+                            prepared
+                                .encoder
+                                .encode_speaker_window(previous, window_mel, window_frames)
+                                .map(|out| super::speaker_stream::SpeakerWindowProbs {
+                                    chunk: out.chunk,
+                                    p80: out.p80,
+                                    p10: out.p10,
+                                })
+                                .map_err(NemotronTranscribeGgmlExecutorError::from)
+                        },
+                    )?;
+                    let segments = super::ctc_align::diarization_segments(
+                        Some(&activity.activity10),
+                        activity.frames10,
+                        super::encoder_graph::NEMOTRON_TRANSCRIBE_NUM_SPEAKERS,
+                        0.01,
+                        f64::from(audio_duration_seconds),
+                        0.0,
+                    );
+                    let diarization = super::speaker_turns::diarization_turns(&segments, &[]);
+                    return Ok(GgmlAsrExecutionResult {
+                        transcription: Transcription {
+                            diarization,
+                            ..Default::default()
+                        },
+                        carry_context: None,
+                        decode_truncation: None,
+                    });
+                }
+                let encoder_output = encoder_output.expect("the non-diarization path encoded");
 
                 // P1 #8: Sortformer under-reads singing, so a loud sung slice
                 // can fail BOTH halves of the speaker-probability gates: the
@@ -3110,6 +3183,7 @@ impl NemotronTranscribeGgmlExecutor {
                                 start: row.start as f32,
                                 end: row.end as f32,
                                 confidence: row.confidence,
+                                speaker: None,
                             }
                         })
                         .collect();
@@ -3209,7 +3283,7 @@ impl NemotronTranscribeGgmlExecutor {
                 // anchors at the tail's coverage, not the head's: the slice's
                 // transcript now reaches the recovered tail.
                 let coverage_seconds = truncated_coverage_seconds(&words, slice_truncated);
-                let (segments, plain_text) = match aligned_slice {
+                let (segments, plain_text, diarization) = match aligned_slice {
                     Ok(aligned) => {
                         if std::env::var("OPENASR_NEMOTRON_GUARD_TAIL_DEBUG").is_ok() {
                             eprintln!(
@@ -3232,7 +3306,18 @@ impl NemotronTranscribeGgmlExecutor {
                         );
                         let mut segments = normalized.segments;
                         super::speaker_turns::attach_words_to_turns(&mut segments, words);
-                        (segments, normalized.text)
+                        // Turns come from the tag stream the decoder wrote;
+                        // labels survive only when speakers were requested
+                        // (the text is tag-free either way).
+                        let diarization = if in_decoder_speakers || speaker_timeline_requested {
+                            super::speaker_turns::diarization_turns(
+                                &aligned.diarization,
+                                &aligned.mapping,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        (segments, normalized.text, diarization)
                     }
                     // No alignment to key turns on: keep the historical single
                     // segment and its text verbatim.
@@ -3248,6 +3333,7 @@ impl NemotronTranscribeGgmlExecutor {
                             words,
                         }],
                         merged_text,
+                        Vec::new(),
                     ),
                 };
                 Ok(GgmlAsrExecutionResult {
@@ -3256,6 +3342,7 @@ impl NemotronTranscribeGgmlExecutor {
                         unnamed_speakers: Vec::new(),
                         text: plain_text,
                         segments,
+                        diarization,
                         longform: None,
                         language: None,
                         ..Default::default()
@@ -3371,7 +3458,7 @@ mod tests {
     use crate::ggml_runtime::install_request_backend_override;
     use crate::models::ggml_asr_executor::{
         GgmlAsrBackendPreference, GgmlAsrDecoderState, GgmlAsrDecoderStatePlanningInput,
-        GgmlAsrPreparedAudioView,
+        GgmlAsrExecutionOptions, GgmlAsrPreparedAudioView,
     };
 
     use super::*;
@@ -4266,6 +4353,7 @@ mod tests {
             start,
             end,
             confidence: Some(1.0),
+            speaker: None,
         };
         // The third span is inverted (end < start) and is not a usable word.
         let words = [word(0.0, 1.0), word(2.5, 7.75), word(8.0, 3.0)];
@@ -4283,6 +4371,7 @@ mod tests {
             start,
             end,
             confidence: Some(1.0),
+            speaker: None,
         };
         // One word after a long interior hole does not certify the hole.
         let words = [word(2.0, 5.0), word(28.0, 29.0)];
@@ -4310,6 +4399,7 @@ mod tests {
     fn truncated_coverage_ignores_the_trailing_low_confidence_run() {
         let word =
             |start: f32, end: f32, confidence: Option<f32>| crate::api::backend::WordTimestamp {
+                speaker: None,
                 word: "word".to_string(),
                 start,
                 end,
@@ -4346,6 +4436,7 @@ mod tests {
             start,
             end,
             confidence: Some(1.0),
+            speaker: None,
         };
         // A failed alignment can leave non-finite or zero-span words; none of
         // them is an honest coverage point.
@@ -4366,6 +4457,7 @@ mod tests {
         // Words sit at 1 s each; `slice_seconds` 20 keeps every test word far
         // from the boundary exemption unless stated otherwise.
         let word = |text: &str, confidence: Option<f32>| crate::api::backend::WordTimestamp {
+            speaker: None,
             word: text.to_string(),
             start: 0.0,
             end: 1.0,
@@ -4430,6 +4522,7 @@ mod tests {
     fn truncated_tail_drop_exempts_boundary_cut_fragments() {
         let word = |text: &str, start: f32, end: f32, confidence: Option<f32>| {
             crate::api::backend::WordTimestamp {
+                speaker: None,
                 word: text.to_string(),
                 start,
                 end,
@@ -4676,6 +4769,71 @@ mod tests {
             "And so my fellow Americans, ask not what your country can do for you, \
              ask what you can do for your country."
         );
+    }
+
+    /// Whole-recording speaker pass: a 95 s clip spans three 40 s windows, so
+    /// the cache/FIFO/compress path runs. The request must return a timeline
+    /// and no transcript, with no decoder work.
+    #[test]
+    #[ignore = "host-local: needs OPENASR_NEMOTRON_TRANSCRIBE_PACK + fixtures/jfk.wav"]
+    fn diarization_only_streams_a_long_recording_without_decoding() {
+        let Some(pack_path) = dev_pack_path() else {
+            return;
+        };
+        let samples = looped_samples(95.0, &jfk_samples());
+        let runtime_source_preflight =
+            crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index(
+                &pack_path,
+            )
+            .expect("nemotron runtime must pass preflight");
+        let backend_preference = GgmlAsrBackendPreference::Auto;
+        let _backend_override_guard =
+            install_request_backend_override(backend_preference.request_backend_override());
+        let resolved_runtime = crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
+            backend_preference.request_backend_override(),
+            crate::arch::family_auto_gpu_policy_for_model_architecture(
+                crate::arch::NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID,
+            ),
+        );
+        let executor = NemotronTranscribeGgmlExecutor::default();
+        let duration = samples.len() as f32 / 16_000.0;
+        let mut request = GgmlAsrExecutionViewRequest {
+            execution_services:
+                crate::models::native_execution_services::test_native_execution_services(),
+            decoder_state: GgmlAsrDecoderState::NoPersistentState,
+            verified_pack: crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
+                runtime_source_preflight,
+                crate::arch::NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID,
+            ),
+            selected_family: builtin_adapter_descriptor(
+                crate::arch::NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID,
+            ),
+            prepared_audio: GgmlAsrPreparedAudioView::mono_16khz(samples),
+            request_options: GgmlAsrExecutionOptions {
+                diarization_only: true,
+                ..Default::default()
+            },
+            backend_preference,
+            resolved_runtime,
+            execution_context: std::sync::Arc::new(crate::RequestExecutionContext::uncancellable(
+                "nemotron diarization-only probe",
+            )),
+        };
+        plan_test_request_decoder_state(&executor, &mut request);
+        let result = executor
+            .execute_view(&request)
+            .expect("nemotron diarization-only");
+        assert!(result.transcription.text.is_empty());
+        assert!(result.transcription.segments.is_empty());
+        assert!(
+            !result.transcription.diarization.is_empty(),
+            "looped speech must produce speaker turns"
+        );
+        for turn in &result.transcription.diarization {
+            assert!(turn.end > turn.start, "{turn:?}");
+            assert!(turn.end <= duration + 0.01, "{turn:?} past {duration}");
+            assert!(turn.speaker.starts_with("SPEAKER_"));
+        }
     }
 
     /// Slice-length scaling probe: reports a single-pass transcription's RTF,

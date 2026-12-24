@@ -266,6 +266,7 @@ fn word_centers_to_timestamps(
             start,
             end,
             confidence: word.confidence,
+            speaker: None,
         });
     }
     timestamps

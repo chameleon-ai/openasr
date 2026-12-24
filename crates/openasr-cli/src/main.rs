@@ -495,6 +495,7 @@ async fn run() -> Result<()> {
             ffmpeg_bin,
             diarize,
             anonymous_diarize,
+            diarization_only,
             speaker_segmenter,
             speakers,
             no_punctuate,
@@ -521,6 +522,7 @@ async fn run() -> Result<()> {
                     runtime_paths: RuntimePathOverrides { ffmpeg_bin },
                     diarize,
                     anonymous_diarize,
+                    diarization_only,
                     speaker_segmenter,
                     speakers,
                     punctuate: !no_punctuate,
@@ -1478,6 +1480,14 @@ fn transcribe(
     let home = openasr_home()?;
     let mut document = openasr_core::load_config_document(&home)?;
     let separate = options.diarize || options.anonymous_diarize;
+    if options.benchmark && options.diarization_only {
+        return Err(consent::CliExit::new(
+            consent::ExitCode::InputError,
+            "--benchmark measures plain transcription timing; remove --diarization-only."
+                .to_string(),
+        )
+        .into());
+    }
     if let Some(preference) = options.speaker_segmenter {
         if !separate {
             return Err(consent::CliExit::new(
@@ -1770,6 +1780,7 @@ fn transcribe(
         .with_phrase_bias(phrase_bias)
         .with_voice_id(options.diarize)
         .with_anonymous_diarize(options.anonymous_diarize)
+        .with_diarization_only(options.diarization_only)
         .with_voice_id_embedder(document.preferences.voice_id_embedder)
         .with_voice_id_segmenter(document.preferences.voice_id_segmenter)
         .with_diarize_speakers(options.speakers)

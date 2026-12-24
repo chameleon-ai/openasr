@@ -1872,6 +1872,8 @@ fn build_whisper_carry_prompt_token_ids_keeps_last_longform_tail() {
         word_timestamps: false,
         word_timestamps_forced_for_diarization: false,
         in_decoder_speakers: false,
+        speaker_timeline_requested: false,
+        diarization_only: false,
         longform: Some(crate::LongFormOptions::default()),
         longform_chunk_count_hint: None,
         concurrent_slice_width: 0,

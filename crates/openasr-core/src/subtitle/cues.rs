@@ -322,6 +322,7 @@ pub(crate) fn interpolate_word_timestamps(
             start: token.start,
             end: token.end,
             confidence: None,
+            speaker: None,
         })
         .collect()
 }
@@ -885,6 +886,7 @@ mod tests {
             start,
             end,
             confidence: None,
+            speaker: None,
         }
     }
 

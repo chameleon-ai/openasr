@@ -600,6 +600,7 @@ fn map_word_time_to_original(
         start: original_start,
         end: original_end,
         confidence: word.confidence,
+        speaker: None,
     })
 }
 
@@ -1026,6 +1027,7 @@ mod tests {
                     start: 0.1,
                     end: 0.4,
                     confidence: None,
+                    speaker: None,
                 }],
             }],
             time_domain: SegmentTimeDomain::RelativeToSliceContent,
@@ -1058,6 +1060,7 @@ mod tests {
                     start: 0.1,
                     end: 0.5,
                     confidence: None,
+                    speaker: None,
                 }],
             )],
             time_domain: SegmentTimeDomain::RelativeToSliceInput,
@@ -1298,12 +1301,14 @@ mod tests {
                             start: 0.1,
                             end: 0.4,
                             confidence: None,
+                            speaker: None,
                         },
                         WordTimestamp {
                             word: "world".to_string(),
                             start: 0.5,
                             end: 0.9,
                             confidence: None,
+                            speaker: None,
                         },
                     ],
                 },
@@ -1321,12 +1326,14 @@ mod tests {
                             start: 1.1,
                             end: 1.4,
                             confidence: None,
+                            speaker: None,
                         },
                         WordTimestamp {
                             word: "openasr".to_string(),
                             start: 1.5,
                             end: 1.9,
                             confidence: None,
+                            speaker: None,
                         },
                     ],
                 },
@@ -1374,6 +1381,7 @@ mod tests {
             start,
             end,
             confidence: None,
+            speaker: None,
         }
     }
 

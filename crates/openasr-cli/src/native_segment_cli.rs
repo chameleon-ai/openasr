@@ -171,6 +171,7 @@ pub(super) fn transcribe_many(
         longform,
         diarize: options.diarize,
         anonymous_diarize: options.anonymous_diarize,
+        diarization_only: options.diarization_only,
         voice_id_embedder: preferences.voice_id_embedder,
         voice_id_segmenter: preferences.voice_id_segmenter,
         speakers: options.speakers,
@@ -396,6 +397,7 @@ fn batch_item_transcription_request(
         )
         .with_voice_id(context.diarize)
         .with_anonymous_diarize(context.anonymous_diarize)
+        .with_diarization_only(context.diarization_only)
         .with_voice_id_embedder(context.voice_id_embedder)
         .with_voice_id_segmenter(context.voice_id_segmenter)
         .with_diarize_speakers(context.speakers)
@@ -2073,6 +2075,7 @@ mod tests {
             longform: None,
             diarize: false,
             anonymous_diarize: false,
+            diarization_only: false,
             voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference::ReDimNet2,
             voice_id_segmenter: Default::default(),
             speakers: None,
@@ -2109,6 +2112,7 @@ mod tests {
                 longform: None,
                 diarize: false,
                 anonymous_diarize: false,
+                diarization_only: false,
                 voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference::ReDimNet2,
                 voice_id_segmenter: Default::default(),
                 speakers: None,

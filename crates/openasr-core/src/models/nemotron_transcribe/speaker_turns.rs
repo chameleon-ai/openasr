@@ -260,6 +260,43 @@ pub(crate) fn normalize_speaker_turns(
     NormalizedSpeakerTurns { segments, text }
 }
 
+/// Converts the aligner's raw 10 ms diarization runs into public turns.
+///
+/// Turns keep their overlap flag: a run is marked overlapping when another
+/// speaker's run intersects it. Labels follow the tag -> column mapping when a
+/// stream mapped, so a turn and the text segment it covers carry the same
+/// `SPEAKER_NN`; an unmapped column falls back to its own column label.
+pub(crate) fn diarization_turns(
+    segments: &[super::ctc_align::Segment],
+    mapping: &[(i32, i32)],
+) -> Vec<crate::api::backend::DiarizationTurn> {
+    use crate::diarize::contract::SpeakerId;
+    let label_for = |speaker: usize| -> String {
+        let column = speaker as i32;
+        mapping
+            .iter()
+            .find(|(tag, mapped)| *mapped == column && *tag >= 0)
+            .map(|(tag, _)| SpeakerId(*tag as u32).label())
+            .unwrap_or_else(|| SpeakerId(speaker as u32).label())
+    };
+    segments
+        .iter()
+        .map(|segment| {
+            let overlap = segments.iter().any(|other| {
+                other.speaker != segment.speaker
+                    && other.start < segment.end
+                    && segment.start < other.end
+            });
+            crate::api::backend::DiarizationTurn {
+                speaker: label_for(segment.speaker),
+                start: segment.start as f32,
+                end: segment.end as f32,
+                overlap,
+            }
+        })
+        .collect()
+}
+
 /// Attaches a word timeline to turn segments by maximum overlap, preserving
 /// every word exactly once. A word no segment covers joins the nearest
 /// segment by gap; a timeline with no segments is returned untouched by the
@@ -303,6 +340,16 @@ pub(crate) fn attach_words_to_turns(
     }
     for (segment, bucket) in segments.iter_mut().zip(buckets) {
         segment.words = bucket;
+        // Words the family could not attribute (for example a guard-tail
+        // continuation word with no tag stream) inherit the turn they landed
+        // in; the turn's label is model-asserted, not invented here.
+        if let Some(label) = segment.speaker_label.clone() {
+            for word in &mut segment.words {
+                if word.speaker.is_none() {
+                    word.speaker = Some(label.clone());
+                }
+            }
+        }
     }
 }
 
@@ -509,6 +556,7 @@ mod tests {
             start,
             end: start + 0.2,
             confidence: None,
+            speaker: None,
         };
         attach_words_to_turns(
             &mut segments,

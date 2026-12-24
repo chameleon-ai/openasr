@@ -2297,6 +2297,7 @@ fn assign_local_aligned_words(segment: &mut Segment, items: &[ForcedAlignItem]) 
                     item.start_log_prob,
                     item.end_log_prob,
                 ),
+                speaker: None,
             }
         })
         .collect();
@@ -2325,6 +2326,7 @@ fn assign_aligned_words_to_segments(segments: &mut [Segment], items: &[ForcedAli
             start: item.start_time_s as f32,
             end: item.end_time_s as f32,
             confidence: None,
+            speaker: None,
         });
     }
     for (segment, bucket) in segments.iter_mut().zip(buckets) {
@@ -2573,6 +2575,23 @@ fn run_native_transcription_impl(
         request.voice_id || request.anonymous_diarize,
         selected_family.speaker_segmentation,
     );
+    // Diarization-only returns the encoder's timeline and no transcript:
+    // identity/naming has nothing to attach to, so no speaker pack is needed.
+    let speaker_plan = if request.diarization_only {
+        // Diarization-only needs a family whose own decode produces speaker
+        // structure; the capability comes from the descriptor, never a
+        // hard-coded family id.
+        if !selected_family.speaker_segmentation.is_in_decoder() {
+            return Err(BackendError::RequestOptionUnsupportedByModel {
+                adapter: selected_family.adapter_id,
+                option: "diarization_only",
+                reason: "Only a family whose own encoder produces a speaker timeline supports diarization-only requests.",
+            });
+        }
+        SpeakerPlan::Off
+    } else {
+        speaker_plan
+    };
     let selected_nemotron =
         request.voice_id_segmenter == crate::config::VoiceIdSegmenterPreference::Nemotron;
     if selected_nemotron {
@@ -2870,7 +2889,18 @@ fn run_native_transcription_impl(
         }
         _ => None,
     };
-    let longform_resolution = if let Some((options, _, provenance)) = &planned_file {
+    let longform_resolution = if request.diarization_only {
+        // The streaming speaker pass needs the whole recording in one
+        // execution: it is window-bounded by itself, so slicing it would
+        // only fragment speaker identity at every seam.
+        NativeLongformPolicyResolution {
+            options: LongFormOptions {
+                mode: LongFormMode::Off,
+                ..LongFormOptions::default()
+            },
+            provenance: vec!["diarization-only".to_owned()],
+        }
+    } else if let Some((options, _, provenance)) = &planned_file {
         NativeLongformPolicyResolution {
             options: options.clone(),
             provenance: vec![(*provenance).to_owned()],
@@ -2971,6 +3001,13 @@ fn run_native_transcription_impl(
     // the two mutually exclusive, and this is where that decision reaches the
     // family executor.
     request_options.in_decoder_speakers = speaker_plan == SpeakerPlan::InDecoder;
+    // Diarization-only is a family-owned request shape: the family's encoder
+    // produces the timeline and the decoder is skipped entirely.
+    request_options.diarization_only = request.diarization_only;
+    // The timeline is wanted whenever a diarization-only pass runs: the
+    // executor fills `Transcription.diarization` from the speaker branch
+    // instead of from decoder tag streams.
+    request_options.speaker_timeline_requested = request.diarization_only;
     let primary_candidate = execution_plan
         .candidates()
         .first()
@@ -9700,6 +9737,7 @@ mod tests {
                 start,
                 end,
                 confidence: Some(0.9),
+                speaker: None,
             }],
         }
     }

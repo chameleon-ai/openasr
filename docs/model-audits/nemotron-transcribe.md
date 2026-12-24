@@ -60,10 +60,15 @@
 | --- | --- | --- |
 | MTP speculative decoding | Still disabled by default (solver tiers now feed the loader/skip set, but no speculative driver exists on stock). The `decoder_graph` MTP forward is kept dormant. | Shared speculative driver (separate work); only then re-enable `decode_step_speculative`. |
 | Longform slicing | Static 30 s `ScopedSlices` (`slice::SLICE_CAP_SECONDS`); the runtime-derived memory policy in `slice.rs` stays dormant. `ScopedSliceRuntimeCap` was evaluated and deferred: restoring it needs a new descriptor field plus threading a pack tensor index into the production longform-policy call, which stock does not pass. | Follow-up: add the descriptor field and a `..._with_pack` resolver variant, then consume `runtime_slice_seconds`. |
-| Diarization-only (whole-recording speaker pass) | Deferred; `speaker_stream.rs` not ported, no `diarization_only` request flag on stock. | Phase 3: restore with the public API it serves. |
+| Diarization-only (whole-recording speaker pass) | Ported (Phase 3): `speaker_stream.rs` + `diarization_only` public API, `--diarization-only` CLI flag, `Transcription.diarization` / `WordTimestamp.speaker`; verified on CPU and HIP. | — |
 | Qualifications / catalog | None. | Qualification flow per [README.md](README.md) on real packs and hardware, then a reviewed catalog entry under the `OpenASR/` namespace. |
 
 ## 3. Verification run (Phase 2, 2026-12-24)
+
+### Phase 3 — diarization-only (2026-12-24)
+
+- `diarization_only_streams_a_long_recording_without_decoding` (95 s looped JFK, three 40 s windows): passed on CPU (9.3 s, no decode).
+- Production CLI on HIP: `--diarization-only` on `ad_iq4_nl` returns `SPEAKER_00` turns with empty text on JFK; the mixed fixture yields two speakers (`SPEAKER_00`/`SPEAKER_01`) across the full recording, serialized under `diarization` in `verbose_json`.
 
 Measured on this branch (uncommitted), `cargo nextest run`:
 

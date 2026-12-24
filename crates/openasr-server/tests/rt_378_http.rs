@@ -228,6 +228,7 @@ fn rt_378_shared_exporter_rejects_zero_length_and_overlap_srt() {
                     start: 1.0,
                     end: 1.0,
                     confidence: None,
+                    speaker: None,
                 }],
             },
             Segment {
@@ -243,6 +244,7 @@ fn rt_378_shared_exporter_rejects_zero_length_and_overlap_srt() {
                     start: 0.5,
                     end: 2.0,
                     confidence: None,
+                    speaker: None,
                 }],
             },
         ],

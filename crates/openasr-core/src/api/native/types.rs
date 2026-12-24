@@ -325,6 +325,9 @@ pub struct NativeAsrRequestOptions {
     /// round-trip so the server rebuild does not drop
     /// `return_speaker_embeddings`.
     pub return_speaker_embeddings: bool,
+    /// Speaker timeline only, no transcript. See
+    /// [`crate::TranscriptionRequest::diarization_only`].
+    pub diarization_only: bool,
     pub partial_results: bool,
     pub word_timestamps: bool,
     /// Opt-in `--word-timestamps=aligned` / `word_aligned` refinement tier;
@@ -386,6 +389,11 @@ impl NativeAsrRequestOptions {
 
     pub fn with_return_speaker_embeddings(mut self, return_speaker_embeddings: bool) -> Self {
         self.return_speaker_embeddings = return_speaker_embeddings;
+        self
+    }
+
+    pub fn with_diarization_only(mut self, diarization_only: bool) -> Self {
+        self.diarization_only = diarization_only;
         self
     }
 
@@ -625,6 +633,7 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
             voice_id,
             anonymous_diarize,
             return_speaker_embeddings,
+            diarization_only,
             voice_id_segmenter,
             voice_id_embedder,
             diarize_speakers,
@@ -651,6 +660,7 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
                 anonymous_diarize,
                 diarize_speakers,
                 return_speaker_embeddings,
+                diarization_only,
                 partial_results: false,
                 word_timestamps,
                 word_timestamps_refine,

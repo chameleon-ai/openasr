@@ -87,6 +87,7 @@ impl CurrentWord {
         let confidence = (self.probability_count > 0)
             .then(|| (self.probability_sum / self.probability_count as f32).clamp(0.0, 1.0));
         words.push(WordTimestamp {
+            speaker: None,
             word: self.text.trim().to_string(),
             start: self.start,
             end: self.end.max(self.start),

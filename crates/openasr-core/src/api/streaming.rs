@@ -553,6 +553,7 @@ fn realtime_word_to_timestamp(word: &RealtimeTranscriptWord) -> crate::WordTimes
         start: ms_to_seconds(word.start_ms),
         end: ms_to_seconds(word.end_ms),
         confidence: word.confidence,
+        speaker: None,
     }
 }
 

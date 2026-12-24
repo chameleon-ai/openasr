@@ -40,8 +40,11 @@ for the code map and [Roadmap](ROADMAP.md) for development priorities.
   (HIP-verified on an RX 6800 XT; CUDA and Metal Hybrid runs not yet
   performed);
   MTP speculative decoding is disabled; longform slicing is a static
-  30-second window; and the diarization-only whole-recording speaker pass is
-  not yet ported. It has no catalog entry and no qualification evidence on
+  30-second window. (Diarization-only whole-recording speaker pass is
+  ported — `--diarization-only`. Regular `--diarize`/`--anonymous-diarize`
+  require the ReDimNet speaker-embedding pack and currently work on CPU
+  with it installed; on GPU the auxiliary embedder candidate resolution
+  fails closed.) It has no catalog entry and no qualification evidence on
   this branch.
 - Universal Voice ID is currently a local **file-transcription** feature. MOSS
   supplies its own speaker turns; all other ASR families use FireRed Stream-VAD,

@@ -347,6 +347,7 @@ mod tests {
                     start,
                     end: start + step * 0.8,
                     confidence: None,
+                    speaker: None,
                 }
             })
             .collect()
@@ -381,6 +382,7 @@ mod tests {
                 start: 0.0,
                 end: 0.08,
                 confidence: None,
+                speaker: None,
             })
             .collect();
         let transcription = transcription_with_words(words);
@@ -428,6 +430,7 @@ mod tests {
                     start,
                     end: start,
                     confidence: None,
+                    speaker: None,
                 }
             })
             .collect();
@@ -455,12 +458,14 @@ mod tests {
                 start: 0.0,
                 end: 0.4,
                 confidence: None,
+                speaker: None,
             },
             WordTimestamp {
                 word: "world".into(),
                 start: 6.0,
                 end: 6.5,
                 confidence: None,
+                speaker: None,
             },
         ]);
         reject_degenerate_forced_alignment(&transcription, 7.0)
@@ -475,6 +480,7 @@ mod tests {
                 start: 0.0,
                 end: 0.08,
                 confidence: None,
+                speaker: None,
             })
             .collect();
         let transcription = transcription_with_words(words);
@@ -551,6 +557,7 @@ mod tests {
                     start: 0.0,
                     end: 0.08,
                     confidence: None,
+                    speaker: None,
                 })
                 .collect(),
         );
@@ -588,6 +595,7 @@ mod tests {
                     start: 0.0,
                     end: 0.08,
                     confidence: None,
+                    speaker: None,
                 })
                 .collect(),
         );

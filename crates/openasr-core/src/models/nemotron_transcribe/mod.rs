@@ -41,8 +41,7 @@ pub(crate) mod runtime_contract;
 // shape); Phase 2 re-enables it with the Hybrid residency work.
 #[allow(dead_code)]
 pub(crate) mod slice;
-// `speaker_stream` (diarization-only whole-recording speaker pass) is
-// deferred to Phase 3 with the public `diarization_only` API it serves.
+pub(crate) mod speaker_stream;
 pub(crate) mod speaker_turns;
 pub(crate) mod tokenizer;
 

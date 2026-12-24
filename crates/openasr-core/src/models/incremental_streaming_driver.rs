@@ -1115,6 +1115,7 @@ mod tests {
                 start: (i as f32) * 0.02,
                 end: ((i + 1) as f32) * 0.02,
                 confidence: None,
+                speaker: None,
             })
             .collect();
         let text = words

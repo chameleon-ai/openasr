@@ -89,6 +89,21 @@ pub(super) struct VerboseJsonTranscription<'a> {
     /// nested under the map, so Speakr can keep reading the map as-is.
     #[serde(skip_serializing_if = "Option::is_none")]
     speaker_embedding_space: Option<&'a SpeakerEmbeddingSpace>,
+    /// Overlap-aware turns from the family's own diarization. Omitted unless
+    /// the request diarized and the family produced a turn timeline; this is
+    /// the only field that can carry overlapping speech, since `segments` is
+    /// a reading order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    diarization: Vec<JsonDiarizationTurn<'a>>,
+}
+
+#[derive(Serialize)]
+struct JsonDiarizationTurn<'a> {
+    speaker: &'a str,
+    start: f32,
+    end: f32,
+    /// Another speaker was active inside this turn.
+    overlap: bool,
 }
 
 #[derive(Serialize)]
@@ -312,6 +327,12 @@ fn transcribed_duration_seconds(transcription: &Transcription) -> Option<f32> {
         .segments
         .iter()
         .map(|segment| segment.end)
+        .chain(
+            // A diarization-only transcript has no segments; its turn list is
+            // the only timeline it has. The last turn's end is a lower bound
+            // on the recording, never a fabricated full length.
+            transcription.diarization.iter().map(|turn| turn.end),
+        )
         .filter(|end| end.is_finite() && *end >= 0.0)
         .max_by(|left, right| left.total_cmp(right))
 }
@@ -367,6 +388,16 @@ impl<'a> From<&'a Transcription> for VerboseJsonTranscription<'a> {
             unnamed_speakers: json_unnamed_speakers(transcription),
             speaker_embeddings,
             speaker_embedding_space,
+            diarization: transcription
+                .diarization
+                .iter()
+                .map(|turn| JsonDiarizationTurn {
+                    speaker: &turn.speaker,
+                    start: turn.start,
+                    end: turn.end,
+                    overlap: turn.overlap,
+                })
+                .collect(),
         }
     }
 }

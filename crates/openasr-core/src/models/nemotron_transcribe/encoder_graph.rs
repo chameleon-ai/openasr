@@ -509,9 +509,7 @@ enum WorkingSetKind {
     Speaker,
 }
 
-/// One streaming speaker window's host-visible outputs. Phase 1: only the
-/// deferred diarization-only path (Phase 3) consumes these fields.
-#[allow(dead_code)]
+/// One streaming speaker window's host-visible outputs.
 pub(crate) struct NemotronTranscribeSpeakerWindowOutput {
     /// `d_model * T'` pre-encoded rows for the window (the cache contribution).
     pub chunk: Vec<f32>,
@@ -572,7 +570,6 @@ pub(crate) struct NemotronTranscribeEncoderRuntime {
     arena_requested: bool,
     /// Sortformer's learned silence row (`diar.head.learnable_sil_emb`), read
     /// once from the pack. `compress_cache` fills pruned cache slots with it.
-    /// Phase 1: only the deferred diarization-only path reads it.
     silence_embedding: Vec<f32>,
 }
 
@@ -858,9 +855,6 @@ impl NemotronTranscribeEncoderRuntime {
     /// speaker probabilities over the whole `[previous | window]`
     /// concatenation -- NeMo's `build_speaker_step` host path, without batch
     /// padding (one window, so no `kmask`).
-    /// Phase 1: only the deferred diarization-only path (Phase 3) calls
-    /// this; kept dormant until the public-API restoration.
-    #[allow(dead_code)]
     pub(crate) fn encode_speaker_window(
         &mut self,
         previous: &[f32],
@@ -991,8 +985,6 @@ impl NemotronTranscribeEncoderRuntime {
     }
 
     /// The Sortformer learned silence row, used by the cache compressor.
-    /// Phase 1: only the deferred diarization-only path (Phase 3) reads it.
-    #[allow(dead_code)]
     pub(crate) fn silence_embedding(&self) -> &[f32] {
         &self.silence_embedding
     }
