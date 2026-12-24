@@ -33,9 +33,6 @@ pub(crate) mod decoder_graph;
 pub(crate) mod encoder_graph;
 pub(crate) mod executor;
 pub(crate) mod frontend;
-// Phase 1: the Hybrid VRAM solver is dormant (residency forced to Disabled)
-// and unit-tested only; Phase 2 re-enables its production call sites.
-#[allow(dead_code)]
 pub(crate) mod offload;
 pub(crate) mod package_import;
 pub(crate) mod prompt;

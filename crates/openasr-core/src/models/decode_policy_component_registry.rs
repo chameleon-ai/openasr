@@ -12,7 +12,8 @@ use crate::models::phrase_bias_decode::{
 };
 use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeConfig, Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult,
-    Seq2SeqGreedyDecodeStepExecutor, run_seq2seq_greedy_decode_loop_with_adapter_v0,
+    Seq2SeqGreedyDecodeStepExecutor, Seq2SeqRepeatGuardRelaxation,
+    run_seq2seq_greedy_decode_loop_with_adapter_v0,
 };
 
 const SEQ2SEQ_DEBUG_TRACE_SCHEMA: &str = "openasr.seq2seq-debug-trace.v1";
@@ -62,6 +63,11 @@ pub(crate) enum BuiltinDecodePolicySeq2SeqStopTokenKind {
 pub(crate) enum BuiltinDecodePolicySeq2SeqSuppressionKind {
     None,
     WhisperDefaultV0,
+    /// Mask only the EOT token on the first decode step, so silence /
+    /// no-voice exits (which run before the LLM) stay honest and a
+    /// step-zero EOT false negative cannot cut a real utterance; EOT
+    /// remains legal from step 1 on.
+    EotFirstStepV0,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +78,11 @@ pub(crate) struct BuiltinDecodePolicyComponentDescriptor {
     pub seq2seq_trace_kind: BuiltinDecodePolicySeq2SeqTraceKind,
     pub seq2seq_stop_token_kind: BuiltinDecodePolicySeq2SeqStopTokenKind,
     pub seq2seq_suppression_kind: BuiltinDecodePolicySeq2SeqSuppressionKind,
+    /// Family-declared relaxation of the shared degenerate repeat guard
+    /// (see [`Seq2SeqRepeatGuardRelaxation`]). `None` for every family
+    /// except the one that declares it; resolved against the decode's
+    /// token budget in `build_builtin_seq2seq_decode_policy_config`.
+    pub seq2seq_repeat_guard_relaxation: Option<Seq2SeqRepeatGuardRelaxation>,
     pub longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode,
     pub longform_profile: BuiltinDecodePolicyLongformProfile,
     /// CTC blank token id, `Some` only for `CtcGreedyV0` policies (read from pack
@@ -140,6 +151,7 @@ pub(crate) const COHERE_TRANSCRIBE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyC
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::TokenHistory,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 /// Cohere Transcribe 2 uses the shared greedy loop. Its KV and prompt state
@@ -155,6 +167,7 @@ pub(crate) const COHERE_V2_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponent
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const WHISPER_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -168,6 +181,7 @@ pub(crate) const WHISPER_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDe
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::TokenHistory,
         longform_profile: BuiltinDecodePolicyLongformProfile::Default,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const QWEN3_ASR_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -182,6 +196,7 @@ pub(crate) const QWEN3_ASR_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponent
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Text,
         longform_profile: BuiltinDecodePolicyLongformProfile::Default,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const MOONSHINE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -197,6 +212,7 @@ pub(crate) const MOONSHINE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponent
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const FIRERED_AED_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -214,6 +230,7 @@ pub(crate) const FIRERED_AED_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyCompone
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const FIRERED_LLM_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -234,6 +251,7 @@ pub(crate) const FIRERED_LLM_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyCompone
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const FUNASR_NANO_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -258,6 +276,7 @@ pub(crate) const FUNASR_NANO_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyCompone
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const MIMO_ASR_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -280,6 +299,7 @@ pub(crate) const MIMO_ASR_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentD
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const MOSS_TD_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -311,6 +331,7 @@ pub(crate) const MOSS_TD_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDe
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::Default,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const GRANITE_SPEECH_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -343,6 +364,7 @@ pub(crate) const GRANITE_SPEECH_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComp
         longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::Default,
         ctc_blank_token_id: None,
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const NEMOTRON_TRANSCRIBE_DECODE_POLICY_COMPONENT:
@@ -359,20 +381,27 @@ pub(crate) const NEMOTRON_TRANSCRIBE_DECODE_POLICY_COMPONENT:
     seq2seq_text_postprocess_kind: BuiltinDecodePolicySeq2SeqTextPostprocessKind::Identity,
     seq2seq_trace_kind: BuiltinDecodePolicySeq2SeqTraceKind::RuntimeJsonlV1,
     seq2seq_stop_token_kind: BuiltinDecodePolicySeq2SeqStopTokenKind::None,
-    // Phase 1 (stock driver): no first-step EOT suppression and no
-    // repeat-guard relaxation. The stock `BuiltinDecodePolicyComponentDescriptor`
-    // has no `EotFirstStepV0` suppression kind and no relaxation field yet;
-    // both land with the shared-driver work in Phase 2, restoring this
-    // component's measured values. Until then sung-hook slices may trip
-    // the default guard earlier and step-zero EOT false negatives are
-    // possible on silence/low quants -- a known, recorded deviation.
-    seq2seq_suppression_kind: BuiltinDecodePolicySeq2SeqSuppressionKind::None,
+    // Mask only the EOT token on the first step (see the suppression kind):
+    // honest silence/no-voice exits run before the LLM, and a step-zero EOT
+    // false negative must not cut a real utterance. EOT stays legal from
+    // step 1 on.
+    seq2seq_suppression_kind: BuiltinDecodePolicySeq2SeqSuppressionKind::EotFirstStepV0,
     // The executor assembles the audio splice ONCE (the whole PE-projected
     // utterance goes into a single prompt) and decodes it in one pass;
     // it emits no carry context. Disabled, same as firered-llm.
     longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
     longform_profile: BuiltinDecodePolicyLongformProfile::Default,
     ctc_blank_token_id: None,
+    // Sung-hook / backchannel repetition is legitimate speech for this
+    // family: relax every repeat-guard tier (24 / 24 / 16 cycles) with a
+    // bounded 256-step extra budget, resolved against the decode's token
+    // budget by `override_repeat_guard_relaxation`.
+    seq2seq_repeat_guard_relaxation: Some(Seq2SeqRepeatGuardRelaxation {
+        max_consecutive_repeats: 24,
+        max_single_token_repeats: Some(24),
+        max_two_token_repeats: Some(16),
+        max_extra_steps: 256,
+    }),
 };
 
 pub(crate) const PARAKEET_CTC_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -389,6 +418,7 @@ pub(crate) const PARAKEET_CTC_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyCompon
         // parakeet-ctc-0.6b: vocab_size 1025, pad_token_id 1024 = the CTC blank
         // (cross-checked against the pack metadata at decode time).
         ctc_blank_token_id: Some(1024),
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const WAV2VEC2_CTC_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -403,6 +433,7 @@ pub(crate) const WAV2VEC2_CTC_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyCompon
         longform_profile: BuiltinDecodePolicyLongformProfile::Default,
         // wav2vec2-base-960h: vocab_size 32, pad_token_id 0 = the CTC blank.
         ctc_blank_token_id: Some(0),
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) const SENSEVOICE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
@@ -418,6 +449,7 @@ pub(crate) const SENSEVOICE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponen
         // SenseVoiceSmall: vocab_size 25055, piece 0 (`<unk>`) = the CTC blank
         // (FunASR default blank_id 0).
         ctc_blank_token_id: Some(0),
+        seq2seq_repeat_guard_relaxation: None,
     };
 
 pub(crate) trait BuiltinSeq2SeqDecodePolicyTokenSource: PhraseBiasTokenEncoder {
@@ -653,6 +685,9 @@ pub(crate) fn build_builtin_seq2seq_decode_policy_config(
     let (suppress_first_step_token_ids, suppress_token_ids) =
         match descriptor.seq2seq_suppression_kind {
             BuiltinDecodePolicySeq2SeqSuppressionKind::None => (Vec::new(), Vec::new()),
+            BuiltinDecodePolicySeq2SeqSuppressionKind::EotFirstStepV0 => {
+                (vec![input.eot_token_id], Vec::new())
+            }
             BuiltinDecodePolicySeq2SeqSuppressionKind::WhisperDefaultV0 => {
                 let mut suppress_token_ids = Vec::new();
                 for token_id in [
@@ -707,7 +742,161 @@ pub(crate) fn build_builtin_seq2seq_decode_policy_config(
         suppress_first_step_token_ids,
         suppress_token_ids,
         phrase_biases: registry_phrase_biases(descriptor, phrase_bias, token_source)?,
+        repeat_guard_relaxation: override_repeat_guard_relaxation(
+            descriptor.seq2seq_repeat_guard_relaxation,
+            input.max_generated_tokens,
+        ),
     })
+}
+
+/// P1 #5 experiment seam: scale a family-declared repeat-guard relaxation's
+/// bounds by `OPENASR_REPEAT_GUARD_BOUNDS_SCALE` (e.g. `2` doubles 24/24/16
+/// to 48/48/32) so a slice-budget-scaled bound can be A/B-ed without a
+/// rebuild. Only the cycle bounds scale; `max_extra_steps` (the compute cap)
+/// stays as declared unless its own env override replaced it. Unparseable or
+/// non-positive values leave the declaration untouched. The per-tier env
+/// overrides (P0 #4) win over the scale because they are applied after it.
+fn scale_repeat_guard_relaxation(
+    relaxation: Seq2SeqRepeatGuardRelaxation,
+) -> Seq2SeqRepeatGuardRelaxation {
+    let scale = std::env::var("OPENASR_REPEAT_GUARD_BOUNDS_SCALE")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|scale| *scale > 0);
+    let Some(scale) = scale else {
+        return relaxation;
+    };
+    Seq2SeqRepeatGuardRelaxation {
+        max_consecutive_repeats: relaxation.max_consecutive_repeats.saturating_mul(scale),
+        max_single_token_repeats: relaxation
+            .max_single_token_repeats
+            .map(|bound| bound.saturating_mul(scale)),
+        max_two_token_repeats: relaxation
+            .max_two_token_repeats
+            .map(|bound| bound.saturating_mul(scale)),
+        ..relaxation
+    }
+}
+
+/// P1 #5: scale the family's declared repeat-guard relaxation toward the
+/// slice's own generation budget. The declared bounds (24/24/16 cycles) are
+/// fixed counts, but a 20 s tap/sung slice carries a 144-token budget and a
+/// genuine sung hook can repeat well past 24 cycles (coming's "and they don't
+/// stop coming" x21). The guard's truncation invariant makes the raise cheap
+/// on a true loop: the transcript is byte-identical at any bound (the trip
+/// only arrives later) and `max_extra_steps` caps the wasted compute.
+///
+/// Each tier scales by the factor by which the decode's token budget exceeds
+/// the tokens its declared bound already allows (bound cycles x cycle length
+/// plus one cycle for the loop's first occurrence), clamped to [1, 4] so a
+/// pathological budget can never hand an unbounded loop more than 4x the
+/// declared cycles. That 4x cap keeps the bound REACHABLE inside the budget:
+/// at the served 6 tokens/s a 20 s slice's 144-token budget yields bounds of
+/// 24/96/64, all below the budget, so the guard still trips and a degenerate
+/// loop is cut (the truncation invariant holds).
+///
+/// A further 2x headroom (the `OPENASR_REPEAT_GUARD_BOUNDS_SCALE=2` env A/B)
+/// was measured and REJECTED: it lifted ali's tap-bed Recall 0.855 -> 0.877
+/// but made bonnie's "uh," backchannel bound (144 single-token cycles)
+/// unreachable inside the 144-token budget, so the guard never tripped and
+/// budget exhaustion emitted 59 near-zero-confidence "uh," words instead of
+/// cutting after the 2 confident ones (WER 0.104 -> 0.242). No integer bound
+/// sits between the safe 96 and the broken 144 on that clip, so the win cannot
+/// be had without the regression; the env seam remains for experiments but
+/// the default keeps the reachable, invariant-preserving budget scale.
+///
+/// Only families that DECLARE a relaxation reach this path (nemotron today);
+/// a family declaring none is untouched. The per-tier env overrides (P0 #4)
+/// are applied on top by `override_repeat_guard_relaxation` and win over this.
+fn slice_scaled_repeat_guard_relaxation(
+    declared: Seq2SeqRepeatGuardRelaxation,
+    budget_tokens: usize,
+) -> Seq2SeqRepeatGuardRelaxation {
+    const MIN_SCALE: usize = 1;
+    const MAX_SCALE: usize = 4;
+    let scale_for = |tier_tokens: usize, bound: usize| -> usize {
+        let allowed = tier_tokens
+            .saturating_mul(bound)
+            .saturating_add(tier_tokens);
+        if budget_tokens <= allowed {
+            return MIN_SCALE;
+        }
+        (budget_tokens / allowed).clamp(MIN_SCALE, MAX_SCALE)
+    };
+    let scaled = |tier_tokens: usize, bound: Option<usize>| -> Option<usize> {
+        bound.map(|bound| {
+            let scale = scale_for(tier_tokens, bound);
+            bound.saturating_mul(scale).max(bound)
+        })
+    };
+    Seq2SeqRepeatGuardRelaxation {
+        max_consecutive_repeats: declared
+            .max_consecutive_repeats
+            .saturating_mul(scale_for(3, declared.max_consecutive_repeats))
+            .max(declared.max_consecutive_repeats),
+        max_single_token_repeats: scaled(1, declared.max_single_token_repeats),
+        max_two_token_repeats: scaled(2, declared.max_two_token_repeats),
+        ..declared
+    }
+}
+
+/// Experiment override for a family-declared repeat-guard relaxation (P0 #4,
+/// declared by nemotron-transcribe today): the bounds live on the shared
+/// registry's `const` descriptor, so A/B-ing them without a rebuild needs one
+/// env seam here, on the path every seq2seq family funnels through. Each
+/// variable replaces its tier's declared bound (or budget) only when the
+/// family declares a relaxation at all -- a family that declares none is
+/// untouched, and unparseable / non-positive values fall back to the declared
+/// bound:
+///
+/// - `OPENASR_REPEAT_GUARD_MAX_REPEATS` -> `max_consecutive_repeats`
+/// - `OPENASR_REPEAT_GUARD_MAX_SINGLE` -> `max_single_token_repeats`
+/// - `OPENASR_REPEAT_GUARD_MAX_TWO` -> `max_two_token_repeats`
+/// - `OPENASR_REPEAT_GUARD_EXTRA_STEPS` -> `max_extra_steps`
+///
+/// `OPENASR_REPEAT_GUARD_BOUNDS_SCALE` multiplies every declared cycle bound
+/// BEFORE these overrides apply (P1 #5), so an explicit per-tier value always
+/// wins over the scale.
+fn override_repeat_guard_relaxation(
+    declared: Option<Seq2SeqRepeatGuardRelaxation>,
+    max_generated_tokens: usize,
+) -> Option<Seq2SeqRepeatGuardRelaxation> {
+    // P1 #5: the declared bounds scale toward this decode's own token budget
+    // first (a 20 s slice's 144-token budget can outlive the fixed 24-cycle
+    // declaration on a genuine sung hook), then the per-tier env overrides
+    // replace whatever the scale produced.
+    let mut relaxation = declared
+        .map(|declared| slice_scaled_repeat_guard_relaxation(declared, max_generated_tokens))?;
+    relaxation = scale_repeat_guard_relaxation(relaxation);
+    let set_slot = |var: &str, slot: &mut usize| {
+        if let Ok(raw) = std::env::var(var)
+            && let Ok(value) = raw.trim().parse::<usize>()
+            && value > 0
+        {
+            *slot = value;
+        }
+    };
+    set_slot(
+        "OPENASR_REPEAT_GUARD_MAX_REPEATS",
+        &mut relaxation.max_consecutive_repeats,
+    );
+    if let Ok(raw) = std::env::var("OPENASR_REPEAT_GUARD_MAX_SINGLE")
+        && let Ok(value) = raw.trim().parse::<usize>()
+        && value > 0
+    {
+        relaxation.max_single_token_repeats = Some(value);
+    }
+    if let Ok(raw) = std::env::var("OPENASR_REPEAT_GUARD_MAX_TWO")
+        && let Ok(value) = raw.trim().parse::<usize>()
+        && value > 0
+    {
+        relaxation.max_two_token_repeats = Some(value);
+    }
+    set_slot(
+        "OPENASR_REPEAT_GUARD_EXTRA_STEPS",
+        &mut relaxation.max_extra_steps,
+    );
+    Some(relaxation)
 }
 
 /// Build phrase-bias token sequences for a decode policy, mapping the typed
@@ -1507,6 +1696,175 @@ mod tests {
 
         assert_eq!(config.suppress_first_step_token_ids, vec![7, 9]);
         assert_eq!(config.suppress_token_ids, vec![3, 4, 5, 6, 8]);
+    }
+
+    /// P0 #4: the repeat-guard bounds A/B without a rebuild. Env variables
+    /// replace their tier's bound when the family declares a relaxation at
+    /// all; unparseable / non-positive values fall back to the scaled bound,
+    /// and a family that declares none is untouched.
+    ///
+    /// The budget is the two-token tier's exact allowance (16 cycles x 2
+    /// tokens + one cycle = 33 tokens), so the P1 #5 budget factor is 1 on
+    /// every tier and the declared bounds pass through unchanged; these
+    /// assertions cover the env overrides on top of that. The full
+    /// budget-scale behavior has its own test below.
+    #[test]
+    fn repeat_guard_relaxation_env_override_replaces_declared_bounds() {
+        let declared = Seq2SeqRepeatGuardRelaxation {
+            max_consecutive_repeats: 24,
+            max_single_token_repeats: Some(24),
+            max_two_token_repeats: Some(16),
+            max_extra_steps: 256,
+        };
+        let budget = 33;
+        crate::test_process_env::with_test_process_env(
+            [
+                ("OPENASR_REPEAT_GUARD_MAX_REPEATS", None),
+                ("OPENASR_REPEAT_GUARD_MAX_SINGLE", None),
+                ("OPENASR_REPEAT_GUARD_MAX_TWO", None),
+                ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", None),
+                ("OPENASR_REPEAT_GUARD_BOUNDS_SCALE", None),
+            ],
+            || {
+                // No env: the declared bounds pass through unchanged.
+                assert_eq!(
+                    override_repeat_guard_relaxation(Some(declared), budget),
+                    Some(declared)
+                );
+                // A family that declares no relaxation is untouched by any env.
+                assert_eq!(override_repeat_guard_relaxation(None, budget), None);
+            },
+        );
+        // Each variable replaces its own slot; the others keep the scaled
+        // bound. Non-positive / unparseable values fall back.
+        crate::test_process_env::with_test_process_env(
+            [
+                ("OPENASR_REPEAT_GUARD_MAX_REPEATS", Some("64".into())),
+                ("OPENASR_REPEAT_GUARD_MAX_SINGLE", Some("0".into())),
+                ("OPENASR_REPEAT_GUARD_MAX_TWO", Some("not-a-number".into())),
+                ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", Some("512".into())),
+                ("OPENASR_REPEAT_GUARD_BOUNDS_SCALE", None),
+            ],
+            || {
+                let overridden = override_repeat_guard_relaxation(Some(declared), budget)
+                    .expect("a declared relaxation stays declared");
+                assert_eq!(overridden.max_consecutive_repeats, 64);
+                assert_eq!(overridden.max_single_token_repeats, Some(24));
+                assert_eq!(overridden.max_two_token_repeats, Some(16));
+                assert_eq!(overridden.max_extra_steps, 512);
+            },
+        );
+    }
+
+    /// P1 #5: the declared bounds scale toward the decode's token budget.
+    /// Per tier the allowance is `cycle_len * bound + cycle_len` tokens (the
+    /// bound cycles plus the loop's first occurrence); the budget past that
+    /// buys a proportional raise, clamped to 4x. A 20 s slice's 144-token
+    /// budget: 3+ tier 75 allowed -> factor 1 -> 24; single tier 25 allowed
+    /// -> factor 4 -> 96; two tier 33 allowed -> factor 4 -> 64. The 4x cap
+    /// keeps every bound below the 144-token budget, so the guard can still
+    /// trip and cut a degenerate loop (bonnie). The
+    /// `OPENASR_REPEAT_GUARD_BOUNDS_SCALE` env seam multiplies on top (and is
+    /// applied AFTER this scale in `override_repeat_guard_relaxation`), and
+    /// the per-tier env overrides win over both.
+    #[test]
+    fn repeat_guard_relaxation_slices_budget_scales_the_declared_bounds() {
+        let declared = Seq2SeqRepeatGuardRelaxation {
+            max_consecutive_repeats: 24,
+            max_single_token_repeats: Some(24),
+            max_two_token_repeats: Some(16),
+            max_extra_steps: 256,
+        };
+        crate::test_process_env::with_test_process_env(
+            [
+                ("OPENASR_REPEAT_GUARD_MAX_REPEATS", None),
+                ("OPENASR_REPEAT_GUARD_MAX_SINGLE", None),
+                ("OPENASR_REPEAT_GUARD_MAX_TWO", None),
+                ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", None),
+                ("OPENASR_REPEAT_GUARD_BOUNDS_SCALE", None),
+            ],
+            || {
+                // A budget at or below the largest allowance (33) keeps the
+                // budget factor at 1; the declared bounds pass through.
+                let unchanged = override_repeat_guard_relaxation(Some(declared), 33)
+                    .expect("a declared relaxation stays declared");
+                assert_eq!(unchanged, declared);
+                // A 20 s slice's 144-token budget: 24/96/64, all reachable
+                // inside the budget so a loop still trips (no bonnie flood).
+                let scaled = override_repeat_guard_relaxation(Some(declared), 144)
+                    .expect("a declared relaxation stays declared");
+                assert_eq!(scaled.max_consecutive_repeats, 24);
+                assert_eq!(scaled.max_single_token_repeats, Some(96));
+                assert_eq!(scaled.max_two_token_repeats, Some(64));
+                assert_eq!(scaled.max_extra_steps, 256);
+                // An hour-long budget: the 4x cap holds every tier.
+                let capped = override_repeat_guard_relaxation(Some(declared), 21_624)
+                    .expect("a declared relaxation stays declared");
+                assert_eq!(capped.max_consecutive_repeats, 96);
+                assert_eq!(capped.max_single_token_repeats, Some(96));
+                assert_eq!(capped.max_two_token_repeats, Some(64));
+            },
+        );
+        // The env scale multiplies the scaled bounds; a per-tier env override
+        // then wins over the product. (The env's 2x on the single tier is the
+        // rejected config: it lifts ali but breaks bonnie -- kept only as an
+        // opt-in experiment, never the default.)
+        crate::test_process_env::with_test_process_env(
+            [
+                ("OPENASR_REPEAT_GUARD_MAX_REPEATS", None),
+                ("OPENASR_REPEAT_GUARD_MAX_SINGLE", None),
+                ("OPENASR_REPEAT_GUARD_MAX_TWO", None),
+                ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", None),
+                ("OPENASR_REPEAT_GUARD_BOUNDS_SCALE", Some("2".into())),
+            ],
+            || {
+                let scaled = override_repeat_guard_relaxation(Some(declared), 144)
+                    .expect("a declared relaxation stays declared");
+                assert_eq!(scaled.max_consecutive_repeats, 48);
+                assert_eq!(scaled.max_single_token_repeats, Some(192));
+                assert_eq!(scaled.max_two_token_repeats, Some(128));
+            },
+        );
+        crate::test_process_env::with_test_process_env(
+            [
+                ("OPENASR_REPEAT_GUARD_MAX_TWO", Some("8".into())),
+                ("OPENASR_REPEAT_GUARD_BOUNDS_SCALE", Some("2".into())),
+                ("OPENASR_REPEAT_GUARD_MAX_REPEATS", None),
+                ("OPENASR_REPEAT_GUARD_MAX_SINGLE", None),
+                ("OPENASR_REPEAT_GUARD_EXTRA_STEPS", None),
+            ],
+            || {
+                let scaled = override_repeat_guard_relaxation(Some(declared), 144)
+                    .expect("a declared relaxation stays declared");
+                assert_eq!(scaled.max_two_token_repeats, Some(8));
+            },
+        );
+    }
+
+    #[test]
+    fn nemotron_seq2seq_config_suppresses_only_eot_on_the_first_step() {
+        let descriptor =
+            resolve_builtin_decode_policy(crate::arch::NEMOTRON_TRANSCRIBE_DECODE_POLICY_ID)
+                .expect("nemotron descriptor");
+        let config = build_builtin_seq2seq_decode_policy_config(
+            descriptor,
+            &BuiltinSeq2SeqDecodePolicyConfigInput {
+                initial_prompt_tokens: vec![1, 2],
+                eot_token_id: 11,
+                vocab_size: 32,
+                max_generated_tokens: 16,
+            },
+            &(),
+            None,
+        )
+        .expect("nemotron config");
+
+        // The only honest empty-transcript exits run before the LLM, so a
+        // step-zero stop token must not be a legal first choice here. No
+        // other suppression: the stop token stays legal from step one on.
+        assert_eq!(config.suppress_first_step_token_ids, vec![11]);
+        assert!(config.suppress_token_ids.is_empty());
+        assert!(config.stop_token_ids.is_empty());
     }
 
     #[test]

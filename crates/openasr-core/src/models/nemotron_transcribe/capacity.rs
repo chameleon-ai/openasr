@@ -156,7 +156,8 @@ fn plan_nemotron_transcribe_decoder_state_with_components(
     // The KV topology must match what the decoder runtime actually allocates:
     // block 52's KV pair exists only when the residency plan enabled the MTP
     // drafter. Resolving the same plan here keeps the two in lockstep.
-    // Phase 1 forces `MtpResidency::Disabled`, so this is the trunk only.
+    // The solver's MTP tier decides whether block 52's KV pair exists; this
+    // resolves the same plan the loader uses, so the two stay in lockstep.
     let mtp =
         super::offload::compute_host_residency(input.backend, &input.preflight.tensor_index).mtp;
     let attention_layers = NEMOTRON_TRANSCRIBE_TRUNK_ATTENTION_LAYERS

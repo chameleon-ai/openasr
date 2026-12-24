@@ -74,6 +74,12 @@ unsafe extern "C" {
         buft: ffi::GgmlBackendBufferTypeRaw,
         tensor: ffi::GgmlTensorRaw,
     ) -> usize;
+    #[link_name = "ggml_backend_buft_alloc_buffer_n"]
+    fn openasr_ggml_backend_buft_alloc_buffer_n(
+        buft: ffi::GgmlBackendBufferTypeRaw,
+        tensors: *mut ffi::GgmlTensorRaw,
+        n_tensors: c_int,
+    ) -> ffi::GgmlBackendBufferRaw;
 }
 
 /// `head_dim` (q/k/v ne0) values the Metal `GGML_OP_FLASH_ATTN_EXT` support
@@ -1845,6 +1851,20 @@ pub enum GgmlCpuGraphError {
         operation: &'static str,
         reason: String,
     },
+    #[error(
+        "scheduler compute-scratch arena is too small for this graph: measured={measured_bytes} arena={arena_bytes}"
+    )]
+    SchedulerArenaExceeded {
+        measured_bytes: u64,
+        arena_bytes: u64,
+    },
+    #[error(
+        "scheduler compute-scratch arena grew outside its broker lease: expected={expected:?} actual={actual:?}"
+    )]
+    SchedulerArenaGrew {
+        expected: Vec<(usize, usize)>,
+        actual: Vec<(usize, usize)>,
+    },
     #[error("ggml cpu graph only supports add in this version, got {operation:?}")]
     UnsupportedOperation { operation: GgmlCpuBinaryOp },
     #[error("ggml cpu graph input tensors are unsupported: {reason}")]
@@ -2088,6 +2108,11 @@ pub struct GgmlCpuGraphRunner {
     /// cannot alias a skipped one. Set via `set_loaded_weight_skip` before
     /// the first `load_gguf_weight_context*` on this runner.
     weight_skip: Option<LoadedWeightSkipSpec>,
+    /// Family-declared host-residency split for a scheduler-backed (Hybrid)
+    /// lane: named expert tensors stay in a host-resident WEIGHTS buffer
+    /// instead of the device buffer. Set via `set_host_weight_offload`
+    /// before the first `load_gguf_weight_context*` on this runner.
+    host_offload: Option<HostWeightOffloadSpec>,
     /// Grow-to-fit backend buffer reused across `start_graph()` calls for the
     /// CPU, no-scheduler per-token decode path (see `GgmlCpuStepBufferPool`).
     /// Session-scoped: callers that cache this runner across decode sessions
@@ -2633,6 +2658,62 @@ impl GgmlStaticTensorArenaUsage {
     }
 }
 
+/// The owning family decides *which* tensors may leave the device and in what
+/// order (`candidate_tensors`) and *how many device bytes* must be freed
+/// (`budget_bytes`), deriving both from the detected device memory. This layer
+/// only performs the split: it walks `candidate_tensors` in order and binds
+/// them into a host-resident WEIGHTS buffer until the cumulative freed bytes
+/// reach `budget_bytes`, leaving every other tensor (including tensors the
+/// family never listed) in the device buffer. Offloading a whole named tensor
+/// (never a partial one) keeps the graph's 3-D expert layout intact.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct HostWeightOffloadSpec {
+    budget_bytes: u64,
+    candidate_tensors: Vec<String>,
+}
+
+impl HostWeightOffloadSpec {
+    pub(crate) fn new(budget_bytes: u64, candidate_tensors: Vec<String>) -> Self {
+        Self {
+            budget_bytes,
+            candidate_tensors,
+        }
+    }
+
+    /// Stable fingerprint for the coalescing key: two runtimes with the same
+    /// budget and candidate ordering share one physical split, a different
+    /// offload count must not alias a cached materialization.
+    pub(crate) fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.budget_bytes.hash(&mut hasher);
+        self.candidate_tensors.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Resolves the ordered candidate names to the tensors that will actually
+    /// leave the device: walk in order, accumulating payload bytes, and stop
+    /// once `budget_bytes` is covered. Returns the exact names to bind host-side.
+    pub(crate) fn resolve(&self, bytes_for: &dyn Fn(&str) -> Option<u64>) -> Vec<String> {
+        let mut chosen = Vec::new();
+        if self.budget_bytes == 0 {
+            return chosen;
+        }
+        let mut freed = 0u64;
+        for name in &self.candidate_tensors {
+            let Some(bytes) = bytes_for(name) else {
+                continue;
+            };
+            chosen.push(name.clone());
+            freed = freed.saturating_add(bytes);
+            if freed >= self.budget_bytes {
+                break;
+            }
+        }
+        chosen
+    }
+}
+
 /// Family-declared set of pack tensors that must not be bound into the
 /// loaded weight context. The tensor stays in the `.oasr` index (and its
 /// bytes are still readable through the mapping); only the ggml binding
@@ -2678,6 +2759,22 @@ enum GgmlWeightMaterialization {
         lane: crate::models::native_execution_services::ExecutionLaneKey,
         _buffer: GgmlBackendBufferGuard,
     },
+    /// Device-copy with a host-resident split: the non-offloaded tensors live in
+    /// `_device_buffer` (WEIGHTS, on the selected GPU backend) and the offloaded
+    /// tensors live in `_host_buffer` (WEIGHTS, CPU buffer type). When the host
+    /// half could be imported from the already-open pack mapping, `_mmap`,
+    /// `_pack_weight_residency` and `offload_names` let the per-tensor binding
+    /// point at the mapping instead of an anonymous host copy.
+    DeviceCopiedSplit {
+        lane: crate::models::native_execution_services::ExecutionLaneKey,
+        _device_buffer: GgmlBackendBufferGuard,
+        // Boxed so the three-buffer split variant does not dominate the enum
+        // layout for every materialization kind.
+        _host_buffer: Box<GgmlBackendBufferGuard>,
+        _mmap: Option<std::sync::Arc<Mmap>>,
+        _pack_weight_residency: Option<PackWeightResidencyHandle>,
+        offload_names: std::collections::HashSet<String>,
+    },
 }
 
 #[allow(dead_code)]
@@ -2685,6 +2782,7 @@ enum GgmlWeightMaterialization {
 enum GgmlWeightMaterializationKind {
     HostImported,
     DeviceCopied,
+    DeviceCopiedSplit,
 }
 
 #[allow(dead_code)]
@@ -2693,6 +2791,7 @@ impl GgmlWeightMaterialization {
         match self {
             Self::HostImported { .. } => GgmlWeightMaterializationKind::HostImported,
             Self::DeviceCopied { .. } => GgmlWeightMaterializationKind::DeviceCopied,
+            Self::DeviceCopiedSplit { .. } => GgmlWeightMaterializationKind::DeviceCopiedSplit,
         }
     }
 
@@ -2705,7 +2804,8 @@ impl GgmlWeightMaterialization {
                 Some(ResidentHostImportCapability { source_identity })
             }
             (GgmlWeightMaterializationKind::HostImported, None)
-            | (GgmlWeightMaterializationKind::DeviceCopied, _) => None,
+            | (GgmlWeightMaterializationKind::DeviceCopied, _)
+            | (GgmlWeightMaterializationKind::DeviceCopiedSplit, _) => None,
         }
     }
 
@@ -2714,20 +2814,51 @@ impl GgmlWeightMaterialization {
             Self::HostImported {
                 source_identity, ..
             } => Self::host_import_capability_for_kind(self.kind(), Some(*source_identity)),
-            Self::DeviceCopied { .. } => Self::host_import_capability_for_kind(self.kind(), None),
+            Self::DeviceCopied { .. } | Self::DeviceCopiedSplit { .. } => {
+                Self::host_import_capability_for_kind(self.kind(), None)
+            }
         }
     }
 
+    /// The device-resident (GPU) weight buffer. For a split materialization this
+    /// is the non-offloaded portion; the host portion is reached through the
+    /// variant directly.
     fn buffer(&self) -> &GgmlBackendBufferGuard {
         match self {
-            Self::HostImported { _buffer, .. } | Self::DeviceCopied { _buffer, .. } => _buffer,
+            Self::HostImported { _buffer, .. }
+            | Self::DeviceCopied { _buffer, .. }
+            | Self::DeviceCopiedSplit {
+                _device_buffer: _buffer,
+                ..
+            } => _buffer,
         }
     }
 
     fn mmap(&self) -> Option<&std::sync::Arc<Mmap>> {
         match self {
             Self::HostImported { _mmap, .. } => Some(_mmap),
-            Self::DeviceCopied { .. } => None,
+            Self::DeviceCopied { .. } | Self::DeviceCopiedSplit { .. } => None,
+        }
+    }
+
+    /// Host half of a split that was bound from the pack mapping: the buffer,
+    /// mapping base and exact tensor names that belong to it. Other tensors in
+    /// the same pack still take the device-copy path in the loader.
+    fn host_offload_mmap_binding(
+        &self,
+    ) -> Option<(
+        NonNull<c_void>,
+        *const u8,
+        &std::collections::HashSet<String>,
+    )> {
+        match self {
+            Self::DeviceCopiedSplit {
+                _host_buffer,
+                _mmap: Some(mmap),
+                offload_names,
+                ..
+            } => Some((_host_buffer.raw(), mmap.as_ptr(), offload_names)),
+            _ => None,
         }
     }
 }
@@ -2773,7 +2904,8 @@ impl GgmlLoadedWeightContext {
     pub(crate) fn resident_device_copy_capability(&self) -> Option<ResidentDeviceCopyCapability> {
         match &self.inner.materialization {
             GgmlWeightMaterialization::HostImported { .. } => None,
-            GgmlWeightMaterialization::DeviceCopied { lane, .. } => {
+            GgmlWeightMaterialization::DeviceCopied { lane, .. }
+            | GgmlWeightMaterialization::DeviceCopiedSplit { lane, .. } => {
                 Some(ResidentDeviceCopyCapability { lane: lane.clone() })
             }
         }
@@ -2831,6 +2963,10 @@ struct LoadedWeightOwnerKey {
     mapping_identity: usize,
     kind: GgmlWeightMaterializationKind,
     lane: crate::models::native_execution_services::ExecutionLaneKey,
+    /// Fingerprint of the active host-offload spec (0 when none). A split with a
+    /// different offload count is a second physical owner and must not alias a
+    /// cached one, so the count is part of identity.
+    offload_fingerprint: u64,
     /// Fingerprint of the family's skipped-tensor set (0 when none). A load
     /// that bound the dead weights is a different physical owner.
     skip_fingerprint: u64,
@@ -2876,6 +3012,7 @@ impl LoadedWeightOwnerCache {
         source: &GgmlRuntimeSource,
         kind: GgmlWeightMaterializationKind,
         backend_kind: GgmlCpuGraphBackend,
+        offload_fingerprint: u64,
         skip_fingerprint: u64,
     ) -> LoadedWeightOwnerKey {
         let lane =
@@ -2894,10 +3031,12 @@ impl LoadedWeightOwnerCache {
             source_identity: source.strong_file_identity(),
             mapping_identity: match kind {
                 GgmlWeightMaterializationKind::HostImported => source.backing_mmap_identity(),
+                GgmlWeightMaterializationKind::DeviceCopiedSplit => 0,
                 GgmlWeightMaterializationKind::DeviceCopied => 0,
             },
             kind,
             lane,
+            offload_fingerprint,
             skip_fingerprint,
         }
     }
@@ -3444,6 +3583,7 @@ impl GgmlCpuGraphRunner {
             _scheduler_cpu_fallback: scheduler_cpu_fallback,
             scheduler,
             weight_skip: None,
+            host_offload: None,
             cpu_step_buffer_pool: GgmlCpuStepBufferPool::new(),
             last_transient_graph_generation: None,
             last_persistent_graph_generation: None,
@@ -3533,6 +3673,20 @@ impl GgmlCpuGraphRunner {
         self.weight_skip = Some(spec);
     }
 
+    /// Declare a host-residency split for a scheduler-backed (Hybrid) lane.
+    /// Must be called before the first `load_gguf_weight_context*` on this
+    /// runner; the split participates in the owner-cache key. On any lane
+    /// without a CPU fallback buffer the load fails closed.
+    pub(crate) fn set_host_weight_offload(&mut self, spec: HostWeightOffloadSpec) {
+        self.host_offload = Some(spec);
+    }
+
+    fn scheduler_cpu_fallback_backend(&self) -> Option<NonNull<c_void>> {
+        self._scheduler_cpu_fallback
+            .as_ref()
+            .map(|backend| backend.raw)
+    }
+
     pub(crate) fn loaded_weight_binding_identity(
         &self,
         loaded: &GgmlLoadedWeightContext,
@@ -3598,6 +3752,8 @@ impl GgmlCpuGraphRunner {
             self.backend_kind,
             self.backend_kind.is_gpu_class() && self.scheduler.is_none(),
             None,
+            None,
+            None,
             Some(prefix),
         )
     }
@@ -3609,10 +3765,36 @@ impl GgmlCpuGraphRunner {
     ) -> Result<GgmlLoadedWeightContext, GgmlCpuGraphError> {
         let require_direct_backend_matmul_support =
             self.backend_kind.is_gpu_class() && self.scheduler.is_none();
-        let preferred_kind = if backend_supports_host_import_weight_buffer(self.backend.raw) {
-            GgmlWeightMaterializationKind::HostImported
-        } else {
-            GgmlWeightMaterializationKind::DeviceCopied
+        // Host offload needs the CPU fallback backend from a scheduler-backed
+        // (hybrid) lane. If a family requested it on any other lane, fail closed
+        // instead of silently leaving the requested tensors device-resident.
+        let (offload, host_backend) = match self.host_offload.as_ref() {
+            Some(spec) => match self.scheduler_cpu_fallback_backend() {
+                Some(backend) => (Some(spec), Some(backend)),
+                None => {
+                    return Err(GgmlCpuGraphError::LoadedWeightContextFailed {
+                        reason: "host weight offload was requested but this lane has no CPU \
+                                  fallback buffer to host the offloaded tensors in"
+                            .to_string(),
+                    });
+                }
+            },
+            None => (None, None),
+        };
+        let (preferred_kind, offload_fingerprint) = match (offload, host_backend) {
+            (Some(spec), Some(_)) => (
+                GgmlWeightMaterializationKind::DeviceCopiedSplit,
+                spec.fingerprint(),
+            ),
+            (None, None) => (
+                if backend_supports_host_import_weight_buffer(self.backend.raw) {
+                    GgmlWeightMaterializationKind::HostImported
+                } else {
+                    GgmlWeightMaterializationKind::DeviceCopied
+                },
+                0,
+            ),
+            _ => unreachable!("offload and host backend are set together"),
         };
         // The skip set is part of owner identity: a cached full load must
         // never alias a load that omitted dead weights (and vice versa).
@@ -3629,6 +3811,7 @@ impl GgmlCpuGraphRunner {
                 source,
                 preferred_kind,
                 self.backend_kind,
+                offload_fingerprint,
                 skip_fingerprint,
             );
             if let Some(inner) = owners.lookup(&key) {
@@ -3652,6 +3835,8 @@ impl GgmlCpuGraphRunner {
             self.backend.raw,
             self.backend_kind,
             require_direct_backend_matmul_support,
+            offload,
+            host_backend,
             self.weight_skip.as_ref(),
             None,
         )?;
@@ -3660,6 +3845,7 @@ impl GgmlCpuGraphRunner {
                 source,
                 loaded.inner.materialization.kind(),
                 self.backend_kind,
+                offload_fingerprint,
                 skip_fingerprint,
             );
             owners.publish(key, &loaded.inner);
@@ -3920,6 +4106,38 @@ impl GgmlCpuGraphRunner {
         Ok(())
     }
 
+    /// Opt in to the one-time compute-scratch arena (see
+    /// [`GgmlSchedulerArena`]). The next committed scheduler admission becomes
+    /// the arena (one broker admission), and every later graph is bound into
+    /// the same native buffers while its measurement fits. This is only
+    /// meaningful for a runner whose family keeps its working set resident
+    /// across graphs; a runner that releases its scheduler between graphs
+    /// drops the arena with it and must call this again to re-establish one.
+    ///
+    /// The arena never removes the per-graph measurement: it is what proves a
+    /// graph fits before it is bound, so the gallocr can never grow a
+    /// retained buffer in place outside the broker lease.
+    pub(crate) fn enable_scheduler_arena(&mut self) {
+        let Some(scheduler) = self.scheduler.as_ref() else {
+            return;
+        };
+        let mut arena = scheduler.memory_owner.scheduler_arena.borrow_mut();
+        if matches!(*arena, GgmlSchedulerArenaState::Disabled) {
+            *arena = GgmlSchedulerArenaState::Pending;
+        }
+    }
+
+    /// Whether this runner's scheduler currently holds a committed arena that
+    /// later graphs can be bound into without another admission.
+    pub(crate) fn scheduler_arena_established(&self) -> bool {
+        self.scheduler.as_ref().is_some_and(|scheduler| {
+            matches!(
+                *scheduler.memory_owner.scheduler_arena.borrow(),
+                GgmlSchedulerArenaState::Established(_)
+            )
+        })
+    }
+
     pub(crate) fn start_static_tensor_arena(
         &self,
         context_bytes: usize,
@@ -4173,6 +4391,18 @@ impl GgmlLoadedWeightContext {
             GgmlWeightMaterialization::DeviceCopied { _buffer, .. } => {
                 _buffer.record_receipt_reuse();
             }
+            GgmlWeightMaterialization::DeviceCopiedSplit {
+                _device_buffer,
+                _host_buffer,
+                _pack_weight_residency,
+                ..
+            } => {
+                _device_buffer.record_receipt_reuse();
+                _host_buffer.record_receipt_reuse();
+                if let Some(residency) = _pack_weight_residency.as_ref() {
+                    residency.record_receipt_reuse();
+                }
+            }
         }
     }
 
@@ -4192,6 +4422,8 @@ impl GgmlLoadedWeightContext {
         backend: NonNull<c_void>,
         backend_kind: GgmlCpuGraphBackend,
         require_direct_backend_matmul_support: bool,
+        offload: Option<&HostWeightOffloadSpec>,
+        host_backend: Option<NonNull<c_void>>,
         skip: Option<&LoadedWeightSkipSpec>,
         prefix: Option<&str>,
     ) -> Result<Self, GgmlCpuGraphError> {
@@ -4261,25 +4493,153 @@ impl GgmlLoadedWeightContext {
         if require_direct_backend_matmul_support {
             validate_direct_backend_matmul_weight_support(context.raw, backend, path)?;
         }
-        let materialization = match maybe_allocate_weight_buffer_from_host_ptr(backend, reader)? {
-            Some((buffer, mmap, residency)) => GgmlWeightMaterialization::HostImported {
-                source_identity: source.strong_file_identity(),
-                _buffer: buffer,
-                _mmap: mmap,
-                _pack_weight_residency: residency,
-            },
-            None => GgmlWeightMaterialization::DeviceCopied {
+        let materialization = if let (Some(offload), Some(host_backend)) = (offload, host_backend) {
+            // VRAM-derived host split: bind the offloaded tensors into a
+            // host-resident WEIGHTS buffer, then device-copy the rest. The device
+            // allocation (below) skips the already-bound tensors, so the two
+            // buffers together cover the whole pack exactly once.
+            let offload_names = offload.resolve(&|name| {
+                reader
+                    .tensor_index()
+                    .get(name)
+                    .map(|metadata| metadata.size_bytes)
+            });
+            let offload_set: std::collections::HashSet<&str> =
+                offload_names.iter().map(String::as_str).collect();
+            let mut offload_raw: Vec<NonNull<c_void>> = Vec::with_capacity(offload_names.len());
+            let mut cursor = unsafe { ffi::ggml_get_first_tensor(context.raw.as_ptr()) };
+            while let Some(raw) = NonNull::new(cursor) {
+                let name = unsafe { cstr_lossy(ffi::ggml_get_name(raw.as_ptr())) };
+                if offload_set.contains(name.as_str()) {
+                    offload_raw.push(raw);
+                }
+                cursor = unsafe { ffi::ggml_get_next_tensor(context.raw.as_ptr(), raw.as_ptr()) };
+            }
+            if offload_raw.len() != offload_names.len() {
+                return Err(GgmlCpuGraphError::LoadedWeightContextFailed {
+                    reason: format!(
+                        "host offload spec referenced {} tensors but only {} were present in {}",
+                        offload_names.len(),
+                        offload_raw.len(),
+                        path.display()
+                    ),
+                });
+            }
+            let host_buft = NonNull::new(unsafe {
+                ffi::ggml_backend_get_default_buffer_type(host_backend.as_ptr())
+            })
+            .ok_or_else(|| GgmlCpuGraphError::MemoryAdmission {
+                operation: "host-offload-buffer/describe",
+                reason: "CPU fallback backend returned no buffer type".to_owned(),
+            })?;
+            let mapped = reader.backing_mmap();
+            // Prefer binding the host half from the mapping we already own. A
+            // failed import is only a lost optimization: fall back to the
+            // ordinary anonymous host buffer, which stays fail-closed on
+            // admission. The mapping's SystemMemory charge is released when
+            // the residency handle from the failed attempt drops.
+            let (host_buffer, host_mmap_import) =
+                match GgmlBackendBufferGuard::import_host_offload_buffer_from_mmap(
+                    host_backend,
+                    std::sync::Arc::clone(&mapped),
+                ) {
+                    Ok((buffer, residency)) => (buffer, Some((mapped, residency))),
+                    Err(_) => (
+                        GgmlBackendBufferGuard::allocate_host_offload_buffer(
+                            host_buft,
+                            host_backend,
+                            &offload_raw,
+                        )?,
+                        None,
+                    ),
+                };
+            if let Some((host_mmap, _)) = host_mmap_import.as_ref() {
+                // Bind before the device allocation so `allocate_weights` sees
+                // these tensors as already bound and leaves them out of the
+                // device buffer.
+                let mut cursor = unsafe { ffi::ggml_get_first_tensor(context.raw.as_ptr()) };
+                while let Some(raw) = NonNull::new(cursor) {
+                    let name = unsafe { cstr_lossy(ffi::ggml_get_name(raw.as_ptr())) };
+                    if offload_set.contains(name.as_str()) {
+                        let payload = reader.host_tensor_bytes_by_name(&name).map_err(|error| {
+                            GgmlCpuGraphError::LoadedWeightContextFailed {
+                                reason: format!(
+                                    "could not read tensor '{name}' from {}: {error}",
+                                    path.display()
+                                ),
+                            }
+                        })?;
+                        let addr = unsafe {
+                            host_mmap
+                                .as_ptr()
+                                .add(payload.start)
+                                .cast_mut()
+                                .cast::<c_void>()
+                        };
+                        let status = unsafe {
+                            ffi::ggml_backend_tensor_alloc(
+                                host_buffer.raw().as_ptr(),
+                                raw.as_ptr(),
+                                addr,
+                            )
+                        };
+                        if status != ffi::GGML_STATUS_SUCCESS {
+                            return Err(GgmlCpuGraphError::LoadedWeightContextFailed {
+                                reason: format!(
+                                    "host offload tensor alloc failed for '{name}' with status={status}"
+                                ),
+                            });
+                        }
+                    }
+                    cursor =
+                        unsafe { ffi::ggml_get_next_tensor(context.raw.as_ptr(), raw.as_ptr()) };
+                }
+            }
+            let (host_mmap, host_residency) = match host_mmap_import {
+                Some((mmap, residency)) => (Some(mmap), Some(residency)),
+                None => (None, None),
+            };
+            GgmlWeightMaterialization::DeviceCopiedSplit {
                 lane: crate::models::native_execution_services::current_execution_lane_key(
                     backend_kind,
                 ),
-                _buffer: GgmlBackendBufferGuard::allocate_weights(context.raw, backend)?,
-            },
+                _device_buffer: GgmlBackendBufferGuard::allocate_weights(context.raw, backend)?,
+                _host_buffer: Box::new(host_buffer),
+                _mmap: host_mmap,
+                _pack_weight_residency: host_residency,
+                offload_names: offload_names.into_iter().collect(),
+            }
+        } else {
+            match maybe_allocate_weight_buffer_from_host_ptr(backend, reader)? {
+                Some((buffer, mmap, residency)) => GgmlWeightMaterialization::HostImported {
+                    source_identity: source.strong_file_identity(),
+                    _buffer: buffer,
+                    _mmap: mmap,
+                    _pack_weight_residency: residency,
+                },
+                None => GgmlWeightMaterialization::DeviceCopied {
+                    lane: crate::models::native_execution_services::current_execution_lane_key(
+                        backend_kind,
+                    ),
+                    _buffer: GgmlBackendBufferGuard::allocate_weights(context.raw, backend)?,
+                },
+            }
         };
         let mut tensors = HashMap::new();
+        let host_offload_binding = materialization.host_offload_mmap_binding();
         let mut tensor_raw = unsafe { ffi::ggml_get_first_tensor(context.raw.as_ptr()) };
         while let Some(raw) = NonNull::new(tensor_raw) {
             let name = unsafe { cstr_lossy(ffi::ggml_get_name(raw.as_ptr())) };
             if skip.is_some_and(|spec| spec.contains(name.as_str())) {
+                tensor_raw =
+                    unsafe { ffi::ggml_get_next_tensor(context.raw.as_ptr(), raw.as_ptr()) };
+                continue;
+            }
+            if host_offload_binding.is_some_and(|(_, _, names)| names.contains(name.as_str())) {
+                // Already bound into the mmap-backed host buffer during
+                // materialization; copying again would duplicate 10-17 GB.
+                // The tensor still takes its Rust lookup entry below.
+                tensors.insert(name, GgmlLoadedTensor { raw });
                 tensor_raw =
                     unsafe { ffi::ggml_get_next_tensor(context.raw.as_ptr(), raw.as_ptr()) };
                 continue;
@@ -8027,6 +8387,40 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             ));
         }
 
+        // Compute-scratch arena (see `GgmlSchedulerArena`). The scheduler's
+        // gallocr is shared by every graph of a retaining runtime and only
+        // ever grows, so a graph is bound into it only when this graph's own
+        // measurement is covered by the arena's single admission. The
+        // measurement is the exact per-backend gallocr plan when the
+        // scheduler split could be quoted, and the conservative node-byte
+        // upper bound otherwise; either way a graph it rejects is admitted by
+        // the ordinary path after the family releases the arena (never by
+        // growing it in place).
+        let arena_state = memory_owner.scheduler_arena.clone();
+        let established_arena = match &*arena_state.borrow() {
+            GgmlSchedulerArenaState::Established(arena) => Some(arena.clone()),
+            GgmlSchedulerArenaState::Pending | GgmlSchedulerArenaState::Disabled => None,
+        };
+        let measured_arena_bytes = batches.iter().flat_map(|(_, requests)| requests).try_fold(
+            0_u64,
+            |total, request| {
+                total.checked_add(request.requested_bytes).ok_or_else(|| {
+                    memory_admission_failure(
+                        "scheduler-plan/describe",
+                        "scheduler request byte count overflowed u64",
+                    )
+                })
+            },
+        )?;
+        if let Some(arena) = &established_arena
+            && measured_arena_bytes > arena.measured_bytes
+        {
+            return Err(GgmlCpuGraphError::SchedulerArenaExceeded {
+                measured_bytes: measured_arena_bytes,
+                arena_bytes: arena.measured_bytes,
+            });
+        }
+
         let Some(broker) =
             crate::models::native_execution_services::current_native_execution_memory_broker()
         else {
@@ -8343,6 +8737,42 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                 "scheduler-private/sibling-rebase",
                 source.to_string(),
             ));
+        }
+        // The arena's native buffers are final for this bind. The first
+        // admission records them; every later bind must leave them
+        // untouched. A change means the gallocr reallocated in place, which
+        // happens outside the broker lease: poison the scheduler rather than
+        // keep accounting that no longer matches native memory.
+        // Creation order, not lease-map order: the recorded tuple is compared
+        // elementwise, so both sides must enumerate the same backend sequence.
+        let observed_buffer_bytes: Vec<(usize, usize)> = memory_owner
+            .backend_handles_in_creation_order()
+            .into_iter()
+            .map(|backend| {
+                let size =
+                    unsafe { ffi::ggml_backend_sched_get_buffer_size(scheduler.as_ptr(), backend) };
+                (backend as usize, size)
+            })
+            .collect();
+        let arena_snapshot = arena_state.borrow().clone();
+        match arena_snapshot {
+            GgmlSchedulerArenaState::Established(arena) => {
+                if arena.backend_buffer_bytes != observed_buffer_bytes {
+                    self.poison_scheduler_after_allocation_commit();
+                    return Err(GgmlCpuGraphError::SchedulerArenaGrew {
+                        expected: arena.backend_buffer_bytes,
+                        actual: observed_buffer_bytes,
+                    });
+                }
+            }
+            GgmlSchedulerArenaState::Pending => {
+                *arena_state.borrow_mut() =
+                    GgmlSchedulerArenaState::Established(GgmlSchedulerArena {
+                        measured_bytes: measured_arena_bytes,
+                        backend_buffer_bytes: observed_buffer_bytes,
+                    });
+            }
+            GgmlSchedulerArenaState::Disabled => {}
         }
         memory_owner
             .active_graph_address
@@ -11199,14 +11629,62 @@ struct GgmlBackendSchedulerLifetime {
 
 type GgmlBackendPrivateLeaseOwner = Rc<RefCell<Vec<NativeBackendPrivateMemoryLease>>>;
 
+/// One-time compute-scratch arena for a scheduler-backed runtime.
+///
+/// The scheduler's own gallocr is the arena: once reserved it only ever grows,
+/// and this state records what the single committed admission reserved so
+/// later graphs can be bound into it without another broker admission.
+/// `measured_bytes` is the throwaway-gallocr measurement the admission was
+/// quoted from (exact for a single backend, a node-byte upper bound for a
+/// multi-backend scheduler), and `backend_buffer_bytes` is each participating
+/// backend's gallocr chunk size immediately after that admission, in creation
+/// order.
+///
+/// A later graph is bound into the arena only while its own measurement fits
+/// `measured_bytes`; after every bind the per-backend sizes are re-checked, so
+/// a silent gallocr growth can never leave the broker lease under-counting
+/// native memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GgmlSchedulerArena {
+    measured_bytes: u64,
+    backend_buffer_bytes: Vec<(usize, usize)>,
+}
+
+/// Enablement of the compute-scratch arena on one scheduler.
+///
+/// `Pending` is set by a family before its first admission and becomes
+/// `Established` when that admission commits. `Disabled` (the default) keeps
+/// the historical per-graph behavior: every admission is quoted and reserved
+/// on its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum GgmlSchedulerArenaState {
+    #[default]
+    Disabled,
+    Pending,
+    Established(GgmlSchedulerArena),
+}
+
 /// Shared Rust-side ownership for native allocations retained by a scheduler
 /// or by any backend participating in one scheduler plan. Builders only clone
 /// the Arcs; the scheduler/backend guards remain the actual lifetime owners.
 #[derive(Clone)]
 struct GgmlSchedulerMemoryOwner {
     backend_private_leases: BTreeMap<usize, GgmlBackendPrivateLeaseOwner>,
+    /// Scheduler backend set in creation order (the order the backends were
+    /// pushed into `ggml_backend_sched_new`). The lease map above is keyed by
+    /// pointer address and iterates in pointer order, which is unrelated to
+    /// ggml's buffer-type index assignment: `ggml_gallocr_get_buffer_size`
+    /// reports per-buffer-type sizes and returns 0 for a buffer type shared by
+    /// an earlier index, so attributing those readings to backends requires
+    /// the creation-order list. Every entry is also a key of
+    /// `backend_private_leases`.
+    backend_creation_order: Vec<usize>,
     scheduler_private_leases: Rc<RefCell<Vec<NativeBackendPrivateMemoryLease>>>,
     scheduler_leases: Arc<Mutex<Vec<NativeOwnerAttachedMemoryLease>>>,
+    /// Opt-in compute-scratch arena (see [`GgmlSchedulerArena`]). Shared with
+    /// builders so an admission can record the arena and every later bind can
+    /// check itself against it.
+    scheduler_arena: Rc<RefCell<GgmlSchedulerArenaState>>,
     /// Process-local cgraph address whose tensor bindings currently belong to
     /// this scheduler's single graph allocation. Scheduler use is thread-bound,
     /// so `Rc<Cell<_>>` preserves that ownership contract without pretending
@@ -11216,6 +11694,17 @@ struct GgmlSchedulerMemoryOwner {
 }
 
 impl GgmlSchedulerMemoryOwner {
+    /// Scheduler backend handles in creation order. This is the order
+    /// `ggml_backend_sched_new` was called with, so index `i` maps 1:1 onto
+    /// ggml's buffer-type index and onto the per-index readings of
+    /// `ggml_gallocr_get_buffer_size`.
+    fn backend_handles_in_creation_order(&self) -> Vec<ffi::GgmlBackendRaw> {
+        self.backend_creation_order
+            .iter()
+            .map(|address| *address as ffi::GgmlBackendRaw)
+            .collect()
+    }
+
     fn release_scheduler_leases_after_native_recovery(&self) {
         self.active_graph_address.set(None);
         self.scheduler_leases
@@ -12693,6 +13182,7 @@ impl GgmlBackendSchedulerGuard {
         backends: &mut [ffi::GgmlBackendRaw],
         backend_private_leases: BTreeMap<usize, GgmlBackendPrivateLeaseOwner>,
         graph_size: usize,
+        op_offload: bool,
     ) -> Result<Self, GgmlCpuGraphError> {
         let n_backends =
             c_int::try_from(backends.len()).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
@@ -12705,15 +13195,20 @@ impl GgmlBackendSchedulerGuard {
                 n_backends,
                 graph_size,
                 false,
-                true,
+                op_offload,
             )
         };
         NonNull::new(raw)
             .map(|raw| {
                 let memory_owner = GgmlSchedulerMemoryOwner {
                     backend_private_leases,
+                    backend_creation_order: backends
+                        .iter()
+                        .map(|backend| *backend as usize)
+                        .collect(),
                     scheduler_private_leases: Rc::new(RefCell::new(Vec::new())),
                     scheduler_leases: Arc::new(Mutex::new(Vec::new())),
+                    scheduler_arena: Rc::new(RefCell::new(GgmlSchedulerArenaState::Disabled)),
                     active_graph_address: Rc::new(Cell::new(None)),
                     poisoned: Arc::new(AtomicBool::new(false)),
                 };
@@ -12774,7 +13269,14 @@ fn build_graph_scheduler(
             Rc::clone(&cpu.private_memory_leases),
         );
     }
-    GgmlBackendSchedulerGuard::new(&mut backends, backend_private_leases, graph_size)
+    // GPU hybrids disable ggml's op-offload heuristic: staging CPU-buffered
+    // host weights back onto the accelerator at prefill defeats the split.
+    GgmlBackendSchedulerGuard::new(
+        &mut backends,
+        backend_private_leases,
+        graph_size,
+        !backend_kind.is_gpu_class(),
+    )
 }
 
 impl GgmlBackendSchedulerGuard {
@@ -13172,6 +13674,191 @@ impl GgmlBackendBufferGuard {
                 phases: PhaseSet::ALL,
             },
         )
+    }
+
+    /// Admits and allocates a host-resident (CPU buffer type) WEIGHTS buffer that
+    /// binds exactly `tensors` (in the given order) via `ggml_backend_buft_alloc_buffer_n`.
+    /// This is the host half of the split weight materialization: it moves a named
+    /// subset of a pack's tensors to system RAM while the rest stays device-resident.
+    /// The tensors are bound into the buffer as part of the native allocation, so
+    /// the caller must pass the exact raw tensor pointers to offload.
+    fn allocate_host_offload_buffer(
+        buft: NonNull<c_void>,
+        backend: NonNull<c_void>,
+        tensors: &[NonNull<c_void>],
+    ) -> Result<Self, GgmlCpuGraphError> {
+        if tensors.is_empty() {
+            return Err(GgmlCpuGraphError::LoadedWeightContextFailed {
+                reason: "host offload buffer requested with no tensors".to_string(),
+            });
+        }
+        let alignment = unsafe { ffi::ggml_backend_buft_get_alignment(buft.as_ptr()) };
+        let mut size: usize = 0;
+        for tensor in tensors {
+            let alloc_size =
+                unsafe { openasr_ggml_backend_buft_get_alloc_size(buft.as_ptr(), tensor.as_ptr()) };
+            let padded = (alloc_size.saturating_add(alignment - 1)) / alignment * alignment;
+            size = size
+                .checked_add(padded)
+                .ok_or_else(|| GgmlCpuGraphError::MemoryAdmission {
+                    operation: "host-offload-buffer/describe",
+                    reason: "host offload buffer bytes overflowed".to_string(),
+                })?;
+        }
+        let requested_bytes =
+            u64::try_from(size).map_err(|_| GgmlCpuGraphError::MemoryAdmission {
+                operation: "host-offload-buffer/describe",
+                reason: "host offload buffer bytes exceed u64".to_string(),
+            })?;
+        let mut tensor_array: Vec<ffi::GgmlTensorRaw> =
+            tensors.iter().map(|t| t.as_ptr()).collect();
+        let native_allocate = move || {
+            let raw = unsafe {
+                openasr_ggml_backend_buft_alloc_buffer_n(
+                    buft.as_ptr(),
+                    tensor_array.as_mut_ptr(),
+                    tensor_array.len() as c_int,
+                )
+            };
+            let raw = NonNull::new(raw)
+                .ok_or_else(|| backend_buffer_allocation_failure("pack-host-offload-buffer"))?;
+            unsafe {
+                ffi::ggml_backend_buffer_set_usage(
+                    raw.as_ptr(),
+                    ffi::GGML_BACKEND_BUFFER_USAGE_WEIGHTS,
+                )
+            };
+            Ok(GgmlRawBackendBufferGuard {
+                raw,
+                released: false,
+            })
+        };
+        let request = ffi::GgmlBackendMemoryRequestV1 {
+            kind: ffi::GGML_BACKEND_MEMORY_REQUEST_BUFFER,
+            usage: ffi::GGML_BACKEND_BUFFER_USAGE_WEIGHTS as u32,
+            request_id: 1,
+            backend: backend.as_ptr(),
+            buft: buft.as_ptr(),
+            requested_bytes,
+            ..Default::default()
+        };
+        allocate_native_buffer_with_admission(
+            "pack-host-offload-buffer",
+            backend,
+            request,
+            NativeMemoryClaimSemantics {
+                resource_id: "pack-host-offload-buffer".to_owned(),
+                lifetime: AllocationLifetime::PackShared,
+                phases: PhaseSet::ALL,
+            },
+            true,
+            native_allocate,
+        )
+    }
+
+    /// Host half of a Hybrid split bound from the already-open pack mapping.
+    ///
+    /// Pack-weight residency charges one open mapping to SystemMemory as
+    /// FILE_BACKED (policy peak = mapping size, observed peak = 0). Importing
+    /// those same bytes with `currently_allocated_bytes = requested_bytes`
+    /// therefore adds no anonymous host copy, unlike the ordinary
+    /// `pack-host-offload-buffer` path. Fails closed if residency or the native
+    /// import cannot be proven; the caller may then fall back to a copy.
+    fn import_host_offload_buffer_from_mmap(
+        host_backend: NonNull<c_void>,
+        mmap: std::sync::Arc<Mmap>,
+    ) -> Result<(Self, PackWeightResidencyHandle), GgmlCpuGraphError> {
+        let device = NonNull::new(unsafe { ffi::ggml_backend_get_device(host_backend.as_ptr()) })
+            .ok_or_else(|| GgmlCpuGraphError::MemoryAdmission {
+            operation: "host-offload-import/describe",
+            reason: "CPU fallback backend has no device for buffer-from-host-ptr".to_owned(),
+        })?;
+        let requested_bytes =
+            u64::try_from(mmap.len()).map_err(|_| GgmlCpuGraphError::MemoryAdmission {
+                operation: "host-offload-import/describe",
+                reason: "mapped weight bytes exceed u64".to_owned(),
+            })?;
+        let broker =
+            crate::models::native_execution_services::current_native_execution_memory_broker()
+                .ok_or_else(|| GgmlCpuGraphError::MemoryAdmission {
+                    operation: "host-offload-import/describe",
+                    reason: "process-wide native execution memory broker is not installed"
+                        .to_owned(),
+                })?;
+        let total = crate::host::host_total_memory_bytes()
+            .or_else(crate::host::host_available_memory_bytes)
+            .unwrap_or(requested_bytes)
+            .max(1);
+        let free = crate::host::host_available_memory_bytes()
+            .unwrap_or(total)
+            .min(total);
+        let snapshot = DeviceMemorySnapshot {
+            free_bytes: free,
+            total_bytes: total,
+            confidence: MemoryObservationConfidence::DeviceSnapshot,
+        }
+        .normalized()
+        .map_err(|source| GgmlCpuGraphError::MemoryAdmission {
+            operation: "host-offload-import/residency",
+            reason: source.to_string(),
+        })?;
+        let (residency, _) = broker
+            .acquire_open_pack_weight_residency(
+                MemoryDomainKey::SystemMemory,
+                std::sync::Arc::clone(&mmap),
+                snapshot,
+                crate::models::native_execution_services::current_memory_reservation_cohort_id(),
+            )
+            .map_err(|source| GgmlCpuGraphError::MemoryAdmission {
+                operation: "host-offload-import/residency",
+                reason: source.to_string(),
+            })?;
+        let host_ptr = mmap.as_ptr().cast_mut().cast::<c_void>();
+        let request = ffi::GgmlBackendMemoryRequestV1 {
+            kind: ffi::GGML_BACKEND_MEMORY_REQUEST_HOST_IMPORT,
+            usage: ffi::GGML_BACKEND_BUFFER_USAGE_WEIGHTS as u32,
+            request_id: 1,
+            backend: host_backend.as_ptr(),
+            host_ptr,
+            requested_bytes,
+            currently_allocated_bytes: requested_bytes,
+            ..Default::default()
+        };
+        let semantics = NativeMemoryClaimSemantics {
+            resource_id: "pack-host-offload-import".to_owned(),
+            lifetime: AllocationLifetime::PackShared,
+            phases: PhaseSet::ALL,
+        };
+        let native_allocate = || {
+            let raw = unsafe {
+                ffi::ggml_backend_dev_buffer_from_host_ptr(device.as_ptr(), host_ptr, mmap.len(), 0)
+            };
+            let raw = NonNull::new(raw).ok_or_else(|| {
+                GgmlCpuGraphError::BackendBufferAllocationFailed {
+                    backend: backend_name(host_backend),
+                }
+            })?;
+            unsafe {
+                ffi::ggml_backend_buffer_set_usage(
+                    raw.as_ptr(),
+                    ffi::GGML_BACKEND_BUFFER_USAGE_WEIGHTS,
+                )
+            };
+            Ok(GgmlRawBackendBufferGuard {
+                raw,
+                released: false,
+            })
+        };
+        let buffer = allocate_native_buffer_with_admission(
+            "host-offload-import",
+            host_backend,
+            request,
+            semantics,
+            false,
+            native_allocate,
+        )?;
+        residency.attach_receipt();
+        Ok((buffer, residency))
     }
 
     fn allocate_with_usage(
@@ -13724,14 +14411,16 @@ mod tests {
     use crate::nn::half::f32_to_f16_bits as f32_to_f16_bits_for_test;
 
     use super::{
-        AutoGpuPolicy, GPU_PROBE_NEGATIVE_TTL, GgmlBackendCapabilities, GgmlContextGuard,
-        GgmlCpuBinaryOp, GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphCpuAcceleratorPolicy,
-        GgmlCpuGraphError, GgmlCpuGraphOutputSpec, GgmlCpuGraphOutputValue, GgmlCpuGraphRunner,
-        GgmlCpuGraphThreadingWorkload, GgmlCpuTensor, GgmlGraphLifecycleState, GgmlLstmGateOrder,
-        GgmlMatmulPrecision, GgmlNativeGraphObservationPhase, GgmlPersistentGraphSession,
-        GgmlRopeExtParams, GgmlRunnerExecutionIdentity, GgmlStaticTensor,
-        GgmlWeightMaterialization, GgmlWeightMaterializationKind, GpuProbeCache, GpuProbeOutcome,
-        GpuProbeState, METAL_FLASH_ATTN_EXT_SUPPORTED_HEAD_DIMS,
+        AutoGpuPolicy, GPU_PROBE_NEGATIVE_TTL, GgmlBackendBufferGuard, GgmlBackendCapabilities,
+        GgmlBackendGuard, GgmlContextGuard, GgmlCpuBinaryOp, GgmlCpuGraphBackend,
+        GgmlCpuGraphConfig, GgmlCpuGraphCpuAcceleratorPolicy, GgmlCpuGraphError,
+        GgmlCpuGraphOutputSpec, GgmlCpuGraphOutputValue, GgmlCpuGraphRunner,
+        GgmlCpuGraphThreadingWorkload, GgmlCpuTensor, GgmlGraphLifecycleState,
+        GgmlLoadedWeightContext, GgmlLstmGateOrder, GgmlMatmulPrecision,
+        GgmlNativeGraphObservationPhase, GgmlPersistentGraphSession, GgmlRopeExtParams,
+        GgmlRunnerExecutionIdentity, GgmlStaticTensor, GgmlWeightMaterialization,
+        GgmlWeightMaterializationKind, GpuProbeCache, GpuProbeOutcome, GpuProbeState,
+        LoadedWeightOwnerCache, METAL_FLASH_ATTN_EXT_SUPPORTED_HEAD_DIMS,
         backend_satisfies_execution_placement, flash_attn_ext_head_dim_supported_on_backend,
         ggml_gallocr_commit_evidence, gpu_probe_failed_log_message, gpu_probe_log_message,
         install_test_graph_compute_status_override, install_test_tensor_readback_status_override,
@@ -18534,6 +19223,191 @@ mod tests {
         assert!(loaded.tensor("loaded.weight").is_some());
     }
 
+    #[test]
+    fn host_offload_mmap_import_is_file_backed_and_shares_one_owner() {
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _nes =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        let (_dir, source) = tiny_loaded_weight_pack();
+        let mmap = source.backing_mmap();
+        let cpu = GgmlBackendGuard::cpu().expect("cpu backend");
+        let before = system_memory_committed(&services);
+
+        let (buffer, residency) =
+            GgmlBackendBufferGuard::import_host_offload_buffer_from_mmap(cpu.raw, mmap.clone())
+                .expect("mmap-backed host import");
+        assert_eq!(
+            unsafe { ffi::ggml_backend_buffer_get_size(buffer.raw().as_ptr()) },
+            mmap.len()
+        );
+        let after_first = system_memory_committed(&services);
+        assert!(
+            after_first > before,
+            "the open mapping must be charged once to SystemMemory"
+        );
+
+        let (second_buffer, second_residency) =
+            GgmlBackendBufferGuard::import_host_offload_buffer_from_mmap(cpu.raw, mmap.clone())
+                .expect("second mmap-backed host import");
+        assert_eq!(
+            system_memory_committed(&services),
+            after_first,
+            "the same mapping must not be charged twice"
+        );
+
+        drop(buffer);
+        drop(residency);
+        assert_eq!(
+            system_memory_committed(&services),
+            after_first,
+            "one live owner still holds the charge"
+        );
+        drop(second_buffer);
+        drop(second_residency);
+        assert_eq!(
+            system_memory_committed(&services),
+            before,
+            "last owner drop refunds the mapping charge"
+        );
+    }
+
+    /// The split branch binds the offloaded expert tensor into the host
+    /// buffer and everything else into the device buffer, and both halves
+    /// stay readable through the loaded context. Exercised at the loader
+    /// level with a CPU backend as both halves (no GPU device in tests).
+    #[test]
+    fn host_offload_split_materializes_host_and_device_buffers() {
+        use crate::ggml_runtime::gguf_write::{
+            GgufWriteTensor, GgufWriteTensorType, write_gguf_file_v0,
+        };
+        use std::collections::BTreeMap;
+
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _nes =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pack = dir.path().join("split.gguf");
+        let live: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let expert: [f32; 4] = [7.0, 8.0, 9.0, 10.0];
+        write_gguf_file_v0(
+            &pack,
+            &BTreeMap::new(),
+            &[
+                GgufWriteTensor {
+                    name: "loaded.weight".to_string(),
+                    dims: vec![3, 2],
+                    tensor_type: GgufWriteTensorType::F32,
+                    data: live.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                },
+                GgufWriteTensor {
+                    name: "blk.52.ffn_up_exps.weight".to_string(),
+                    dims: vec![2, 2],
+                    tensor_type: GgufWriteTensorType::F32,
+                    data: expert.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                },
+            ],
+        )
+        .expect("write split fixture");
+        let source = crate::validate_ggml_runtime_source_path(&pack).expect("runtime source");
+        let preflight =
+            crate::ggml_runtime::GgufRuntimeSourcePreflight::from_runtime_source(&source)
+                .expect("preflight");
+        let reader =
+            super::super::build_runtime_tensor_reader_from_preflight(&preflight).expect("reader");
+        let cpu = GgmlBackendGuard::cpu().expect("cpu backend");
+        let spec =
+            super::HostWeightOffloadSpec::new(16, vec!["blk.52.ffn_up_exps.weight".to_owned()]);
+        let loaded = GgmlLoadedWeightContext::from_runtime_source_with_backend_and_reader(
+            &source,
+            &reader,
+            cpu.raw,
+            GgmlCpuGraphBackend::Cpu,
+            false,
+            Some(&spec),
+            Some(cpu.raw),
+            None,
+            None,
+        )
+        .expect("split load");
+        assert_eq!(
+            loaded.inner.materialization.kind(),
+            super::GgmlWeightMaterializationKind::DeviceCopiedSplit
+        );
+        assert!(loaded.resident_device_copy_capability().is_some());
+        for (name, expected) in [
+            ("loaded.weight", &[1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0][..]),
+            ("blk.52.ffn_up_exps.weight", &[7.0f32, 8.0, 9.0, 10.0][..]),
+        ] {
+            let tensor = loaded
+                .tensor(name)
+                .unwrap_or_else(|| panic!("{name} bound"));
+            // `ggml_backend_tensor_get` fails closed on tensors bound into a
+            // `dev_buffer_from_host_ptr` buffer in this ggml fork, so read
+            // the host half straight from `tensor->data` (what compute
+            // kernels read); the device half goes through tensor_get.
+            let values: Vec<f32> = if name.starts_with("blk.") {
+                unsafe {
+                    let data = (*(tensor.raw.as_ptr() as *const ffi::GgmlTensorAllocPrefix)).data
+                        as *const f32;
+                    std::slice::from_raw_parts(data, expected.len()).to_vec()
+                }
+            } else {
+                let mut values = vec![0.0f32; expected.len()];
+                let status = unsafe {
+                    ffi::ggml_backend_tensor_get(
+                        tensor.raw.as_ptr(),
+                        values.as_mut_ptr().cast(),
+                        0,
+                        std::mem::size_of_val(&values),
+                    )
+                };
+                assert_eq!(status, ffi::GGML_STATUS_SUCCESS, "{name} tensor_get");
+                values
+            };
+            assert_eq!(values, expected, "{name} readable through its buffer");
+        }
+        // A different offload fingerprint is a different owner key.
+        let key_a = LoadedWeightOwnerCache::key(
+            &source,
+            super::GgmlWeightMaterializationKind::DeviceCopiedSplit,
+            GgmlCpuGraphBackend::Cpu,
+            spec.fingerprint(),
+            0,
+        );
+        let key_b = LoadedWeightOwnerCache::key(
+            &source,
+            super::GgmlWeightMaterializationKind::DeviceCopiedSplit,
+            GgmlCpuGraphBackend::Cpu,
+            super::HostWeightOffloadSpec::new(24, vec!["blk.52.ffn_up_exps.weight".to_owned()])
+                .fingerprint(),
+            0,
+        );
+        assert_ne!(key_a, key_b);
+    }
+
+    /// A host-offload spec on a lane without a CPU fallback buffer must fail
+    /// closed instead of silently leaving the tensors device-resident.
+    #[test]
+    fn host_offload_without_cpu_fallback_fails_closed() {
+        let (_dir, source) = tiny_loaded_weight_pack();
+        let preflight =
+            crate::ggml_runtime::GgufRuntimeSourcePreflight::from_runtime_source(&source)
+                .expect("preflight");
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).expect("runner");
+        runner.set_host_weight_offload(super::HostWeightOffloadSpec::new(
+            16,
+            vec!["loaded.weight".to_owned()],
+        ));
+        let error = runner
+            .load_gguf_weight_context_from_preflight(&preflight)
+            .err()
+            .expect("no CPU fallback buffer on a plain CPU lane");
+        assert!(matches!(
+            error,
+            GgmlCpuGraphError::LoadedWeightContextFailed { .. }
+        ));
+    }
+
     fn system_memory_committed(
         services: &crate::models::native_execution_services::NativeExecutionServices,
     ) -> u64 {
@@ -19075,7 +19949,90 @@ mod tests {
         assert_eq!(output, vec![5.0, 2.0, 4.0]);
     }
 
+    /// Builds and runs a squared-vector graph of `len` elements. A different
+    /// `len` is a different graph shape sharing the scheduler's arena.
+    ///
+    /// The graph is prepared before compute: that is the scheduler allocation
+    /// path (the encoder's arena probe uses it too), while a bare compute would
+    /// first bind every tensor through a direct backend buffer and leave the
+    /// scheduler nothing to measure.
+    fn compute_squared_graph(runner: &mut GgmlCpuGraphRunner, len: usize) -> Vec<f32> {
+        let mut graph = runner.start_graph();
+        let input = graph
+            .new_tensor_1d_f32(len, "arena_input")
+            .expect("arena input tensor");
+        graph.set_input(input).expect("input flag");
+        let output = graph.mul(input, input).expect("squared graph");
+        graph.set_output(output).expect("output flag");
+        graph
+            .prepare_outputs_for_upload(&[output])
+            .expect("arena graph admission");
+        let values = vec![2.0_f32; len];
+        graph
+            .set_f32_slice(input, &values, "arena_input")
+            .expect("input upload");
+        graph
+            .compute_output_f32(output, len)
+            .expect("arena graph should compute")
+    }
+
     #[test]
+    fn scheduler_arena_spans_shape_changes_without_readmission() {
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let broker = std::sync::Arc::clone(services.memory_broker());
+        let _scope =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        let domain = crate::device::execution_memory::MemoryDomainKey::SystemMemory;
+
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.use_scheduler = true;
+        let mut runner =
+            GgmlCpuGraphRunner::new(config).expect("scheduler cpu graph runner should initialize");
+        runner.enable_scheduler_arena();
+        assert!(!runner.scheduler_arena_established());
+
+        // The first admission establishes the arena.
+        assert_eq!(compute_squared_graph(&mut runner, 64), vec![4.0; 64]);
+        assert!(runner.scheduler_arena_established());
+        let admitted = broker.usage(&domain).committed_bytes;
+
+        // A different shape binds into the same arena: one admission total.
+        assert_eq!(compute_squared_graph(&mut runner, 32), vec![4.0; 32]);
+        assert_eq!(broker.usage(&domain).committed_bytes, admitted);
+    }
+
+    #[test]
+    fn scheduler_arena_rejects_a_graph_larger_than_its_admission() {
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _scope =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.use_scheduler = true;
+        let mut runner =
+            GgmlCpuGraphRunner::new(config).expect("scheduler cpu graph runner should initialize");
+        runner.enable_scheduler_arena();
+        assert_eq!(compute_squared_graph(&mut runner, 16), vec![4.0; 16]);
+        assert!(runner.scheduler_arena_established());
+
+        let mut graph = runner.start_graph();
+        let input = graph
+            .new_tensor_1d_f32(4096, "arena_big_input")
+            .expect("big input tensor");
+        graph.set_input(input).expect("input flag");
+        let output = graph.mul(input, input).expect("squared graph");
+        graph.set_output(output).expect("output flag");
+        let error = graph
+            .prepare_outputs_for_upload(&[output])
+            .expect_err("a graph larger than the arena must fail closed");
+        assert!(matches!(
+            error,
+            GgmlCpuGraphError::SchedulerArenaExceeded { .. }
+        ));
+    }
+
+    #[test]
+
     fn scheduler_graph_with_injected_broker_clears_candidate_pending_state() {
         let services = crate::models::native_execution_services::test_native_execution_services();
         let broker = std::sync::Arc::clone(services.memory_broker());

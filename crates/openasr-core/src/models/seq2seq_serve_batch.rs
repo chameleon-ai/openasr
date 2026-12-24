@@ -2399,6 +2399,7 @@ mod slot_isolation_tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         }
     }
 

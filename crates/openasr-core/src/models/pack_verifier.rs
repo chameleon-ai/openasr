@@ -609,6 +609,11 @@ fn ggml_tensor_payload_size(ggml_type: u32, elements: u64) -> Result<u64, String
             .checked_mul(2)
             .ok_or_else(|| "f16/bf16 tensor size overflow".to_string()),
         2 => block_payload(elements, 32, 18),
+        // IQ4_NL (QK=32, 18-byte blocks) and Q2_0 (QK=64, 18-byte blocks).
+        // Both are used by the published nemotron-transcribe packs; see
+        // third_party/openasr-ggml/src/ggml-common.h static_asserts.
+        20 => block_payload(elements, 32, 18),
+        42 => block_payload(elements, 64, 18),
         8 => block_payload(elements, 32, 34),
         11 => block_payload(elements, 256, 110),
         12 => block_payload(elements, 256, 144),
@@ -657,6 +662,13 @@ mod tests {
         for ty in 44..=143 {
             assert!(ggml_tensor_payload_size(ty, 128).is_err(), "type {ty}");
         }
+    }
+
+    #[test]
+    fn nemotron_quant_types_have_pack_payload_sizes() {
+        // IQ4_NL: QK=32, 18-byte blocks; Q2_0: QK=64, 18-byte blocks.
+        assert_eq!(ggml_tensor_payload_size(20, 128), Ok(72));
+        assert_eq!(ggml_tensor_payload_size(42, 128), Ok(36));
     }
 
     fn scalar_tensor(name: &str) -> GgufWriteTensor {

@@ -565,6 +565,11 @@ pub(crate) struct NemotronTranscribeEncoderRuntime {
     /// different shape must free the old set first or the two would coexist
     /// (and the broker lease would under-count the native growth).
     retained_graph_shape: Option<(WorkingSetKind, usize)>,
+    /// Whether this runtime asked its scheduler for the one-time
+    /// compute-scratch arena (`GgmlCpuGraphRunner::enable_scheduler_arena`).
+    /// A release drops the arena with the scheduler, so this remembers to
+    /// re-arm it for the next admission.
+    arena_requested: bool,
     /// Sortformer's learned silence row (`diar.head.learnable_sil_emb`), read
     /// once from the pack. `compress_cache` fills pruned cache slots with it.
     /// Phase 1: only the deferred diarization-only path reads it.
@@ -572,19 +577,22 @@ pub(crate) struct NemotronTranscribeEncoderRuntime {
 }
 
 impl NemotronTranscribeEncoderRuntime {
-    /// Phase 1: the scheduler compute-scratch arena is not yet ported to
-    /// stock's scheduler memory owner, so the historical per-shape
-    /// admission behavior is always used. Phase 2 reintroduces the arena
-    /// probe at this call site.
+    /// `scratch_arena_t_mel` is the padded mel length of the longest slice
+    /// this runtime is expected to serve; `Some` also turns the
+    /// compute-scratch arena on. `None` keeps the historical per-shape
+    /// admission behavior.
     pub(crate) fn new_from_preflight(
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
+        host_offload: Option<crate::ggml_runtime::HostWeightOffloadSpec>,
+        scratch_arena_t_mel: Option<usize>,
         mtp: super::offload::MtpResidency,
     ) -> Result<Self, NemotronTranscribeEncoderError> {
         let graph_config = encoder_graph_config(backend);
         let mut runner = GgmlCpuGraphRunner::new(graph_config).map_err(ggml_err("runner_init"))?;
-        // Phase 1: no Hybrid host-weight split on stock; only the
-        // dead-weight skip applies.
+        if let Some(spec) = host_offload {
+            runner.set_host_weight_offload(spec);
+        }
         let skipped = super::offload::skipped_weight_names(&preflight.tensor_index, mtp);
         if !skipped.is_empty() {
             runner.set_loaded_weight_skip(crate::ggml_runtime::LoadedWeightSkipSpec::new(skipped));
@@ -611,12 +619,37 @@ impl NemotronTranscribeEncoderRuntime {
                     name: format!("diar.head.learnable_sil_emb ({error})"),
                 })?
         };
-        Ok(Self {
+        let mut runtime = Self {
             runner,
             loaded,
             retained_graph_shape: None,
+            arena_requested: scratch_arena_t_mel.is_some(),
             silence_embedding,
-        })
+        };
+        if let Some(t_mel) = scratch_arena_t_mel {
+            runtime.runner.enable_scheduler_arena();
+            runtime.reserve_scratch_arena(t_mel)?;
+        }
+        Ok(runtime)
+    }
+
+    /// Admits the encoder's compute-scratch arena once, at the longest slice
+    /// this runtime is expected to serve.
+    ///
+    /// The executor passes the padded length of the slice that builds this
+    /// runtime; every slice the orchestrator produces is capped at the
+    /// resolver's slice length, so this probe is an upper bound for every
+    /// later encode. One admission at build time replaces one admission per
+    /// shape change, and the arena's footprint is fixed and known instead of
+    /// a per-shape gallocr high-water. The probe only prepares (reserves and
+    /// binds) its graph -- it uploads nothing and computes nothing -- and the
+    /// bindings are detached when it is dropped while the gallocr buffers
+    /// stay with the scheduler.
+    fn reserve_scratch_arena(
+        &mut self,
+        t_mel: usize,
+    ) -> Result<(), NemotronTranscribeEncoderError> {
+        self.encode_graph(&[], &[], t_mel, true).map(|_| ())
     }
 
     fn build_rope_transformer_graph<'a>(
@@ -785,14 +818,38 @@ impl NemotronTranscribeEncoderRuntime {
         asr_mel: &[f32],
         t_mel: usize,
     ) -> Result<NemotronTranscribeEncoderOutput, NemotronTranscribeEncoderError> {
-        // Phase 1: no scheduler arena on stock, so there is no
-        // arena-exceeded retry; the per-shape admission path handles any
-        // shape directly.
-        self.encode_graph(mel, asr_mel, t_mel, false)?.ok_or(
-            NemotronTranscribeEncoderError::Shape {
+        match self.encode_graph(mel, asr_mel, t_mel, false) {
+            Err(NemotronTranscribeEncoderError::Ggml {
+                source:
+                    GgmlCpuGraphError::SchedulerArenaExceeded {
+                        measured_bytes,
+                        arena_bytes,
+                    },
+                ..
+            }) => {
+                // This graph is larger than anything the arena was admitted
+                // for (the probe is the resolver's slice cap, so this means
+                // the cap was exceeded or the arena was sized for a shorter
+                // slice). Free the arena -- the pre-arena behavior -- and
+                // re-admit once at the new shape instead of letting the
+                // gallocr grow a retained buffer outside the broker lease.
+                crate::stage_timing::log_detail_event(
+                    "nemotron_transcribe",
+                    format_args!(
+                        "stage=encoder_arena event=exceeded measured={measured_bytes} arena={arena_bytes} action=release_and_readmit"
+                    ),
+                );
+                self.release_transient_compute_memory()?;
+                self.encode_graph(mel, asr_mel, t_mel, false)?.ok_or(
+                    NemotronTranscribeEncoderError::Shape {
+                        reason: "encode produced no output".to_owned(),
+                    },
+                )
+            }
+            other => other?.ok_or(NemotronTranscribeEncoderError::Shape {
                 reason: "encode produced no output".to_owned(),
-            },
-        )
+            }),
+        }
     }
 
     /// One streaming-speaker window: raw log-mel rows for the window plus the
@@ -837,11 +894,10 @@ impl NemotronTranscribeEncoderRuntime {
         let rows = previous_rows + t_out;
         let positions_values = rope_positions(rows);
         let weights = build_encoder_weights(&self.loaded)?;
-        // Phase 1: no scheduler arena on stock, so the per-shape
-        // admission path always applies.
         let shape = (WorkingSetKind::Speaker, t_padded + previous_rows * sub);
-        if working_set_disposition(self.retained_graph_shape, shape)
-            == WorkingSetDisposition::ReleaseThenAdmit
+        if !self.runner.scheduler_arena_established()
+            && working_set_disposition(self.retained_graph_shape, shape)
+                == WorkingSetDisposition::ReleaseThenAdmit
         {
             self.release_transient_compute_memory()?;
         }
@@ -971,10 +1027,12 @@ impl NemotronTranscribeEncoderRuntime {
         let positions_values = rope_positions(t_out);
 
         // Free a retained set that was sized for another shape before the new
-        // graph is admitted (see `WorkingSetDisposition`). Phase 1 has no
-        // scheduler arena, so this per-shape release always applies.
-        if working_set_disposition(self.retained_graph_shape, (WorkingSetKind::Fused, t_padded))
-            == WorkingSetDisposition::ReleaseThenAdmit
+        // graph is admitted (see `WorkingSetDisposition`). With the arena
+        // established the set is never released: every graph that fits binds
+        // into the one admission, and one that does not is retried by `encode`.
+        if !self.runner.scheduler_arena_established()
+            && working_set_disposition(self.retained_graph_shape, (WorkingSetKind::Fused, t_padded))
+                == WorkingSetDisposition::ReleaseThenAdmit
         {
             self.release_transient_compute_memory()?;
         }
@@ -1136,6 +1194,11 @@ impl NemotronTranscribeEncoderRuntime {
         self.runner
             .release_transient_scheduler_working_set()
             .map_err(ggml_err("release_transient_scheduler_working_set"))?;
+        if self.arena_requested {
+            // The arena lived on the released scheduler; re-arm it so the next
+            // admission establishes a new one for the current shape.
+            self.runner.enable_scheduler_arena();
+        }
         Ok(())
     }
 }

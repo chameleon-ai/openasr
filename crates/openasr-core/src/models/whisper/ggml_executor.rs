@@ -6592,6 +6592,7 @@ fn run_whisper_decode_loop(
                 // Salvaging the prefix is not the same as completing the
                 // decode; the trace tag above says so and so must the result.
                 stop_reason: Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
+                guard_trip_ngram_len: None,
             }
         }
         Err(error) => {

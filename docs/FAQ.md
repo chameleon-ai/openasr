@@ -27,8 +27,8 @@ streaming and word-timestamp support, and the per-model cards under
 [`model-registry/models/`](../model-registry/models/) for quant tiers.
 
 Nemotron 3.5 Transcribe (40 languages; Mamba-2/Transformer/MoE decoder) is
-staged as Phase 1 on this branch: CPU and FullDevice only, no catalog entry
-yet, and not qualified. See
+staged on this branch (Phase 2: CPU, Metal FullDevice, and Cuda/Hip/Vulkan
+Hybrid host-weight split): no catalog entry yet, and not qualified. See
 [docs/model-audits/nemotron-transcribe.md](model-audits/nemotron-transcribe.md)
 for its scope and deferred capabilities.
 

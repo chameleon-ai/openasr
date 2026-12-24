@@ -617,6 +617,10 @@ unsafe extern "C" {
     ) -> GgmlBackendSchedRaw;
     pub(crate) fn ggml_backend_sched_free_status(sched: GgmlBackendSchedRaw) -> c_int;
     pub(crate) fn ggml_backend_sched_reset(sched: GgmlBackendSchedRaw);
+    pub(crate) fn ggml_backend_sched_get_buffer_size(
+        sched: GgmlBackendSchedRaw,
+        backend: GgmlBackendRaw,
+    ) -> usize;
     pub(crate) fn ggml_backend_sched_get_tensor_backend(
         sched: GgmlBackendSchedRaw,
         node: GgmlTensorRaw,

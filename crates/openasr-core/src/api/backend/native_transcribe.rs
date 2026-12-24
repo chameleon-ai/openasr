@@ -2936,10 +2936,14 @@ fn run_native_transcription_impl(
     // switch its decode path to collect cross-attention (which can perturb the
     // transcript), so it is left alone here and its cues fall back to
     // proportional splitting when a segment exceeds the caps.
+    // Translation is exempt: the CTC head aligns source speech, not
+    // translated text, and families that reject translate+timestamps
+    // (nemotron-transcribe) must not see a forced timestamp request.
     let force_word_timestamps_for_segmentation = matches!(
         selected_family.word_timestamps,
         crate::arch::OpenAsrWordTimestampStrategy::DecodeInvariant
-    ) && !request.word_timestamps;
+    ) && !request.word_timestamps
+        && request.task != Some(crate::api::backend::TranscriptionTask::Translate);
     let external_speakers = speaker_plan == SpeakerPlan::External;
     request_options.word_timestamps =
         request.word_timestamps || external_speakers || force_word_timestamps_for_segmentation;

@@ -1741,8 +1741,8 @@
           "providers": [
             {
               "provider": "cuda",
-              "full_device": true,
-              "hybrid": false,
+              "full_device": false,
+              "hybrid": true,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
                 "capability_evidence_revision": 2
@@ -1750,8 +1750,8 @@
             },
             {
               "provider": "hip",
-              "full_device": true,
-              "hybrid": false,
+              "full_device": false,
+              "hybrid": true,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
                 "capability_evidence_revision": 2
@@ -1768,8 +1768,8 @@
             },
             {
               "provider": "vulkan",
-              "full_device": true,
-              "hybrid": false,
+              "full_device": false,
+              "hybrid": true,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
                 "capability_evidence_revision": 2

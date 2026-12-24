@@ -374,9 +374,9 @@ pub(crate) const GRANITE_SPEECH_EXECUTOR_COMPONENT_ID: &str = "granite-speech.gg
 // stays on a hand-written dedicated executor (ArchitectureGraph). The published
 // packs are prebuilt externally and merged from a decoder GGUF and the shared
 // F16 sidecar (see tooling/publish-model/scripts/nemotron_transcribe_gguf_to_oasr.py).
-// Phase 1: CPU + FullDevice only, MTP speculative decoding disabled and no
-// Hybrid host-weight split; the runtime contract and the offline decode path
-// are implemented and unit-tested.
+// The Hybrid MoE-to-RAM split makes a 16 GiB card viable for the larger
+// quants; MTP speculative decoding stays disabled by default. The runtime
+// contract and the offline decode path are implemented and unit-tested.
 pub(crate) const NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID: &str = "nemotron-transcribe-hybrid-moe";
 pub(crate) const NEMOTRON_TRANSCRIBE_GGML_ADAPTER_ID: &str =
     "ggml-family-nemotron-transcribe-runtime-v1";
@@ -390,6 +390,28 @@ pub(crate) const NEMOTRON_TRANSCRIBE_RUNTIME_TENSOR_CONTRACT_ID: &str =
     "nemotron-transcribe.runtime-tensors.v1";
 pub(crate) const NEMOTRON_TRANSCRIBE_EXECUTOR_COMPONENT_ID: &str =
     "nemotron-transcribe.ggml-executor.v0";
+
+// Metal keeps the all-device placement. Hardware evidence exists on HIP and
+// CUDA; the Vulkan route is qualified separately from the HIP one because its
+// per-buffer allocation limit and driver memory accounting differ.
+const NEMOTRON_TRANSCRIBE_EXECUTION_CAPABILITIES: ExecutionCapabilities =
+    ExecutionCapabilities::new(true)
+        .with_provider(
+            ExecutionProvider::Metal,
+            AcceleratedPlacementCapabilities::FULL_DEVICE,
+        )
+        .with_provider(
+            ExecutionProvider::Cuda,
+            AcceleratedPlacementCapabilities::HYBRID,
+        )
+        .with_provider(
+            ExecutionProvider::Hip,
+            AcceleratedPlacementCapabilities::HYBRID,
+        )
+        .with_provider(
+            ExecutionProvider::Vulkan,
+            AcceleratedPlacementCapabilities::HYBRID,
+        );
 
 /// Default chunk length long-form slicing aims for: how long a slice we
 /// *want*, as a transcription-quality choice.
@@ -3450,12 +3472,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                     crate::models::nemotron_transcribe::NemotronTranscribeGgmlExecutor,
                 >,
             execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
-            // Phase 1: CPU + FullDevice on every accelerated provider. The
-            // Hybrid MoE-to-RAM split (Phase 2) is what makes a 16 GiB card
-            // viable for the larger quants; until it lands, FullDevice
-            // admission on a card smaller than the pack must fail closed and
-            // the candidate walk falls back to CPU.
-            execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
+            execution_capabilities: NEMOTRON_TRANSCRIBE_EXECUTION_CAPABILITIES,
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
             // The SALM decoder translates by instruction ("Translate the audio into
             // English."); OpenASR exposes the English target with automatic source
@@ -3644,9 +3661,18 @@ mod tests {
                 ExecutionProvider::Hip,
                 ExecutionProvider::Vulkan,
             ] {
-                let hybrid_only = descriptor.identity.model_architecture
+                let nemotron_hybrid = descriptor.identity.model_architecture
+                    == NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID
+                    && matches!(
+                        provider,
+                        ExecutionProvider::Hip
+                            | ExecutionProvider::Cuda
+                            | ExecutionProvider::Vulkan
+                    );
+                let hybrid_only = (descriptor.identity.model_architecture
                     == MOONSHINE_GGML_ARCHITECTURE_ID
-                    && provider == ExecutionProvider::Vulkan;
+                    && provider == ExecutionProvider::Vulkan)
+                    || nemotron_hybrid;
                 let qualified_fallback = descriptor.identity.model_architecture
                     == DOLPHIN_GGML_ARCHITECTURE_ID
                     && provider == ExecutionProvider::Vulkan;

@@ -8,10 +8,9 @@
 //! memory and the pack's tensor sizes - never a fixed knob, never an
 //! environment variable.
 //!
-//! Phase 1 (stock): the Hybrid split itself is not yet ported to stock's
-//! load path, so `compute_host_residency` forces `MtpResidency::Disabled`
-//! and no offload is applied. The solver below is dormant but unit-tested;
-//! Phase 2 wires it to a stock `HostWeightOffloadSpec`.
+//! The split itself is applied by the stock load path through
+//! `HostWeightOffloadSpec`; `executor.rs` only keeps the plan on a
+//! scheduler-backed Hybrid lane and drops it (fail closed) elsewhere.
 //!
 //! Tiering follows the reference implementation's "least important first"
 //! ordering:
@@ -30,7 +29,8 @@
 
 use crate::device::execution_route::ExecutionProvider;
 use crate::ggml_runtime::{
-    GgmlBackendKind, GgmlCpuGraphBackend, GgufTensorIndex, ggml_available_devices,
+    GgmlBackendKind, GgmlCpuGraphBackend, GgufTensorIndex, HostWeightOffloadSpec,
+    ggml_available_devices,
 };
 
 /// Fraction of the device's reported total memory the admission policy lets
@@ -127,8 +127,6 @@ impl MtpResidency {
         }
     }
 
-    // Phase 2: consumed by the Hybrid offload spec builder again.
-    #[allow(dead_code)]
     fn offload_order(self) -> &'static [usize] {
         match self {
             Self::Resident => &MOE_BLOCK_OFFLOAD_ORDER_MTP_RESIDENT,
@@ -327,6 +325,33 @@ fn mtp_dense_bytes(tensor_index: &GgufTensorIndex) -> u64 {
                 && !tensor.name.ends_with("ffn_down_exps.weight")
         })
         .fold(0u64, |sum, tensor| sum.saturating_add(tensor.size_bytes))
+}
+
+/// Build the offload spec for an explicit set of blocks. The loader's in-order
+/// walk binds exactly these layers, so a resident MTP drafter can be excluded
+/// by construction instead of by budget arithmetic.
+fn spec_for_blocks(
+    blocks: &[usize],
+    tensor_index: &GgufTensorIndex,
+) -> Option<HostWeightOffloadSpec> {
+    if blocks.is_empty() {
+        return None;
+    }
+    let layer_bytes = |block: usize| layer_bytes_of(tensor_index, block);
+    let mut candidates = Vec::with_capacity(blocks.len() * 2);
+    let mut budget_bytes = 0u64;
+    for block in blocks {
+        let Some(bytes) = layer_bytes(*block) else {
+            continue;
+        };
+        budget_bytes = budget_bytes.saturating_add(bytes);
+        candidates.push(format!("blk.{block}.ffn_up_exps.weight"));
+        candidates.push(format!("blk.{block}.ffn_down_exps.weight"));
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    Some(HostWeightOffloadSpec::new(budget_bytes, candidates))
 }
 
 /// Device footprint of the encoder graph for a slice of `seconds`, using the
@@ -607,24 +632,41 @@ fn resolve_discrete_plan(
     })
 }
 
-/// Host residency for one prepared runtime: the MTP drafter tier only.
-///
-/// Phase 1 (stock): no Hybrid host-weight split exists on stock's load
-/// path, so every runtime loads the whole pack device-resident (CPU or
-/// FullDevice) and the tier is forced to `MtpResidency::Disabled`. The
-/// VRAM solver above (`resolve_discrete_residency` and friends) is kept
-/// dormant -- pure and unit-tested -- for the Phase 2 Hybrid port, which
-/// reintroduces the offload spec here.
+/// Computes the host residency for one prepared runtime: the offload spec (if
+/// any expert tensors must leave the device) and the MTP drafter tier. On a
+/// discrete GPU the plan is resolved once and shared with the longform slice
+/// policy.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HostResidencySpec {
+    pub offload: Option<HostWeightOffloadSpec>,
     pub mtp: MtpResidency,
 }
 
 pub(crate) fn compute_host_residency(
-    _backend: GgmlCpuGraphBackend,
-    _tensor_index: &GgufTensorIndex,
+    backend: GgmlCpuGraphBackend,
+    tensor_index: &GgufTensorIndex,
 ) -> HostResidencySpec {
-    HostResidencySpec::default()
+    match resolve_discrete_residency(backend, tensor_index) {
+        Some(plan) => HostResidencySpec {
+            offload: spec_for_budget_with_mtp(plan.offload_budget_bytes, tensor_index, plan.mtp),
+            mtp: plan.mtp,
+        },
+        None => HostResidencySpec::default(),
+    }
+}
+
+/// Build the spec matching a resolved plan. Uses the plan's MTP tier so the
+/// loader's in-order walk binds exactly the resident/dense/expert set the
+/// planner priced.
+fn spec_for_budget_with_mtp(
+    budget: u64,
+    tensor_index: &GgufTensorIndex,
+    mtp: MtpResidency,
+) -> Option<HostWeightOffloadSpec> {
+    let blocks = plan_offload_layers(budget, mtp.offload_order(), &|block| {
+        layer_bytes_of(tensor_index, block)
+    });
+    spec_for_blocks(&blocks, tensor_index)
 }
 
 #[cfg(test)]
@@ -969,6 +1011,70 @@ mod tests {
             (block == 52).then_some(IQ4_NL_LAYER_BYTES)
         });
         assert_eq!(chosen, vec![52]);
+    }
+
+    fn spec_index() -> crate::GgufTensorIndex {
+        let mut index =
+            crate::GgufTensorIndex::empty_for_test(std::path::PathBuf::from("probe.gguf"));
+        let tensor = |name: &str, bytes: u64| crate::GgufTensorMetadata {
+            name: name.to_owned(),
+            dims: vec![bytes, 1],
+            ggml_type: 0,
+            type_name: "f32".to_owned(),
+            size_bytes: bytes,
+            offset_bytes: 0,
+        };
+        // Block 52 (MTP drafter): 100 + 50 B per expert pair; block 1: 200 + 60 B.
+        index.push_for_test(tensor("blk.52.ffn_up_exps.weight", 100));
+        index.push_for_test(tensor("blk.52.ffn_down_exps.weight", 50));
+        index.push_for_test(tensor("blk.1.ffn_up_exps.weight", 200));
+        index.push_for_test(tensor("blk.1.ffn_down_exps.weight", 60));
+        index
+    }
+
+    fn resolve_all(
+        spec: &crate::ggml_runtime::HostWeightOffloadSpec,
+        index: &crate::GgufTensorIndex,
+    ) -> Vec<String> {
+        spec.resolve(&|name| index.get(name).map(|metadata| metadata.size_bytes))
+    }
+
+    #[test]
+    fn spec_for_blocks_names_expert_pairs_in_order() {
+        let index = spec_index();
+        let spec = spec_for_blocks(&[52, 1], &index).expect("resolvable blocks");
+        // The budget is the exact freed sum (410 B), so `resolve` walks the
+        // full candidate list and stops once the budget is covered.
+        assert_eq!(
+            resolve_all(&spec, &index),
+            vec![
+                "blk.52.ffn_up_exps.weight",
+                "blk.52.ffn_down_exps.weight",
+                "blk.1.ffn_up_exps.weight",
+                "blk.1.ffn_down_exps.weight",
+            ]
+        );
+        assert!(spec_for_blocks(&[], &index).is_none());
+        assert!(spec_for_blocks(&[99], &index).is_none());
+    }
+
+    #[test]
+    fn spec_for_budget_with_mtp_offloads_drafter_first_only_when_disabled() {
+        let index = spec_index();
+        // A budget covering one layer: Disabled takes the drafter first,
+        // Resident takes the first trunk layer instead.
+        let disabled =
+            spec_for_budget_with_mtp(150, &index, MtpResidency::Disabled).expect("disabled spec");
+        assert_eq!(
+            resolve_all(&disabled, &index),
+            vec!["blk.52.ffn_up_exps.weight", "blk.52.ffn_down_exps.weight",]
+        );
+        let resident =
+            spec_for_budget_with_mtp(260, &index, MtpResidency::Resident).expect("resident spec");
+        assert_eq!(
+            resolve_all(&resident, &index),
+            vec!["blk.1.ffn_up_exps.weight", "blk.1.ffn_down_exps.weight",]
+        );
     }
 
     /// Phase-1 plan table: the MTP tier at 10/12/16/112 GiB. The strict

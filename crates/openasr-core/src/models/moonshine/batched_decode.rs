@@ -627,6 +627,7 @@ pub(super) fn moonshine_serve_batch_decode_config(
                 reason: format!("moonshine phrase-bias tokenization failed: {error}"),
             }
         })?,
+        repeat_guard_relaxation: None,
     })
 }
 
@@ -952,6 +953,7 @@ mod tests {
             suppress_first_step_token_ids: Vec::new(),
             suppress_token_ids: Vec::new(),
             phrase_biases: Vec::new(),
+            repeat_guard_relaxation: None,
         };
         let runtime_preflight = read_runtime_source_preflight(runtime_path);
         let runtime_source = runtime_preflight.runtime_source.clone();
@@ -1153,6 +1155,7 @@ mod tests {
                 // deterministic N*steps token workload to time.
                 suppress_token_ids: vec![metadata.eos_token_id],
                 phrase_biases: Vec::new(),
+                repeat_guard_relaxation: None,
             };
             let runtime_preflight = read_runtime_source_preflight(&runtime_path);
             let runtime_source = runtime_preflight.runtime_source.clone();

@@ -936,12 +936,14 @@ impl NemotronTranscribeDecoderRuntime {
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         max_positions: usize,
         backend: GgmlCpuGraphBackend,
+        host_offload: Option<crate::ggml_runtime::HostWeightOffloadSpec>,
         mtp: super::offload::MtpResidency,
     ) -> Result<Self, NemotronTranscribeDecoderError> {
         let graph_config = decoder_graph_config(backend);
         let mut runner = GgmlCpuGraphRunner::new(graph_config).map_err(ggml_err("runner_init"))?;
-        // Phase 1: no Hybrid host-weight split on stock; every tensor loads
-        // device-resident (or CPU) and only the dead-weight skip applies.
+        if let Some(spec) = host_offload {
+            runner.set_host_weight_offload(spec);
+        }
         let load_mtp = mtp.loads_dense();
         let skipped = super::offload::skipped_weight_names(&preflight.tensor_index, mtp);
         if !skipped.is_empty() {

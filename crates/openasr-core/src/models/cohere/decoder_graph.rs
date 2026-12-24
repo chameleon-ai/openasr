@@ -235,6 +235,7 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
             generated_probabilities,
             // Salvaging the prefix is not the same as completing the decode.
             stop_reason: Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
+            guard_trip_ngram_len: None,
         },
         Err(error) => {
             return Err(CohereDecoderGraphError::InvalidInput {

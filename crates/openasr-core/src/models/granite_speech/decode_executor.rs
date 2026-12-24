@@ -520,6 +520,7 @@ mod tests {
             suppress_first_step_token_ids: vec![],
             suppress_token_ids: vec![],
             phrase_biases: vec![],
+            repeat_guard_relaxation: None,
         };
 
         let mut executor = GraniteSpeechDecodeStepExecutor::new(
@@ -667,6 +668,7 @@ mod tests {
             suppress_first_step_token_ids: vec![],
             suppress_token_ids: vec![],
             phrase_biases: vec![],
+            repeat_guard_relaxation: None,
         };
 
         let mut executor = GraniteSpeechAudioDecodeStepExecutor::new(

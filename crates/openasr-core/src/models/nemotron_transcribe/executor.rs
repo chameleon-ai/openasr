@@ -1040,6 +1040,7 @@ impl NemotronTranscribePreparedRuntime {
         preflight: &GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
         decoder_span: usize,
+        scratch_arena_t_mel: usize,
         residency: &super::offload::HostResidencySpec,
     ) -> Result<Self, NemotronTranscribeGgmlExecutorError> {
         let metadata = &preflight.metadata;
@@ -1065,17 +1066,32 @@ impl NemotronTranscribePreparedRuntime {
                 reason: error.to_string(),
             },
         )?;
-        // Phase 1: no Hybrid host-weight split on stock, so the residency
-        // is the MTP tier only (forced Disabled) and every runner loads the
-        // whole pack. The encoder/decoder/CTC runners coalesce onto one
-        // pack-wide weight owner through the same skip spec.
+        // Only the scheduler-backed Hybrid placement can split weight
+        // residency (its CPU fallback hosts the offloaded tensors). Hand the
+        // same spec to every runner: encoder, decoder, and CTC head coalesce
+        // onto one pack-wide weight owner, so three distinct specs would
+        // alias or double the residency.
+        let host_offload = residency.offload.clone();
         let mtp = residency.mtp;
-        let encoder =
-            NemotronTranscribeEncoderRuntime::new_from_preflight(preflight, backend, mtp)?;
+        // The scratch arena is only useful while the encoder keeps its
+        // scheduler working set across slices; with retention off the
+        // per-slice release would drop it again immediately. The CPU lane
+        // keeps its historical allocation behavior untouched.
+        let scratch_arena_t_mel =
+            (backend.is_gpu_class() && nemotron_retain_encode_scratch() && scratch_arena_t_mel > 0)
+                .then_some(scratch_arena_t_mel);
+        let encoder = NemotronTranscribeEncoderRuntime::new_from_preflight(
+            preflight,
+            backend,
+            host_offload.clone(),
+            scratch_arena_t_mel,
+            mtp,
+        )?;
         let decoder = NemotronTranscribeDecoderRuntime::new_from_preflight(
             preflight,
             decoder_span,
             backend,
+            host_offload.clone(),
             mtp,
         )?;
         // The CTC head and its aligner tokenizer ship in every pack. Fail
@@ -1096,7 +1112,7 @@ impl NemotronTranscribePreparedRuntime {
                 reason: error.to_string(),
             }
         })?;
-        let ctc_head = CtcHeadRuntime::new_from_preflight(preflight, backend, mtp)?;
+        let ctc_head = CtcHeadRuntime::new_from_preflight(preflight, backend, host_offload, mtp)?;
         Ok(Self {
             tokenizer,
             embed_table,
@@ -1621,6 +1637,7 @@ impl NemotronTranscribeGgmlExecutor {
         preflight: &GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
         required_span: usize,
+        scratch_arena_t_mel: usize,
         residency: super::offload::HostResidencySpec,
     ) -> Result<NemotronTranscribeUnifiedRuntimeActor, NemotronTranscribeGgmlExecutorError> {
         let stable_span = stable_kv_span(required_span);
@@ -1633,12 +1650,24 @@ impl NemotronTranscribeGgmlExecutor {
         let quote_preflight = preflight.clone();
         self.unified_runtimes.checkout_or_try_build_with(
             key,
-            move || Ok((0, (quote_preflight, stable_span, backend, residency))),
-            move |(preflight, decoder_span, backend, residency)| {
+            move || {
+                Ok((
+                    0,
+                    (
+                        quote_preflight,
+                        stable_span,
+                        backend,
+                        scratch_arena_t_mel,
+                        residency,
+                    ),
+                ))
+            },
+            move |(preflight, decoder_span, backend, scratch_arena_t_mel, residency)| {
                 NemotronTranscribePreparedRuntime::build(
                     &preflight,
                     backend,
                     decoder_span,
+                    scratch_arena_t_mel,
                     &residency,
                 )
                 .map(|prepared| {
@@ -1724,9 +1753,23 @@ impl NemotronTranscribeGgmlExecutor {
         // --- resident unified runtime (lane-keyed, reused across requests) ---
         // The same residency plan feeds the loader, the KV topology and the
         // runtime cache key, so the MTP bit can never disagree between them.
-        // Phase 1 forces `MtpResidency::Disabled` (no Hybrid split).
-        let residency = super::offload::compute_host_residency(backend, &preflight.tensor_index);
-        let actor = self.checkout_unified_runtime(preflight, backend, required_span, residency)?;
+        // The MTP tier is a device-memory decision on any GPU lane; the host
+        // offload split only applies to the scheduler-backed Hybrid placement.
+        let residency = if backend.is_gpu_class() {
+            let mut residency =
+                super::offload::compute_host_residency(backend, &preflight.tensor_index);
+            if !matches!(
+                crate::models::native_execution_services::current_execution_placement(),
+                Some(crate::device::execution_policy::ExecutionPlacement::Hybrid)
+            ) {
+                residency.offload = None;
+            }
+            residency
+        } else {
+            super::offload::HostResidencySpec::default()
+        };
+        let actor =
+            self.checkout_unified_runtime(preflight, backend, required_span, t_padded, residency)?;
         let control = Arc::clone(&request.execution_context.control);
         let decode_work_progress = request
             .execution_context
@@ -2121,6 +2164,7 @@ impl NemotronTranscribeGgmlExecutor {
                                 text,
                                 stop_reason:
                                     crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
+                                guard_trip_ngram_len: None,
                             })
                         }
                         Err(error) => Err(NemotronTranscribeGgmlExecutorError::DecodeFailed {

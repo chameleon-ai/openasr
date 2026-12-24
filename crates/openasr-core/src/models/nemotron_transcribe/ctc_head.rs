@@ -161,12 +161,14 @@ impl CtcHeadRuntime {
     pub(crate) fn new_from_preflight(
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
+        host_offload: Option<crate::ggml_runtime::HostWeightOffloadSpec>,
         mtp: super::offload::MtpResidency,
     ) -> Result<Self, CtcHeadError> {
         let mut runner =
             GgmlCpuGraphRunner::new(graph_config(backend)).map_err(ggml_err("runner_init"))?;
-        // Phase 1: no Hybrid host-weight split on stock; only the
-        // dead-weight skip applies.
+        if let Some(spec) = host_offload {
+            runner.set_host_weight_offload(spec);
+        }
         let skipped = super::offload::skipped_weight_names(&preflight.tensor_index, mtp);
         if !skipped.is_empty() {
             runner.set_loaded_weight_skip(crate::ggml_runtime::LoadedWeightSkipSpec::new(skipped));
