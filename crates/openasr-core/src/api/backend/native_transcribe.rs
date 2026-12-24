@@ -9262,12 +9262,14 @@ mod tests {
             );
             match descriptor.longform_max_safe_chunk_seconds() {
                 Some(max_safe_chunk_seconds) => {
-                    let expected_ceiling = if descriptor.identity.model_architecture
-                        == crate::arch::COHERE_V2_GGML_ARCHITECTURE_ID
-                    {
-                        35.0
-                    } else {
-                        DEFAULT_ENCODER_SAFE_CHUNK_SECONDS
+                    let expected_ceiling = match descriptor.identity.model_architecture {
+                        // The model-level hard ceiling is the one-hour
+                        // invocation span; the operative window is the static
+                        // 30 s slice shape in Phase 1, which narrows it further
+                        // but never widens it.
+                        crate::arch::NEMOTRON_TRANSCRIBE_GGML_ARCHITECTURE_ID => 3600.0,
+                        crate::arch::COHERE_V2_GGML_ARCHITECTURE_ID => 35.0,
+                        _ => DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
                     };
                     assert_eq!(
                         max_safe_chunk_seconds, expected_ceiling,

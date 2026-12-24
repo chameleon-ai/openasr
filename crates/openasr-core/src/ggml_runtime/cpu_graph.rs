@@ -2082,6 +2082,12 @@ pub struct GgmlCpuGraphRunner {
     _scheduler_accel_backends: Vec<GgmlBackendGuard>,
     _scheduler_cpu_fallback: Option<GgmlBackendGuard>,
     scheduler: Option<GgmlBackendSchedulerGuard>,
+    /// Family-declared pack tensors that must never be bound into a loaded
+    /// weight context (dead weights the family consumes through another
+    /// path). Participates in the owner-cache key so a cached full load
+    /// cannot alias a skipped one. Set via `set_loaded_weight_skip` before
+    /// the first `load_gguf_weight_context*` on this runner.
+    weight_skip: Option<LoadedWeightSkipSpec>,
     /// Grow-to-fit backend buffer reused across `start_graph()` calls for the
     /// CPU, no-scheduler per-token decode path (see `GgmlCpuStepBufferPool`).
     /// Session-scoped: callers that cache this runner across decode sessions
@@ -2627,6 +2633,39 @@ impl GgmlStaticTensorArenaUsage {
     }
 }
 
+/// Family-declared set of pack tensors that must not be bound into the
+/// loaded weight context. The tensor stays in the `.oasr` index (and its
+/// bytes are still readable through the mapping); only the ggml binding
+/// and the Rust lookup entry are omitted in this port. The context
+/// metadata still reserves the tensor, so a skipped tensor costs no
+/// upload or graph lookup but its buffer slot is not reclaimed -- the
+/// allocation-excluding split lands with the Hybrid offload work. Any
+/// future graph lookup of a skipped name fails closed instead of
+/// silently reading dead memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct LoadedWeightSkipSpec {
+    names: Vec<String>,
+}
+
+impl LoadedWeightSkipSpec {
+    pub(crate) fn new(mut names: Vec<String>) -> Self {
+        names.sort();
+        names.dedup();
+        Self { names }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.names.iter().any(|candidate| candidate == name)
+    }
+
+    fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.names.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
 #[allow(dead_code)]
 enum GgmlWeightMaterialization {
     HostImported {
@@ -2792,6 +2831,9 @@ struct LoadedWeightOwnerKey {
     mapping_identity: usize,
     kind: GgmlWeightMaterializationKind,
     lane: crate::models::native_execution_services::ExecutionLaneKey,
+    /// Fingerprint of the family's skipped-tensor set (0 when none). A load
+    /// that bound the dead weights is a different physical owner.
+    skip_fingerprint: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2834,6 +2876,7 @@ impl LoadedWeightOwnerCache {
         source: &GgmlRuntimeSource,
         kind: GgmlWeightMaterializationKind,
         backend_kind: GgmlCpuGraphBackend,
+        skip_fingerprint: u64,
     ) -> LoadedWeightOwnerKey {
         let lane =
             crate::models::native_execution_services::current_execution_lane_key(backend_kind);
@@ -2855,6 +2898,7 @@ impl LoadedWeightOwnerCache {
             },
             kind,
             lane,
+            skip_fingerprint,
         }
     }
 
@@ -3399,6 +3443,7 @@ impl GgmlCpuGraphRunner {
             _scheduler_accel_backends: scheduler_accel_backends,
             _scheduler_cpu_fallback: scheduler_cpu_fallback,
             scheduler,
+            weight_skip: None,
             cpu_step_buffer_pool: GgmlCpuStepBufferPool::new(),
             last_transient_graph_generation: None,
             last_persistent_graph_generation: None,
@@ -3479,6 +3524,15 @@ impl GgmlCpuGraphRunner {
         self.scheduler.is_some()
     }
 
+    /// Declare pack tensors that are never consumed by a graph for this
+    /// family. They are omitted from the loaded weight context and its
+    /// lookup table. Must be called before the first
+    /// `load_gguf_weight_context*` on this runner; the skip set participates
+    /// in the owner-cache key.
+    pub(crate) fn set_loaded_weight_skip(&mut self, spec: LoadedWeightSkipSpec) {
+        self.weight_skip = Some(spec);
+    }
+
     pub(crate) fn loaded_weight_binding_identity(
         &self,
         loaded: &GgmlLoadedWeightContext,
@@ -3543,6 +3597,7 @@ impl GgmlCpuGraphRunner {
             self.backend.raw,
             self.backend_kind,
             self.backend_kind.is_gpu_class() && self.scheduler.is_none(),
+            None,
             Some(prefix),
         )
     }
@@ -3559,9 +3614,23 @@ impl GgmlCpuGraphRunner {
         } else {
             GgmlWeightMaterializationKind::DeviceCopied
         };
+        // The skip set is part of owner identity: a cached full load must
+        // never alias a load that omitted dead weights (and vice versa).
+        // Only this path consults the owner cache; the prefix/transient
+        // subset path below bypasses it and takes no skip, so the
+        // fingerprint is only ever built here.
+        let skip_fingerprint = self
+            .weight_skip
+            .as_ref()
+            .map_or(0, LoadedWeightSkipSpec::fingerprint);
         let owners = crate::models::native_execution_services::current_loaded_weight_owners();
         if let Some(owners) = owners.as_ref() {
-            let key = LoadedWeightOwnerCache::key(source, preferred_kind, self.backend_kind);
+            let key = LoadedWeightOwnerCache::key(
+                source,
+                preferred_kind,
+                self.backend_kind,
+                skip_fingerprint,
+            );
             if let Some(inner) = owners.lookup(&key) {
                 if require_direct_backend_matmul_support {
                     validate_direct_backend_matmul_weight_support(
@@ -3583,6 +3652,7 @@ impl GgmlCpuGraphRunner {
             self.backend.raw,
             self.backend_kind,
             require_direct_backend_matmul_support,
+            self.weight_skip.as_ref(),
             None,
         )?;
         if let Some(owners) = owners {
@@ -3590,6 +3660,7 @@ impl GgmlCpuGraphRunner {
                 source,
                 loaded.inner.materialization.kind(),
                 self.backend_kind,
+                skip_fingerprint,
             );
             owners.publish(key, &loaded.inner);
         }
@@ -4121,14 +4192,27 @@ impl GgmlLoadedWeightContext {
         backend: NonNull<c_void>,
         backend_kind: GgmlCpuGraphBackend,
         require_direct_backend_matmul_support: bool,
+        skip: Option<&LoadedWeightSkipSpec>,
         prefix: Option<&str>,
     ) -> Result<Self, GgmlCpuGraphError> {
         let path = source.path();
         let mmap = source.backing_mmap();
+        // Skipped tensors are omitted from the binding loop below; the
+        // metadata reservation follows the same count so the context is
+        // sized for exactly the tensors the load will bind.
+        let skipped = skip.map_or(0, |spec| {
+            reader
+                .tensor_index()
+                .tensors()
+                .iter()
+                .filter(|tensor| spec.contains(&tensor.name))
+                .count()
+        });
         let context_bytes = reader
             .tensor_index()
             .tensors()
             .len()
+            .saturating_sub(skipped)
             .checked_mul(unsafe { ffi::ggml_tensor_overhead() })
             .ok_or_else(|| GgmlCpuGraphError::MemoryAdmission {
                 operation: "ggml-loaded-weight-context",
@@ -4195,6 +4279,11 @@ impl GgmlLoadedWeightContext {
         let mut tensor_raw = unsafe { ffi::ggml_get_first_tensor(context.raw.as_ptr()) };
         while let Some(raw) = NonNull::new(tensor_raw) {
             let name = unsafe { cstr_lossy(ffi::ggml_get_name(raw.as_ptr())) };
+            if skip.is_some_and(|spec| spec.contains(name.as_str())) {
+                tensor_raw =
+                    unsafe { ffi::ggml_get_next_tensor(context.raw.as_ptr(), raw.as_ptr()) };
+                continue;
+            }
             let payload = reader.host_tensor_bytes_by_name(&name).map_err(|error| {
                 GgmlCpuGraphError::LoadedWeightContextFailed {
                     reason: format!(
@@ -4872,6 +4961,39 @@ impl GgmlStaticTensorArena {
             tensor_name,
             false,
         )
+    }
+
+    /// Read a static arena tensor back into `out`. Used to snapshot the Mamba
+    /// recurrent state before a speculative verify batch so a rejected draft
+    /// can restore it (the SSM/conv state is not reversible).
+    pub(crate) fn get_f32_slice(
+        &self,
+        tensor: GgmlStaticTensor,
+        out: &mut [f32],
+        _tensor_name: &'static str,
+    ) -> Result<(), GgmlCpuGraphError> {
+        let expected_nbytes =
+            out.len()
+                .checked_mul(F32_WIDTH_BYTES)
+                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
+                    reason: "tensor byte width overflow",
+                })?;
+        let actual_nbytes = unsafe { ffi::ggml_nbytes(tensor.raw.as_ptr()) };
+        if actual_nbytes != expected_nbytes {
+            return Err(GgmlCpuGraphError::OutputByteSizeMismatch {
+                expected: expected_nbytes,
+                actual: actual_nbytes,
+            });
+        }
+        let status = unsafe {
+            read_tensor_bytes(
+                tensor.raw.as_ptr(),
+                out.as_mut_ptr().cast::<c_void>(),
+                0,
+                expected_nbytes,
+            )
+        };
+        map_compute_status(status)
     }
 
     pub(crate) fn set_f32_slice(
@@ -5570,6 +5692,119 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         rhs: GgmlCpuTensor<'a>,
     ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
         self.mul_mat_impl(lhs, rhs, false)
+    }
+
+    /// Mamba-2 associative scan (ggml's `ssm_scan`). `state` is the recurrent
+    /// state, `x`/`dt`/`a`/`b`/`c` the per-step inputs, `ids` selects the
+    /// state slot per sequence, and `k` is the number of state snapshots to
+    /// append after the concatenated output.
+    pub(crate) fn ssm_scan(
+        &self,
+        state: GgmlCpuTensor<'a>,
+        x: GgmlCpuTensor<'a>,
+        dt: GgmlCpuTensor<'a>,
+        a: GgmlCpuTensor<'a>,
+        b: GgmlCpuTensor<'a>,
+        c: GgmlCpuTensor<'a>,
+        ids: GgmlCpuTensor<'a>,
+        k: usize,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("ggml_ssm_scan")?;
+        self.ensure_tensor_type(state, ffi::GGML_TYPE_F32, "ggml_ssm_scan state")?;
+        self.ensure_tensor_type(x, ffi::GGML_TYPE_F32, "ggml_ssm_scan x")?;
+        self.ensure_tensor_type(dt, ffi::GGML_TYPE_F32, "ggml_ssm_scan dt")?;
+        self.ensure_tensor_type(a, ffi::GGML_TYPE_F32, "ggml_ssm_scan A")?;
+        self.ensure_tensor_type(b, ffi::GGML_TYPE_F32, "ggml_ssm_scan B")?;
+        self.ensure_tensor_type(c, ffi::GGML_TYPE_F32, "ggml_ssm_scan C")?;
+        self.ensure_tensor_type(ids, ffi::GGML_TYPE_I32, "ggml_ssm_scan ids")?;
+        self.ensure_tensor_contiguous(state, "ggml_ssm_scan state")?;
+        self.ensure_tensor_contiguous(dt, "ggml_ssm_scan dt")?;
+        self.ensure_tensor_contiguous(a, "ggml_ssm_scan A")?;
+        let k_i64 = i64::try_from(k).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
+            reason: "ggml_ssm_scan K exceeds i64",
+        })?;
+        let raw = unsafe {
+            ffi::ggml_ssm_scan(
+                self.context.as_ptr(),
+                state.raw.as_ptr(),
+                x.raw.as_ptr(),
+                dt.raw.as_ptr(),
+                a.raw.as_ptr(),
+                b.raw.as_ptr(),
+                c.raw.as_ptr(),
+                ids.raw.as_ptr(),
+                k_i64,
+            )
+        };
+        self.new_tensor_checked(raw, "ggml_ssm_scan")
+    }
+
+    /// Per-row expert selection matmul. `experts` is `[n_embd, n_ff, n_expert]`
+    /// (one expert matrix per trailing plane), `input` is
+    /// `[n_embd, n_expert_used, n_tokens]`, `ids` is `[n_expert_used, n_tokens]`
+    /// i32. Result is `[n_ff, n_expert_used, n_tokens]`.
+    pub(crate) fn mul_mat_id(
+        &self,
+        experts: GgmlCpuTensor<'a>,
+        input: GgmlCpuTensor<'a>,
+        ids: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("ggml_mul_mat_id")?;
+        self.ensure_tensor_type_in(
+            experts,
+            &[
+                ffi::GGML_TYPE_F16,
+                ffi::GGML_TYPE_F32,
+                ffi::GGML_TYPE_Q4_0,
+                ffi::GGML_TYPE_Q8_0,
+                ffi::GGML_TYPE_Q2_0,
+                ffi::GGML_TYPE_IQ4_NL,
+                ffi::GGML_TYPE_Q3_K,
+                ffi::GGML_TYPE_Q4_K,
+                ffi::GGML_TYPE_Q5_K,
+                ffi::GGML_TYPE_Q6_K,
+            ],
+            "ggml_mul_mat_id experts",
+        )?;
+        self.ensure_tensor_type_in(
+            input,
+            &[ffi::GGML_TYPE_F16, ffi::GGML_TYPE_F32],
+            "ggml_mul_mat_id input",
+        )?;
+        self.ensure_tensor_type(ids, ffi::GGML_TYPE_I32, "ggml_mul_mat_id ids")?;
+        self.ensure_tensor_contiguous(ids, "ggml_mul_mat_id ids")?;
+        let raw = unsafe {
+            ffi::ggml_mul_mat_id(
+                self.context.as_ptr(),
+                experts.raw.as_ptr(),
+                input.raw.as_ptr(),
+                ids.raw.as_ptr(),
+            )
+        };
+        self.new_tensor_checked(raw, "ggml_mul_mat_id")
+    }
+
+    /// Descending top-k over the first axis: returns the k largest indices per
+    /// row as an i32 tensor shaped like the input's ne1..ne3 axes.
+    pub(crate) fn argsort_top_k(
+        &self,
+        input: GgmlCpuTensor<'a>,
+        k: usize,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("ggml_argsort_top_k")?;
+        self.ensure_tensor_type(input, ffi::GGML_TYPE_F32, "ggml_argsort_top_k input")?;
+        let shape = self.tensor_shape_4d(input)?;
+        if k == 0 || k > shape[0] {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "ggml_argsort_top_k requires 0 < k <= input.ne0",
+            });
+        }
+        let k_i32 = i32::try_from(k).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
+            reason: "ggml_argsort_top_k k exceeds i32",
+        })?;
+        let raw =
+            unsafe { ffi::ggml_argsort_top_k(self.context.as_ptr(), input.raw.as_ptr(), k_i32) };
+        self.new_tensor_checked(raw, "ggml_argsort_top_k")
     }
 
     /// Multiply contiguous F32 values by the masked probabilities of one token.
@@ -6476,6 +6711,79 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_silu")
     }
 
+    /// `x > 0 ? 1 : 0` elementwise (ggml's `step`).
+    pub(crate) fn step(
+        &self,
+        input: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("ggml_step")?;
+        self.ensure_tensor_type(input, ffi::GGML_TYPE_F32, "ggml_step input")?;
+        let raw = unsafe { ffi::ggml_step(self.context.as_ptr(), input.raw.as_ptr()) };
+        self.new_tensor_checked(raw, "ggml_step")
+    }
+
+    /// `min(max(x, lo), hi)` elementwise (ggml's `clamp`).
+    pub(crate) fn clamp(
+        &self,
+        input: GgmlCpuTensor<'a>,
+        min: f32,
+        max: f32,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("ggml_clamp")?;
+        self.ensure_tensor_type(input, ffi::GGML_TYPE_F32, "ggml_clamp input")?;
+        if !min.is_finite() || !max.is_finite() || min > max {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "ggml_clamp requires finite min <= max",
+            });
+        }
+        let raw = unsafe { ffi::ggml_clamp(self.context.as_ptr(), input.raw.as_ptr(), min, max) };
+        self.new_tensor_checked(raw, "ggml_clamp")
+    }
+
+    /// `silu(a) * b` elementwise with the gate on the left (ggml's
+    /// `swiglu_split`; the Mamba z-gate).
+    pub(crate) fn swiglu_split(
+        &self,
+        a: GgmlCpuTensor<'a>,
+        b: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("ggml_swiglu_split")?;
+        self.ensure_tensor_type(a, ffi::GGML_TYPE_F32, "ggml_swiglu_split a")?;
+        self.ensure_tensor_type(b, ffi::GGML_TYPE_F32, "ggml_swiglu_split b")?;
+        self.ensure_tensor_contiguous(a, "ggml_swiglu_split a")?;
+        self.ensure_tensor_contiguous(b, "ggml_swiglu_split b")?;
+        let a_shape = self.tensor_shape_4d(a)?;
+        let b_shape = self.tensor_shape_4d(b)?;
+        if a_shape != b_shape {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "ggml_swiglu_split requires a and b to have the same shape",
+            });
+        }
+        let raw = unsafe {
+            ffi::ggml_swiglu_split(self.context.as_ptr(), a.raw.as_ptr(), b.raw.as_ptr())
+        };
+        self.new_tensor_checked(raw, "ggml_swiglu_split")
+    }
+
+    /// `x * s + b` elementwise (ggml's `scale_bias`).
+    pub(crate) fn scale_bias(
+        &self,
+        input: GgmlCpuTensor<'a>,
+        scale: f32,
+        bias: f32,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("ggml_scale_bias")?;
+        self.ensure_tensor_type(input, ffi::GGML_TYPE_F32, "ggml_scale_bias input")?;
+        if !scale.is_finite() || !bias.is_finite() {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "ggml_scale_bias scale and bias must be finite",
+            });
+        }
+        let raw =
+            unsafe { ffi::ggml_scale_bias(self.context.as_ptr(), input.raw.as_ptr(), scale, bias) };
+        self.new_tensor_checked(raw, "ggml_scale_bias")
+    }
+
     #[allow(dead_code)]
     pub(crate) fn cast(
         &self,
@@ -6507,6 +6815,20 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         input: GgmlCpuTensor<'a>,
     ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
         self.cast(input, ffi::GGML_TYPE_F16)
+    }
+
+    /// Cast a weight to F32 when it is not already F32. The nemotron
+    /// MTP router is the one BF16 weight this family binds; `mul_mat`
+    /// has no BF16 kernel, so it is converted in-graph (a no-op for
+    /// every F32 trunk router).
+    pub(crate) fn cast_to_f32(
+        &self,
+        input: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        if self.tensor_type(input) == ffi::GGML_TYPE_F32 {
+            return Ok(input);
+        }
+        self.cast(input, ffi::GGML_TYPE_F32)
     }
 
     pub(crate) fn cont(
@@ -9874,6 +10196,11 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
 
     fn tensor_type(&self, tensor: GgmlCpuTensor<'a>) -> i32 {
         self.tensor_layout_prefix(tensor).type_
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tensor_dtype(&self, tensor: GgmlCpuTensor<'a>) -> i32 {
+        self.tensor_type(tensor)
     }
 
     fn tensor_shape_4d(
@@ -18155,6 +18482,56 @@ mod tests {
         assert!(full.shares_storage_with(&again));
         drop((full, again, subset));
         assert_eq!(system_memory_committed(&services), before);
+    }
+
+    #[test]
+    fn skipped_dead_weights_are_absent_from_the_loaded_context() {
+        use crate::ggml_runtime::gguf_write::{
+            GgufWriteTensor, GgufWriteTensorType, write_gguf_file_v0,
+        };
+        use std::collections::BTreeMap;
+
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _nes =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        let _force = super::force_copied_weight_binding();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pack = dir.path().join("skipped_owner.gguf");
+        let live: [f32; 6] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let dead: [f32; 4] = [7.0, 8.0, 9.0, 10.0];
+        write_gguf_file_v0(
+            &pack,
+            &BTreeMap::new(),
+            &[
+                GgufWriteTensor {
+                    name: "loaded.weight".to_string(),
+                    dims: vec![3, 2],
+                    tensor_type: GgufWriteTensorType::F32,
+                    data: live.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                },
+                GgufWriteTensor {
+                    name: "dead.weight".to_string(),
+                    dims: vec![2, 2],
+                    tensor_type: GgufWriteTensorType::F32,
+                    data: dead.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                },
+            ],
+        )
+        .expect("write tiny gguf");
+        let source = crate::validate_ggml_runtime_source_path(&pack).expect("runtime source");
+        let preflight =
+            crate::ggml_runtime::GgufRuntimeSourcePreflight::from_runtime_source(&source)
+                .expect("preflight");
+
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).expect("runner");
+        runner.set_loaded_weight_skip(super::LoadedWeightSkipSpec::new(vec![
+            "dead.weight".to_owned(),
+        ]));
+        let loaded = runner
+            .load_gguf_weight_context_from_preflight(&preflight)
+            .expect("load with skipped weight");
+        assert!(loaded.tensor("dead.weight").is_none());
+        assert!(loaded.tensor("loaded.weight").is_some());
     }
 
     fn system_memory_committed(

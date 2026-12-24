@@ -34,6 +34,13 @@ for the code map and [Roadmap](ROADMAP.md) for development priorities.
   offline). Published-pack availability is not a blanket streaming-quality
   guarantee: qualification remains specific to the pack, device, language,
   and workload tested.
+- Nemotron 3.5 Transcribe is staged as Phase 1 only (see
+  [docs/model-audits/nemotron-transcribe.md](model-audits/nemotron-transcribe.md)):
+  CPU and FullDevice execution with no Hybrid host-weight split, so FullDevice
+  admission fails closed on cards smaller than the pack; MTP speculative
+  decoding is disabled; longform slicing is a static 30-second window; and the
+  diarization-only whole-recording speaker pass is not yet ported. It has no
+  catalog entry and no qualification evidence on this branch.
 - Universal Voice ID is currently a local **file-transcription** feature. MOSS
   supplies its own speaker turns; all other ASR families use FireRed Stream-VAD,
   a speaker segmenter, a speaker embedder, automatic clustering, and

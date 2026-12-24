@@ -531,6 +531,10 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
             "MossTdUnifiedRuntimePool",
         ),
         (
+            "models/nemotron_transcribe/executor.rs",
+            "NemotronTranscribeUnifiedRuntimePool",
+        ),
+        (
             "models/nemotron_streaming/executor.rs",
             "NemotronStreamingRuntimePool",
         ),
@@ -715,7 +719,7 @@ fn resident_footprint_inventory_is_complete() {
     let descriptors = registry.descriptors();
     assert_eq!(
         descriptors.len(),
-        18,
+        19,
         "the live ASR inventory must have one resident footprint row per architecture"
     );
 
