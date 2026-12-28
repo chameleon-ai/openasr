@@ -107,6 +107,15 @@ pub(crate) fn moonshine_decoder_graph_config_with_placement(
     placement: Option<ExecutionPlacement>,
 ) -> GgmlCpuGraphConfig {
     let mut config = moonshine_runtime_graph_config_with_scheduler_default(backend, None);
+    // Linux has no secondary CPU scheduler participants. Keep building fresh
+    // graphs but let the direct runner reuse its grow-to-fit step buffer.
+    #[cfg(target_os = "linux")]
+    if backend == GgmlCpuGraphBackend::Cpu
+        && config.backend == GgmlCpuGraphBackend::Cpu
+        && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
+    {
+        config.use_scheduler = false;
+    }
     let keep_full_device_decoder = placement == Some(ExecutionPlacement::FullDevice);
     if config.backend.is_gpu_class()
         && !keep_full_device_decoder
@@ -158,6 +167,30 @@ mod tests {
             )],
             run,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_cpu_decoder_defaults_to_direct_unless_scheduler_requested() {
+        for (setting, expected) in [(None, false), (Some("1"), true), (Some("0"), false)] {
+            crate::test_process_env::with_test_process_env(
+                [(
+                    GgmlCpuGraphConfig::USE_SCHEDULER_ENV,
+                    setting.map(std::ffi::OsString::from),
+                )],
+                || {
+                    let cpu = GgmlCpuGraphBackend::Cpu;
+                    assert_eq!(
+                        moonshine_decoder_graph_config(cpu, None).use_scheduler,
+                        expected
+                    );
+                    assert_eq!(
+                        moonshine_encoder_graph_config(cpu).use_scheduler,
+                        setting != Some("0")
+                    );
+                },
+            );
+        }
     }
 
     #[test]
@@ -268,28 +301,21 @@ mod tests {
     }
 
     #[test]
-    fn captured_graph_config_and_identity_survive_late_request_overrides() {
-        let captured = {
-            let _request_threads = install_request_inference_threads_override(Some(2));
-            moonshine_decoder_graph_config(GgmlCpuGraphBackend::Cpu, None)
-        };
-        let captured_identity = moonshine_graph_config_identity(captured);
-
-        let _late_request_threads = install_request_inference_threads_override(Some(8));
+    fn request_budgets_share_the_same_decoder_config_and_identity() {
         crate::test_process_env::with_test_process_env(
-            [(
-                GgmlCpuGraphConfig::THREADS_ENV,
-                Some(std::ffi::OsString::from("8")),
-            )],
+            [(GgmlCpuGraphConfig::THREADS_ENV, Some("8".into()))],
             || {
-                let late_config = moonshine_decoder_graph_config(GgmlCpuGraphBackend::Cpu, None);
-                assert_eq!(captured.n_threads, Some(2));
-                assert_eq!(moonshine_graph_config_identity(captured), captured_identity);
-                assert_eq!(late_config.n_threads, Some(8));
-                assert_ne!(
-                    moonshine_graph_config_identity(late_config),
-                    captured_identity
-                );
+                let baseline = moonshine_decoder_graph_config(GgmlCpuGraphBackend::Cpu, None);
+                assert_eq!(baseline.n_threads, Some(8));
+                for budget in [Some(2), Some(3), None] {
+                    let _request_threads = install_request_inference_threads_override(budget);
+                    let config = moonshine_decoder_graph_config(GgmlCpuGraphBackend::Cpu, None);
+                    assert_eq!(config, baseline);
+                    assert_eq!(
+                        moonshine_graph_config_identity(config),
+                        moonshine_graph_config_identity(baseline)
+                    );
+                }
             },
         );
     }

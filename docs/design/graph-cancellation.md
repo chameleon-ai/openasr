@@ -52,6 +52,14 @@ compute and passes its pointer only to the synchronous FFI call. The shared
 layer retains no callback or job data after return. This makes cached backends
 safe across sequential jobs and keeps parallel worker threads isolated.
 
+Native realtime sessions publish their attachment's cancel flag for each
+candidate compute call. Pinned runtime actors inherit it for that operation,
+not for their lifetime. `session.cancel` acknowledges the request without
+waiting for the active graph; the worker then unwinds at a cancellation
+checkpoint and destroys the session before reporting retirement. Control-only
+cleanup does not arm the callback. Server shutdown retains the existing shared
+five-second retirement budget; it does not make a device wait interruptible.
+
 The scheduler polls before graph allocation, before and after every
 scheduler-controlled input transfer/wait boundary, before each split compute,
 and inside each backend compute. Its reported mode is `SEGMENTED` if any
@@ -73,6 +81,24 @@ owners include poison in their reuse-match decision. The Qwen whole-decoder
 abstraction also propagates failures from temporary prefill graphs that borrow
 its resident KV arena, and its qwen/firered-llm/moss-td cache handoff discards a
 poisoned graph while retaining uploaded weights and the backend handle.
+
+Qwen3-ASR 0.6B single-job offline CPU decode without adapters seeds a
+resident KV arena in chunks of up to 32 tokens. FunASR Nano FP16 and Q8_0
+use the same arena but preserve the single-prompt prefill of its host path: inserting a
+quantization boundary within the prompt can change subsequent attention.
+Each new prompt clears the reused slot, including masked rows. For Q8 KV the CPU graph reads back only
+new projections and repacks them with the host reference quantizer before
+the next graph. This avoids changing the rounding of previously written
+history. A failed append invalidates the session. Both paths use the graph
+abort callback and check cancellation before each prefill graph. Streaming, serve-batch and adapter requests
+do not opt into this resident CPU graph. The Linux x86-64 FP16 host-cache
+path still uses up to 32 tokens with validated native GQA and split Q/K/V.
+
+Before CPU session checkout, a cancellable wait limits admitted threads across
+models using the pool and bounds active sessions per pack independently of
+the decoder key. The request thread budget takes precedence over environment
+and workload defaults and is an upper bound. A permit outlives the actor
+checkout; failures release it only after the actor has stopped using its state.
 
 Whisper cross-cache population and Cohere/Moonshine cross-cache population use
 request setup graphs: a failure exits before decode, and the next request

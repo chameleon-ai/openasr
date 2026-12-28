@@ -272,6 +272,10 @@ pub(crate) struct LanguageTaskCliOptions {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum SkillTopic {
+    /// Read-only local transcript search and citation guide.
+    Memory,
+    /// Synthetic memory query example and its daily transcript.
+    MemoryExample,
     /// File, batch, alignment, capture, and model management examples.
     Workflows,
     /// Batch scheduling, device calibration and Windows GPU installation.
@@ -282,6 +286,8 @@ pub(crate) enum SkillTopic {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Record, transcribe and query an explicit local audio archive.
+    Archive(crate::archive_cli::Options),
     /// Print the agent guide bundled with this executable.
     Skill {
         #[arg(value_enum)]
@@ -1455,6 +1461,20 @@ pub(crate) enum ImportCommand {
         #[arg(long, value_enum, default_value_t = ImportWav2Vec2Quantization::Q4_K)]
         quantization: ImportWav2Vec2Quantization,
     },
+    /// Import one local facebook/s2t-small-librispeech-asr HF-style source directory (config.json, preprocessor_config.json, vocab.json, model.safetensors) into one runtime pack file (`.oasr`).
+    #[command(name = "s2t")]
+    S2t {
+        /// Source directory containing config.json, preprocessor_config.json, vocab.json, and model.safetensors.
+        source_root: PathBuf,
+        /// Output path for one runtime pack file (`.oasr`).
+        output_root: PathBuf,
+        /// Model id written to pack metadata (openasr.model.id).
+        #[arg(long)]
+        package_id: String,
+        /// Runtime tensor quantization for GGUF-backed `.oasr` output (conv kernels and position tables stay f16/f32).
+        #[arg(long, value_enum, default_value_t = ImportS2tQuantization::Fp16)]
+        quantization: ImportS2tQuantization,
+    },
     /// Import one local UsefulSensors Moonshine HF-style source directory into one runtime pack file (`.oasr`).
     #[command(name = "moonshine")]
     Moonshine {
@@ -1694,6 +1714,14 @@ pub(crate) enum ImportWav2Vec2Quantization {
     Fp16,
     Q8_0,
     Q4_K,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[allow(non_camel_case_types)]
+pub(crate) enum ImportS2tQuantization {
+    Fp16,
+    #[value(name = "q8_0", alias = "q8-0")]
+    Q8_0,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

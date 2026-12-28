@@ -40,18 +40,38 @@ pub(crate) fn request_inference_threads_override() -> Option<usize> {
     REQUEST_INFERENCE_THREADS.with(Cell::get)
 }
 
+// Graph configs describe the reusable runner's baseline. Request budgets are
+// applied at compute time, never baked into a stage default or cache key.
 pub(crate) fn has_explicit_thread_override() -> bool {
     std::env::var_os(GgmlCpuGraphConfig::THREADS_ENV).is_some()
-        || request_inference_threads_override().is_some()
 }
 
-pub(crate) fn apply_request_inference_threads_override(
-    mut config: GgmlCpuGraphConfig,
-) -> GgmlCpuGraphConfig {
-    if let Some(inference_threads) = request_inference_threads_override() {
-        config.n_threads = Some(inference_threads);
-    }
-    config
+pub(crate) fn linux_x86_openmp() -> bool {
+    cfg!(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_arch = "x86_64",
+        feature = "openmp"
+    )) && matches!(option_env!("OPENASR_GGML_OPENMP"), None | Some("1"))
+}
+
+/// libgomp counts parked workers from other owner threads when deciding
+/// whether to shorten barrier spins. Sequential CPU stages can instead
+/// resize a single team without changing either stage's compute budget.
+/// Keep the owner choice stable across requests with different thread caps.
+pub(crate) fn prefer_shared_cpu_owner(
+    backend: GgmlCpuGraphBackend,
+    encoder: GgmlCpuGraphConfig,
+    decoder: GgmlCpuGraphConfig,
+    reuse: crate::ggml_runtime::GgmlDecodeReuseMode,
+) -> bool {
+    linux_x86_openmp()
+        && backend == GgmlCpuGraphBackend::Cpu
+        && encoder.backend == backend
+        && decoder.backend == backend
+        && reuse == crate::ggml_runtime::GgmlDecodeReuseMode::FreshGraph
+        && !has_explicit_thread_override()
+        && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
 }
 
 /// Make the policy candidate's placement an executable request contract.
@@ -109,7 +129,6 @@ pub(crate) fn configure_model_runtime_graph_config(
     metal_overrides: ModelMetalRuntimeOverrides,
 ) -> GgmlCpuGraphConfig {
     let mut config = configure_model_graph_config(base, has_explicit_scheduler_override);
-    config = apply_request_inference_threads_override(config);
     if matches!(config.backend, GgmlCpuGraphBackend::Metal) {
         if !has_explicit_scheduler_override
             && let Some(default_use_scheduler) = metal_overrides.default_use_scheduler_when_unset
@@ -140,6 +159,34 @@ pub(crate) fn configure_model_runtime_graph_config_from_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_owner_requires_two_cpu_stages_and_preserves_request_budgets() {
+        use crate::ggml_runtime::GgmlDecodeReuseMode::{FreshGraph, ReusableGraph};
+        use GgmlCpuGraphBackend::{Cpu, Gpu};
+        let cpu = GgmlCpuGraphConfig {
+            backend: Cpu,
+            ..Default::default()
+        };
+        let gpu = GgmlCpuGraphConfig {
+            backend: Gpu,
+            ..cpu
+        };
+        assert!(!prefer_shared_cpu_owner(Gpu, cpu, cpu, FreshGraph));
+        assert!(!prefer_shared_cpu_owner(Cpu, cpu, gpu, FreshGraph));
+        assert!(!prefer_shared_cpu_owner(Cpu, gpu, cpu, FreshGraph));
+        assert!(!prefer_shared_cpu_owner(Cpu, cpu, cpu, ReusableGraph));
+        for cap in [None, Some(2), Some(8)] {
+            let _guard = install_request_inference_threads_override(cap);
+            assert_eq!(
+                prefer_shared_cpu_owner(Cpu, cpu, cpu, FreshGraph),
+                linux_x86_openmp()
+                    && !has_explicit_thread_override()
+                    && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
+            );
+            assert_eq!(request_inference_threads_override(), cap);
+        }
+    }
 
     #[test]
     fn applies_metal_scheduler_override_when_scheduler_env_is_unset() {
@@ -279,21 +326,23 @@ mod tests {
     }
 
     #[test]
-    fn request_thread_override_beats_metal_default() {
+    fn request_thread_override_preserves_metal_runner_default() {
         let _guard = install_request_inference_threads_override(Some(3));
-        let config = configure_model_runtime_graph_config_from_env(
-            GgmlCpuGraphConfig {
-                backend: GgmlCpuGraphBackend::Metal,
-                n_threads: Some(8),
-                ..GgmlCpuGraphConfig::conservative_default()
-            },
-            ModelMetalRuntimeOverrides {
-                default_use_scheduler_when_unset: None,
-                default_n_threads_when_unset: Some(1),
+        crate::test_process_env::with_test_process_env(
+            [(GgmlCpuGraphConfig::THREADS_ENV, None)],
+            || {
+                let config = configure_model_runtime_graph_config_from_env(
+                    GgmlCpuGraphConfig::runtime_default_for_resolved_backend(
+                        GgmlCpuGraphBackend::Metal,
+                    ),
+                    ModelMetalRuntimeOverrides {
+                        default_use_scheduler_when_unset: None,
+                        default_n_threads_when_unset: Some(1),
+                    },
+                );
+                assert_eq!(config.n_threads, Some(1));
             },
         );
-
-        assert_eq!(config.n_threads, Some(3));
     }
 
     #[test]

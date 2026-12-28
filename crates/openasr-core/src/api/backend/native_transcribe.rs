@@ -37,7 +37,6 @@ use crate::models::decode_policy_component_registry::{
 };
 use crate::models::ggml_asr_executor::OfflineBatching;
 use crate::models::ggml_family_adapter::GgmlFamilyAdapterSelectionError;
-use crate::models::graph_runtime_config::install_request_inference_threads_override;
 #[cfg(test)]
 use crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index_from_source;
 use crate::models::runtime_selection_metadata::selection_metadata_from_gguf;
@@ -49,7 +48,8 @@ use crate::{
 };
 
 use crate::api::backend::{
-    FailureCategory, SpeakerEmbeddingPayload, log_failure_context, log_request_context,
+    FailureCategory, SpeakerEmbeddingPayload, SpeakerEmbeddingPolicy, log_failure_context,
+    log_request_context,
 };
 
 use super::{
@@ -2590,14 +2590,21 @@ fn reject_return_speaker_embeddings_for_plan(
 /// payload: diarize-without-vectors is the default success path, and an
 /// embeddings opt-in on a non-external plan is rejected earlier.
 fn speaker_embeddings_payload(
-    return_speaker_embeddings: bool,
+    policy: Option<SpeakerEmbeddingPolicy>,
     speaker_plan: SpeakerPlan,
     timeline: &crate::diarize::contract::SpeakerTimeline,
     embedder: Option<&dyn crate::diarize::embed::SpeakerEmbedder>,
 ) -> Result<Option<SpeakerEmbeddingPayload>, BackendError> {
-    if return_speaker_embeddings && speaker_plan == SpeakerPlan::External {
-        let embedder = embedder.expect("external speaker plan has a resolved embedder");
-        SpeakerEmbeddingPayload::from_timeline(timeline, embedder)
+    if let Some(policy) = policy.filter(|_| speaker_plan == SpeakerPlan::External) {
+        let embedder =
+            embedder.ok_or(BackendError::DiarizationNotSupported { backend: "native" })?;
+        if policy == SpeakerEmbeddingPolicy::Strict
+            && timeline.turns.is_empty()
+            && timeline.centroids.is_empty()
+        {
+            return Ok(None);
+        }
+        SpeakerEmbeddingPayload::export(timeline, embedder, policy).map(Some)
     } else {
         Ok(None)
     }
@@ -2976,6 +2983,9 @@ fn run_native_transcription_impl(
     // Compute speaker turns up front (independent of the transcript) so they can
     // be attributed onto whichever transcription path runs below.
     let voice_id_audio = voice_id_audio_view(&prepared_audio, speaker_plan);
+    let export_policy = request
+        .return_speaker_embeddings
+        .then_some(request.speaker_embedding_policy);
     let speaker_turns = if nemotron {
         let started = Instant::now();
         progress.enter_stage(TranscriptionStage::Diarize);
@@ -2997,7 +3007,7 @@ fn run_native_transcription_impl(
             samples,
             voice_id_embedder.as_deref(),
             request.voice_id,
-            request.return_speaker_embeddings,
+            export_policy,
             &execution_context,
             progress,
             started,
@@ -3029,7 +3039,7 @@ fn run_native_transcription_impl(
     // Copy centroids while the embedder is still live. External plans drop the
     // ReDimNet lease before ASR admission; the payload is then just data.
     let speaker_embeddings = speaker_embeddings_payload(
-        request.return_speaker_embeddings,
+        export_policy,
         speaker_plan,
         &speaker_turns.timeline,
         voice_id_embedder.as_deref(),
@@ -6049,7 +6059,7 @@ fn resolve_in_model_timeline_identity(
             &timeline,
             samples,
             true,
-            false,
+            None,
             Some(&observer),
         )
         .map_err(speaker_identity_error_to_backend)?;
@@ -6400,7 +6410,7 @@ fn compute_speaker_attribution(
         samples,
         Some(embedder),
         name_enrolled,
-        false,
+        None,
         execution_context,
         progress,
         total_started,
@@ -6413,7 +6423,7 @@ fn finish_speaker_attribution(
     samples: PcmSlice,
     embedder: Option<&dyn crate::diarize::embed::SpeakerEmbedder>,
     name_enrolled: bool,
-    export_clean_centroids: bool,
+    export_policy: Option<SpeakerEmbeddingPolicy>,
     execution_context: &crate::RequestExecutionContext,
     progress: &ProgressReporter,
     total_started: Instant,
@@ -6449,7 +6459,7 @@ fn finish_speaker_attribution(
             );
         }
     }
-    if !name_enrolled && !export_clean_centroids {
+    if !name_enrolled && export_policy.is_none() {
         crate::stage_timing::log_detail_event(
             "speaker_attribution",
             format_args!(
@@ -6478,11 +6488,11 @@ fn finish_speaker_attribution(
             &timeline,
             samples.as_slice(),
             name_enrolled,
-            export_clean_centroids,
+            export_policy,
             Some(&identity_observer),
         )
         .map_err(speaker_identity_error_to_backend)?;
-    if export_clean_centroids {
+    if export_policy.is_some() {
         timeline.centroids = identity.export_centroids;
     }
     progress.complete_stage();
@@ -7471,6 +7481,27 @@ fn run_dispatch_once(
         selected_family,
         decode_logits_consumers_for_options(selected_family.adapter_id, &request_options),
     );
+    // Resolve the model-specific CPU evidence before recording the plan, so
+    // receipts, checkout identity and KV ownership describe the same graph.
+    let resolved_runtime = if selected_family.adapter_id == crate::QWEN3_ASR_GGML_ADAPTER_ID
+        || selected_family.adapter_id == crate::arch::FUNASR_NANO_GGML_ADAPTER_ID
+    {
+        crate::models::qwen::qwen_serial_decoder_runtime(
+            resolved_runtime,
+            selected_family.adapter_id,
+            runtime_preflight.metadata.get_string("openasr.model.id"),
+            crate::adapter_pack::active_adapter_path(request_options.adapter_path.as_deref())
+                .is_some(),
+            request_options.serve_batch,
+            runtime_preflight
+                .tensor_index
+                .tensors()
+                .iter()
+                .map(|t| t.ggml_type),
+        )
+    } else {
+        resolved_runtime
+    };
     let execution_lane =
         crate::models::native_execution_services::ExecutionLaneKey::from_candidate(
             candidate,
@@ -7516,9 +7547,6 @@ fn run_dispatch_once(
         decoder_state,
         ..execution_request
     };
-    let _thread_override = install_request_inference_threads_override(
-        execution_request.request_options.inference_threads,
-    );
     let result = dispatch
         .execute_view(&execution_request)
         .map_err(|error| dispatch_error_to_backend(error, execution_context))?;
@@ -11247,11 +11275,69 @@ mod tests {
     }
 
     #[test]
+    fn best_effort_speaker_embeddings_report_partial_and_empty_exports() {
+        use crate::diarize::contract::{SpeakerId, SpeakerTurn, TimeRange};
+        let mut timeline = mock_centroid_timeline();
+        timeline.turns = (0..2)
+            .map(|i| SpeakerTurn {
+                range: TimeRange::new(i as f64, i as f64 + 0.3),
+                speaker: SpeakerId(i),
+                overlap: false,
+            })
+            .collect();
+        let export = |timeline: &_, policy| {
+            speaker_embeddings_payload(
+                Some(policy),
+                SpeakerPlan::External,
+                timeline,
+                Some(&UnitCentroidEmbedder),
+            )
+        };
+        assert!(export(&timeline, SpeakerEmbeddingPolicy::Strict).is_err());
+        for count in [1, 0] {
+            timeline.centroids.truncate(count);
+            let transcript = Transcription {
+                text: "keep me".into(),
+                speaker_embeddings: export(&timeline, SpeakerEmbeddingPolicy::BestEffort).unwrap(),
+                ..Default::default()
+            };
+            let render = |format| {
+                serde_json::from_str::<serde_json::Value>(
+                    &crate::render_transcription(&transcript, format).unwrap(),
+                )
+                .unwrap()
+            };
+            let json = render(crate::ResponseFormat::VerboseJson);
+            assert_eq!(json["text"], "keep me");
+            assert_eq!(json["speaker_embeddings"].as_object().unwrap().len(), count);
+            assert_eq!(
+                json["speaker_embeddings_omitted"]
+                    .as_object()
+                    .unwrap()
+                    .len(),
+                2 - count
+            );
+            assert_eq!(
+                json["speaker_embeddings_omitted"]["SPEAKER_01"],
+                "insufficient_clean_speech"
+            );
+            assert!(
+                render(crate::ResponseFormat::Json)
+                    .get("speaker_embeddings_omitted")
+                    .is_none()
+            );
+        }
+        let mut invalid = mock_centroid_timeline();
+        invalid.centroids[0].1.0[0] = f32::NAN;
+        assert!(export(&invalid, SpeakerEmbeddingPolicy::BestEffort).is_err());
+    }
+
+    #[test]
     fn native_success_path_omits_speaker_embedding_keys_without_opt_in() {
         let timeline = mock_centroid_timeline();
         let embedder = UnitCentroidEmbedder;
         let omitted =
-            speaker_embeddings_payload(false, SpeakerPlan::External, &timeline, Some(&embedder))
+            speaker_embeddings_payload(None, SpeakerPlan::External, &timeline, Some(&embedder))
                 .expect("diarize without embeddings opt-in is success");
         assert!(
             omitted.is_none(),
@@ -11262,19 +11348,33 @@ mod tests {
             "default native success path must omit speaker_embeddings and speaker_embedding_space"
         );
         assert!(
-            speaker_embeddings_payload(true, SpeakerPlan::Off, &timeline, Some(&embedder))
-                .expect("off plan skips copy")
-                .is_none()
+            speaker_embeddings_payload(
+                Some(SpeakerEmbeddingPolicy::Strict),
+                SpeakerPlan::Off,
+                &timeline,
+                Some(&embedder)
+            )
+            .expect("off plan skips copy")
+            .is_none()
         );
         assert!(
-            speaker_embeddings_payload(true, SpeakerPlan::InDecoder, &timeline, Some(&embedder))
-                .expect("in-decoder plan skips copy")
-                .is_none()
+            speaker_embeddings_payload(
+                Some(SpeakerEmbeddingPolicy::Strict),
+                SpeakerPlan::InDecoder,
+                &timeline,
+                Some(&embedder)
+            )
+            .expect("in-decoder plan skips copy")
+            .is_none()
         );
-        let copied =
-            speaker_embeddings_payload(true, SpeakerPlan::External, &timeline, Some(&embedder))
-                .expect("opt-in external copy")
-                .expect("centroids present");
+        let copied = speaker_embeddings_payload(
+            Some(SpeakerEmbeddingPolicy::Strict),
+            SpeakerPlan::External,
+            &timeline,
+            Some(&embedder),
+        )
+        .expect("opt-in external copy")
+        .expect("centroids present");
         assert_eq!(copied.vectors["SPEAKER_00"], vec![1.0, 0.0]);
         assert!(!verbose_json_omits_embedding_keys(Some(copied)));
     }

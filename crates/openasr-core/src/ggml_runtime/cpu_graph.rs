@@ -39,6 +39,13 @@ use super::{
     GgufWeightTensorPayload, ensure_backends_loaded, ggml_available_devices,
 };
 
+// Not part of `ffi.rs`: that file is hashed into the host ABI fingerprint.
+// Source-precision selection is only read by the Apple Metal backend, which is
+// statically linked on macOS; the neutral Windows host must not include it.
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn ggml_prec_set_src(a: ffi::GgmlTensorRaw, prec: c_int, idx: c_int) -> bool;
+}
 use crate::device::execution_policy::{ExecutionCandidateFailure, ExecutionPlacement};
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::device::{
@@ -455,6 +462,16 @@ impl GgmlLaneReuseEvidence {
         }
     }
 
+    const fn validated() -> Self {
+        Self {
+            persistent_input_refresh: GgmlLaneEvidence::Validated,
+            persistent_output_refresh: GgmlLaneEvidence::Validated,
+            reusable_kv_graph: GgmlLaneEvidence::Validated,
+            scheduler_compatibility: GgmlLaneEvidence::Validated,
+            capture_compatibility: GgmlLaneEvidence::Validated,
+        }
+    }
+
     const fn unknown() -> Self {
         Self {
             persistent_input_refresh: GgmlLaneEvidence::Unknown,
@@ -509,13 +526,7 @@ impl GgmlLaneDecodeEvidence {
     const fn discrete_gpu_reusable_full_logits() -> Self {
         Self {
             compact_selector: GgmlLaneCompactSelectorEvidence::unknown(),
-            reuse: GgmlLaneReuseEvidence {
-                persistent_input_refresh: GgmlLaneEvidence::Validated,
-                persistent_output_refresh: GgmlLaneEvidence::Validated,
-                reusable_kv_graph: GgmlLaneEvidence::Validated,
-                scheduler_compatibility: GgmlLaneEvidence::Validated,
-                capture_compatibility: GgmlLaneEvidence::Validated,
-            },
+            reuse: GgmlLaneReuseEvidence::validated(),
         }
     }
 
@@ -527,13 +538,7 @@ impl GgmlLaneDecodeEvidence {
                 last_max: GgmlLaneEvidence::Unknown,
                 native_first_max_token: GgmlLaneEvidence::Validated,
             },
-            reuse: GgmlLaneReuseEvidence {
-                persistent_input_refresh: GgmlLaneEvidence::Validated,
-                persistent_output_refresh: GgmlLaneEvidence::Validated,
-                reusable_kv_graph: GgmlLaneEvidence::Validated,
-                scheduler_compatibility: GgmlLaneEvidence::Validated,
-                capture_compatibility: GgmlLaneEvidence::Validated,
-            },
+            reuse: GgmlLaneReuseEvidence::validated(),
         }
     }
 
@@ -1075,7 +1080,7 @@ impl GgmlCpuGraphConfig {
     }
 
     fn validate_thread_count(n_threads: usize) -> Option<usize> {
-        (n_threads > 0 && c_int::try_from(n_threads).is_ok()).then_some(n_threads)
+        validate_cpu_thread_count(n_threads).ok().map(|_| n_threads)
     }
 
     /// Narrowed to this module: every caller outside `ggml_runtime` must go
@@ -1335,6 +1340,24 @@ impl ResolvedFamilyRuntimeInput {
                 self.decode_evidence,
                 logits_consumers,
             ),
+            ..self
+        }
+    }
+
+    /// Specialize a serial, resident-KV CPU decoder without authorizing reuse
+    /// for the provider at large. The selection contract is independent of KV.
+    pub(crate) fn for_serial_cpu_resident_kv(self) -> Self {
+        if self.backend != GgmlCpuGraphBackend::Cpu {
+            return self;
+        }
+        let decode_evidence = GgmlLaneDecodeEvidence {
+            compact_selector: GgmlLaneCompactSelectorEvidence::unknown(),
+            reuse: GgmlLaneReuseEvidence::validated(),
+        };
+        Self {
+            decode_evidence,
+            output_plan: GgmlDecodeOutputPlan::FullLogits,
+            reuse_mode: decode_evidence.reuse.mode(),
             ..self
         }
     }
@@ -1822,7 +1845,7 @@ pub enum GgmlCpuGraphError {
     InvalidGraphSize,
     #[error("ggml cpu graph thread count must be positive")]
     InvalidThreadCount,
-    #[error("ggml cpu graph thread count exceeds ggml int boundary: n_threads={n_threads}")]
+    #[error("ggml cpu graph thread count exceeds ggml threadpool limit: n_threads={n_threads}")]
     ThreadCountOutOfRange { n_threads: usize },
     #[error("ggml cpu graph context initialization failed (bytes={context_bytes})")]
     ContextInitFailed { context_bytes: usize },
@@ -2036,7 +2059,47 @@ pub enum GgmlCpuGraphError {
     Canceled,
 }
 
+// Mirrors GGML_DEFAULT_N_THREADS and GGML_MAX_N_THREADS in ggml.h.
+const GGML_DEFAULT_N_THREADS: usize = 4;
+const GGML_MAX_N_THREADS: usize = 512;
+
+/// One CPU backend per runner, including scheduler fallbacks. Persistent
+/// sessions can outlive the runner and alternate with transient builders, so
+/// they must share the last successful setting, not snapshot it per graph.
+struct CpuThreadBudget {
+    cpu: GgmlBackendGuard,
+    #[cfg(target_os = "macos")]
+    accelerators: Vec<GgmlBackendGuard>,
+    baseline: Cell<usize>,
+    applied: Cell<usize>,
+    #[cfg(test)]
+    setter_calls: Cell<usize>,
+}
+
+impl CpuThreadBudget {
+    fn apply_for_compute(&self) -> Result<(), GgmlCpuGraphError> {
+        let threads = crate::models::graph_runtime_config::request_inference_threads_override()
+            .unwrap_or_else(|| self.baseline.get());
+        self.apply(threads)
+    }
+
+    fn apply(&self, threads: usize) -> Result<(), GgmlCpuGraphError> {
+        if self.applied.get() != threads {
+            self.cpu.set_n_threads(threads)?;
+            #[cfg(test)]
+            self.setter_calls.set(self.setter_calls.get() + 1);
+            #[cfg(target_os = "macos")]
+            for accelerator in &self.accelerators {
+                accelerator.set_n_threads_if_supported(threads)?;
+            }
+            self.applied.set(threads);
+        }
+        Ok(())
+    }
+}
+
 pub struct GgmlCpuGraphRunner {
+    cpu_threads: Option<Rc<CpuThreadBudget>>,
     /// `no_alloc` metadata buffer used by `start_graph`. Allocated lazily on
     /// the first `start_graph` so persistent-session and arena-only runners
     /// never commit a second full cgraph metadata arena. Parked again while a
@@ -3188,6 +3251,8 @@ pub(crate) enum GgmlCpuGraphOutputValue {
 }
 
 pub(crate) struct GgmlCpuGraphBuilder<'a> {
+    scheduler_planned_threads: usize,
+    cpu_threads: Option<Rc<CpuThreadBudget>>,
     context: NonNull<c_void>,
     backend: NonNull<c_void>,
     backend_kind: GgmlCpuGraphBackend,
@@ -3531,24 +3596,18 @@ impl GgmlCpuGraphRunner {
         // or execute CPU work before telemetry can reject the attempt).
         let use_scheduler = config.use_scheduler && scheduler_allows_cpu;
 
-        let mut backend = match config.backend {
+        let backend = match config.backend {
             GgmlCpuGraphBackend::Cpu => GgmlBackendGuard::cpu()?,
             GgmlCpuGraphBackend::Metal => GgmlBackendGuard::metal()?,
             GgmlCpuGraphBackend::Gpu => GgmlBackendGuard::gpu()?,
         };
-        if matches!(config.backend, GgmlCpuGraphBackend::Cpu)
-            && let Some(n_threads) = config.n_threads
-        {
-            backend.set_n_threads(n_threads)?;
-        }
-
         let cpu_accelerator_policy = if scheduler_allows_cpu {
             GgmlCpuGraphConfig::resolve_runtime_cpu_accelerator_policy(config.backend)
         } else {
             GgmlCpuGraphCpuAcceleratorPolicy::Disabled
         };
         let scheduler_accel_backends = if use_scheduler {
-            GgmlBackendGuard::accelerators(config.n_threads, cpu_accelerator_policy)
+            GgmlBackendGuard::accelerators(cpu_accelerator_policy)
         } else {
             Vec::new()
         };
@@ -3561,12 +3620,28 @@ impl GgmlCpuGraphRunner {
                 GgmlCpuGraphBackend::Metal | GgmlCpuGraphBackend::Gpu
             )
         {
-            let mut cpu = GgmlBackendGuard::cpu()?;
-            if let Some(n_threads) = config.n_threads {
-                cpu.set_n_threads(n_threads)?;
-            }
-            scheduler_cpu_fallback = Some(cpu);
+            scheduler_cpu_fallback = Some(GgmlBackendGuard::cpu()?);
         }
+        let cpu_threads = if let Some(cpu) = scheduler_cpu_fallback
+            .as_ref()
+            .or_else(|| (config.backend == GgmlCpuGraphBackend::Cpu).then_some(&backend))
+        {
+            let baseline = config.n_threads.unwrap_or(GGML_DEFAULT_N_THREADS);
+            validate_cpu_thread_count(baseline)?;
+            let budget = Rc::new(CpuThreadBudget {
+                cpu: cpu.clone(),
+                #[cfg(target_os = "macos")]
+                accelerators: scheduler_accel_backends.clone(),
+                baseline: Cell::new(baseline),
+                applied: Cell::new(GGML_DEFAULT_N_THREADS),
+                #[cfg(test)]
+                setter_calls: Cell::new(0),
+            });
+            budget.apply_for_compute()?;
+            Some(budget)
+        } else {
+            None
+        };
         let scheduler = if use_scheduler {
             Some(build_graph_scheduler(
                 config.backend,
@@ -3635,6 +3710,7 @@ impl GgmlCpuGraphRunner {
         Ok(Self {
             context: None,
             context_bytes: config.context_bytes,
+            cpu_threads,
             backend,
             backend_kind: config.backend,
             backend_name,
@@ -3653,6 +3729,11 @@ impl GgmlCpuGraphRunner {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn applied_cpu_threads_for_test(&self) -> usize {
+        self.cpu_threads.as_ref().unwrap().applied.get()
+    }
+
     /// Changes the CPU thread budget of an already-resident runner without
     /// rebuilding its graph or re-uploading static weights. Scheduler CPU
     /// fallbacks and tunable BLAS backends receive the same value. Some system
@@ -3663,15 +3744,9 @@ impl GgmlCpuGraphRunner {
         &mut self,
         n_threads: usize,
     ) -> Result<(), GgmlCpuGraphError> {
-        if matches!(self.backend_kind, GgmlCpuGraphBackend::Cpu) {
-            self.backend.set_n_threads(n_threads)?;
-        }
-        if let Some(cpu) = self._scheduler_cpu_fallback.as_mut() {
-            cpu.set_n_threads(n_threads)?;
-        }
-        #[cfg(target_os = "macos")]
-        for accelerator in &mut self._scheduler_accel_backends {
-            accelerator.set_n_threads_if_supported(n_threads)?;
+        if let Some(budget) = &self.cpu_threads {
+            budget.apply(n_threads)?;
+            budget.baseline.set(n_threads);
         }
         Ok(())
     }
@@ -4028,6 +4103,8 @@ impl GgmlCpuGraphRunner {
             self.last_transient_graph_generation = Some(lifecycle.observed_generation());
         }
         GgmlCpuGraphBuilder {
+            scheduler_planned_threads: 0,
+            cpu_threads: self.cpu_threads.clone(),
             context: context_raw,
             backend: self.backend.raw,
             backend_kind: self.backend_kind,
@@ -4366,6 +4443,8 @@ impl GgmlCpuGraphRunner {
             self.last_persistent_graph_generation = Some(lifecycle.observed_generation());
         }
         let builder = GgmlCpuGraphBuilder {
+            scheduler_planned_threads: 0,
+            cpu_threads: self.cpu_threads.clone(),
             context: context.raw,
             backend: self.backend.raw,
             backend_kind: self.backend_kind,
@@ -6212,6 +6291,30 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.reshape_3d(product, rows, 1, heads)
     }
 
+    /// The accumulator setting alone does not prevent Metal from staging both
+    /// F32 operands as half in its tiled matrix kernel. On macOS, source 1
+    /// selects the full-width variant for an F32 x F32 product; the marker is
+    /// only read by the statically linked Apple Metal backend.
+    pub(crate) fn mul_mat_f32(
+        &self,
+        lhs: GgmlCpuTensor<'a>,
+        rhs: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_tensor_type(lhs, ffi::GGML_TYPE_F32, "F32 projection lhs")?;
+        self.ensure_tensor_type(rhs, ffi::GGML_TYPE_F32, "F32 projection rhs")?;
+        let output = self.mul_mat_with_precision(lhs, rhs, GgmlMatmulPrecision::F32)?;
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: output is a live MUL_MAT; 1 is its supported source index.
+            if !unsafe { ggml_prec_set_src(output.raw.as_ptr(), ffi::GGML_PREC_F32, 1) } {
+                return Err(GgmlCpuGraphError::UnsupportedInputs {
+                    reason: "ggml_prec_set_src rejected F32 source precision",
+                });
+            }
+        }
+        Ok(output)
+    }
+
     pub(crate) fn mul_mat_with_precision(
         &self,
         lhs: GgmlCpuTensor<'a>,
@@ -7928,6 +8031,92 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         })
     }
 
+    /// Valid 1-D convolution expressed as F32 patches times F32 filters.
+    /// ggml_conv_1d otherwise creates F16 patches even with F32 weights.
+    pub(crate) fn conv_1d_valid_f32(
+        &self,
+        kernel: GgmlCpuTensor<'a>,
+        data: GgmlCpuTensor<'a>,
+        stride: usize,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("F32 patch projection")?;
+        self.ensure_tensor_type(kernel, ffi::GGML_TYPE_F32, "F32 patch kernel")?;
+        self.ensure_tensor_type(data, ffi::GGML_TYPE_F32, "F32 patch data")?;
+        self.ensure_tensor_contiguous(kernel, "F32 patch kernel")?;
+        self.ensure_tensor_contiguous(data, "F32 patch data")?;
+        let [width, height, channels, filters] = self.tensor_shape_4d(kernel)?;
+        let [samples, rows, inputs, batch] = self.tensor_shape_4d(data)?;
+        let invalid = GgmlCpuGraphError::UnsupportedInputs {
+            reason: "invalid F32 1D convolution geometry",
+        };
+        if [height, rows, batch, inputs] != [1, 1, 1, channels] || samples < width || stride == 0 {
+            return Err(invalid);
+        }
+        let count = (samples - width) / stride + 1;
+        let Some(patch) = width.checked_mul(channels) else {
+            return Err(invalid);
+        };
+        // Metal's im2col indexes each axis and the flattened patch with i32.
+        if [samples, patch, filters]
+            .iter()
+            .any(|&dim| dim > i32::MAX as usize)
+            || [patch, filters].iter().any(|dim| {
+                dim.checked_mul(count)
+                    .and_then(|n| n.checked_mul(F32_WIDTH_BYTES))
+                    .is_none()
+            })
+        {
+            return Err(invalid);
+        }
+        let stride_i32 = Self::conv_stride(stride)?;
+        let patches = if channels == 1 {
+            // A single-channel patch is already contiguous. The overlapping
+            // view stays private to this read-only product, never a copy target.
+            let Some(step) = stride.checked_mul(F32_WIDTH_BYTES) else {
+                return Err(invalid);
+            };
+            // ggml_view_2d also stores the next dimension's stride.
+            if step.checked_mul(count).is_none() {
+                return Err(invalid);
+            }
+            // SAFETY: count = 1 + (samples - width) / stride, so the last
+            // row ends within the contiguous input. No padding is requested.
+            let raw = unsafe {
+                ffi::ggml_view_2d(
+                    self.context.as_ptr(),
+                    data.raw.as_ptr(),
+                    checked_dim_to_i64(width)?,
+                    checked_dim_to_i64(count)?,
+                    step,
+                    0,
+                )
+            };
+            self.new_tensor_checked(raw, "view F32 patches")?
+        } else {
+            // SAFETY: matching input channels, valid spatial extents and positive
+            // strides are checked before entering ggml's asserting im2col API.
+            let raw = unsafe {
+                ffi::ggml_im2col(
+                    self.context.as_ptr(),
+                    kernel.raw.as_ptr(),
+                    data.raw.as_ptr(),
+                    stride_i32,
+                    1,
+                    0,
+                    0,
+                    1,
+                    1,
+                    true,
+                    ffi::GGML_TYPE_F32,
+                )
+            };
+            let patches = self.new_tensor_checked(raw, "extract F32 patches")?;
+            self.reshape_2d(patches, patch, count)?
+        };
+        let weights = self.reshape_2d(kernel, patch, filters)?;
+        self.mul_mat_f32(patches, weights)
+    }
+
     pub(crate) fn conv_1d(
         &self,
         kernel: GgmlCpuTensor<'a>,
@@ -8541,11 +8730,21 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         graph: NonNull<c_void>,
     ) -> Result<(), GgmlCpuGraphError> {
         self.ensure_not_poisoned()?;
+        if let Some(budget) = &self.cpu_threads {
+            budget.apply_for_compute()?;
+        }
         let Some(memory_owner) = &self.scheduler_memory_owner else {
             return Ok(());
         };
         let graph_address = graph.as_ptr() as usize;
-        if memory_owner.active_graph_address.get() == Some(graph_address) {
+        // GGML sizes CPU graph-private workspace from the thread count. A
+        // larger budget needs a fresh admission even for the same graph.
+        if memory_owner.active_graph_address.get() == Some(graph_address)
+            && self
+                .cpu_threads
+                .as_ref()
+                .is_none_or(|budget| budget.applied.get() <= self.scheduler_planned_threads)
+        {
             return Ok(());
         }
         self.allocate_scheduler_graph(graph)
@@ -8580,6 +8779,10 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             && let Some(previous) = NonNull::new(previous as *mut c_void)
         {
             detach_scheduler_graph_bindings(previous);
+        }
+        if let Some(budget) = &self.cpu_threads {
+            budget.apply_for_compute()?;
+            self.scheduler_planned_threads = budget.applied.get();
         }
         // The scheduler's backend set in creation order (the order the
         // backends were pushed into `ggml_backend_sched_new`). This is the
@@ -8913,11 +9116,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                         }
                     }) {
                         Ok(lease) => {
-                            memory_owner
-                                .scheduler_leases
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(lease);
+                            memory_owner.retain_scheduler_growth(lease);
                             Ok(())
                         }
                         Err(NativeOwnerAttachedMemoryError::NativeCommit {
@@ -12090,6 +12289,22 @@ impl GgmlSchedulerMemoryOwner {
             .collect()
     }
 
+    fn retain_scheduler_growth(&self, lease: NativeOwnerAttachedMemoryLease) {
+        let mut leases = self
+            .scheduler_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A graph rebind still needs admission and native commit, but a covered
+        // zero delta has no new gallocr allocation to pin until scheduler drop.
+        if !leases.iter().rev().any(|resident| {
+            lease
+                .reservation()
+                .is_zero_growth_rebind_of(resident.reservation())
+        }) {
+            leases.push(lease);
+        }
+    }
+
     fn release_scheduler_leases_after_native_recovery(&self) {
         self.active_graph_address.set(None);
         self.scheduler_leases
@@ -12772,10 +12987,7 @@ impl GgmlBackendGuard {
         Err(error)
     }
 
-    fn accelerators(
-        n_threads: Option<usize>,
-        policy: GgmlCpuGraphCpuAcceleratorPolicy,
-    ) -> Vec<Self> {
+    fn accelerators(policy: GgmlCpuGraphCpuAcceleratorPolicy) -> Vec<Self> {
         if matches!(policy, GgmlCpuGraphCpuAcceleratorPolicy::Disabled) {
             return Vec::new();
         }
@@ -12785,15 +12997,10 @@ impl GgmlBackendGuard {
             let Some(raw) = NonNull::new(raw) else {
                 return Vec::new();
             };
-            let mut backend = Self::from_owned(raw, Rc::new(RefCell::new(Vec::new())));
-            if let Some(n_threads) = n_threads {
-                let _ = backend.set_n_threads_if_supported(n_threads);
-            }
-            vec![backend]
+            vec![Self::from_owned(raw, Rc::new(RefCell::new(Vec::new())))]
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = n_threads;
             Vec::new()
         }
     }
@@ -12873,12 +13080,8 @@ impl GgmlBackendGuard {
         }
     }
 
-    fn set_n_threads(&mut self, n_threads: usize) -> Result<(), GgmlCpuGraphError> {
-        if n_threads == 0 {
-            return Err(GgmlCpuGraphError::InvalidThreadCount);
-        }
-        let n_threads = c_int::try_from(n_threads)
-            .map_err(|_| GgmlCpuGraphError::ThreadCountOutOfRange { n_threads })?;
+    fn set_n_threads(&self, n_threads: usize) -> Result<(), GgmlCpuGraphError> {
+        let n_threads = validate_cpu_thread_count(n_threads)?;
         // Set threads through the backend registry's proc-address table, not the
         // ggml_backend_cpu_set_n_threads symbol: under GGML_BACKEND_DL that symbol
         // lives in the loaded ggml-cpu plugin and is not linked into the host.
@@ -12887,12 +13090,8 @@ impl GgmlBackendGuard {
     }
 
     #[cfg(target_os = "macos")]
-    fn set_n_threads_if_supported(&mut self, n_threads: usize) -> Result<(), GgmlCpuGraphError> {
-        if n_threads == 0 {
-            return Err(GgmlCpuGraphError::InvalidThreadCount);
-        }
-        let n_threads = c_int::try_from(n_threads)
-            .map_err(|_| GgmlCpuGraphError::ThreadCountOutOfRange { n_threads })?;
+    fn set_n_threads_if_supported(&self, n_threads: usize) -> Result<(), GgmlCpuGraphError> {
+        let n_threads = validate_cpu_thread_count(n_threads)?;
         let name = backend_name(self.raw).to_ascii_lowercase();
         if name.contains("blas") {
             unsafe { ffi::ggml_backend_blas_set_n_threads(self.raw.as_ptr(), n_threads) };
@@ -12938,6 +13137,14 @@ fn map_compute_status(status: c_int) -> Result<(), GgmlCpuGraphError> {
 /// on the per-node CPU hot path.
 unsafe extern "C" fn openasr_ggml_abort_trampoline(data: *mut c_void) -> bool {
     super::cancel_flag_requested_from_data(data)
+}
+
+fn validate_cpu_thread_count(n_threads: usize) -> Result<c_int, GgmlCpuGraphError> {
+    match n_threads {
+        0 => Err(GgmlCpuGraphError::InvalidThreadCount),
+        1..=GGML_MAX_N_THREADS => Ok(n_threads as c_int),
+        _ => Err(GgmlCpuGraphError::ThreadCountOutOfRange { n_threads }),
+    }
 }
 
 /// Set a backend's thread count via the registry proc-address table — the only
@@ -19902,6 +20109,71 @@ mod tests {
     }
 
     #[test]
+    fn inference_threads_switch_on_persistent_graph_without_redundant_setters() {
+        use crate::models::graph_runtime_config::install_request_inference_threads_override;
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _root =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        for use_scheduler in [false, true] {
+            let mut runner = {
+                let _threads = install_request_inference_threads_override(Some(2));
+                GgmlCpuGraphRunner::new(GgmlCpuGraphConfig {
+                    n_threads: Some(5),
+                    use_scheduler,
+                    ..GgmlCpuGraphConfig::conservative_default()
+                })
+                .unwrap()
+            };
+            let mut session = runner.start_persistent_graph_session(1024 * 1024).unwrap();
+            let graph = session.builder();
+            let input = graph.new_tensor_1d_f32(2, "input").unwrap();
+            graph.set_input(input).unwrap();
+            let output = graph.mul(input, input).unwrap();
+            graph.set_output(output).unwrap();
+            let _initial = install_request_inference_threads_override(Some(2));
+            graph.prepare_outputs_for_upload(&[output]).unwrap();
+            let mut planned = 0;
+            for (threads, expected, calls) in [
+                (Some(2), 2, 1),
+                (Some(3), 3, 2),
+                (Some(3), 3, 2),
+                (None, 5, 3),
+                (Some(2), 2, 4),
+            ] {
+                let _threads = install_request_inference_threads_override(threads);
+                graph.set_f32_slice(input, &[2.0, 3.0], "input").unwrap();
+                assert_eq!(graph.compute_output_f32(output, 2).unwrap(), [4.0, 9.0]);
+                assert_eq!(runner.applied_cpu_threads_for_test(), expected);
+                if use_scheduler {
+                    planned = planned.max(expected);
+                    assert_eq!(graph.scheduler_planned_threads, planned);
+                }
+                assert_eq!(
+                    runner.cpu_threads.as_ref().unwrap().setter_calls.get(),
+                    calls
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inference_threads_reject_invalid_pool_sizes_before_native_compute() {
+        use crate::models::graph_runtime_config::install_request_inference_threads_override;
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+        let _threads =
+            install_request_inference_threads_override(Some(super::GGML_MAX_N_THREADS + 1));
+        assert!(matches!(
+            runner.compute_add_f32(&[1.0], &[2.0]),
+            Err(GgmlCpuGraphError::ThreadCountOutOfRange { .. })
+        ));
+        assert_eq!(
+            runner.applied_cpu_threads_for_test(),
+            super::GGML_DEFAULT_N_THREADS
+        );
+    }
+
+    #[test]
     fn persistent_graph_session_reuses_built_graph_on_scheduler_path() {
         // Same build-once/re-run proof, but with the backend scheduler enabled
         // (the path Metal uses): prepare allocates through one frozen memory
@@ -20234,6 +20506,130 @@ mod tests {
         let usage = broker.usage(&crate::device::execution_memory::MemoryDomainKey::SystemMemory);
         assert_eq!(usage.pending_bytes, 0);
         assert!(!usage.exclusive_pending);
+    }
+
+    #[test]
+    fn scheduler_rebinds_keep_only_retained_growth_live() {
+        use crate::device::execution_memory::MemoryDomainKey;
+        use crate::models::runtime_receipts::LeaseReceiptShadow;
+
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _scope =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.use_scheduler = true;
+        let mut runner = GgmlCpuGraphRunner::new(config).expect("scheduler runner");
+        let receipts = services.runtime_receipts();
+        let broker = services.memory_broker();
+        let compute = |runner: &mut GgmlCpuGraphRunner| {
+            let mut graph = runner.start_graph();
+            let input = graph.new_tensor_1d_f32(2, "input").unwrap();
+            graph.set_input(input).unwrap();
+            let output = graph.mul(input, input).unwrap();
+            graph.set_output(output).unwrap();
+            graph
+                .prepare_one_shot_outputs_for_upload(&[output])
+                .unwrap();
+            graph.set_f32_slice(input, &[2.0, 3.0], "input").unwrap();
+            assert_eq!(graph.compute_output_f32(output, 2).unwrap(), [4.0, 9.0]);
+        };
+        compute(&mut runner);
+        let warm = receipts.summary();
+        let domain = MemoryDomainKey::SystemMemory;
+        let usage = broker.usage(&domain);
+        let lease_count = |runner: &GgmlCpuGraphRunner| {
+            runner
+                .scheduler
+                .as_ref()
+                .unwrap()
+                .memory_owner
+                .scheduler_leases
+                .lock()
+                .unwrap()
+                .len()
+        };
+        // Stock ggml emits only GRAPH_PRIVATE planner requests (no engine-owned
+        // BUFFER/TRANSFER leases); the modified pin emits both. Bound the count
+        // on either pin and assert the growth/rebind invariants below.
+        let baseline_leases = lease_count(&runner);
+        assert!(baseline_leases <= 1);
+        for _ in 0..1030 {
+            compute(&mut runner);
+        }
+        let live = receipts.summary();
+        assert_eq!(lease_count(&runner), baseline_leases);
+        assert_eq!(live.live_owner_count, warm.live_owner_count);
+        assert_eq!(live.completeness.dropped_owners, 0);
+        assert!(live.completeness.live_state_complete);
+        assert_eq!(broker.usage(&domain), usage);
+        assert_eq!(
+            receipts.reconcile_live_leases_quiescent(broker),
+            LeaseReceiptShadow::Matched
+        );
+
+        // The engine-owned growth assertions below require a ggml pin whose
+        // scheduler planner reports BUFFER/TRANSFER requests. Stock ggml only
+        // reports GRAPH_PRIVATE (backend-private) requests, so there is no
+        // engine-owned lease to grow or retain on this pin.
+        if baseline_leases == 0 {
+            return;
+        }
+
+        // Growing the same arena must add a real charge, and a later smaller
+        // graph must not release either part of the high-water allocation.
+        {
+            let mut graph = runner.start_graph();
+            let input = graph.new_tensor_1d_f32(65536, "large").unwrap();
+            graph.set_input(input).unwrap();
+            let output = graph.mul(input, input).unwrap();
+            graph.set_output(output).unwrap();
+            graph
+                .prepare_one_shot_outputs_for_upload(&[output])
+                .unwrap();
+        }
+        let grown = broker.usage(&domain);
+        assert!(grown.committed_bytes > usage.committed_bytes);
+        compute(&mut runner);
+        assert!(lease_count(&runner) <= baseline_leases + 1);
+        assert_eq!(broker.usage(&domain), grown);
+        assert_eq!(
+            receipts.reconcile_live_leases(broker),
+            LeaseReceiptShadow::Matched
+        );
+        drop(runner);
+        assert_eq!(system_memory_committed(&services), 0);
+        assert_eq!(receipts.summary().live_owner_count, 0);
+        assert_eq!(
+            receipts.reconcile_live_leases(broker),
+            LeaseReceiptShadow::Matched
+        );
+    }
+
+    #[test]
+    fn real_context_owner_overflow_still_blocks_activation_reconciliation() {
+        use crate::models::runtime_receipts::{
+            LeaseReceiptShadow, LeaseReceiptShadowIncomparable, ReceiptCompletenessReason,
+        };
+
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _scope =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        let receipts = services.runtime_receipts();
+        let broker = services.memory_broker();
+        let contexts: Vec<_> = (0..1025)
+            .map(|_| GgmlContextGuard::new(4096, "ggml.test-live-context").unwrap())
+            .collect();
+        assert_eq!(system_memory_committed(&services), 1025 * 4096);
+        assert_eq!(receipts.summary().completeness.dropped_owners, 1);
+        let incomplete = LeaseReceiptShadow::Incomparable {
+            reason: LeaseReceiptShadowIncomparable::ReceiptsIncomplete(
+                ReceiptCompletenessReason::OwnerCapacityExceeded,
+            ),
+        };
+        assert_eq!(receipts.reconcile_live_leases_quiescent(broker), incomplete);
+        drop(contexts);
+        assert_eq!(system_memory_committed(&services), 0);
+        assert_eq!(receipts.reconcile_live_leases_quiescent(broker), incomplete);
     }
 
     #[test]
@@ -22311,6 +22707,82 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn conv_1d_valid_f32_preserves_patch_precision_and_channel_order() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut graph = runner.start_graph();
+        let kernel = graph.new_tensor_4d_f32(3, 1, 2, 2, "kernel").unwrap();
+        let input = graph.new_tensor_4d_f32(5, 1, 2, 1, "input").unwrap();
+        let output = graph.conv_1d_valid_f32(kernel, input, 2).unwrap();
+        // SAFETY: the graph owns this live MUL_MAT output throughout the test.
+        let layout = unsafe { &*output.raw.as_ptr().cast::<ffi::GgmlTensorAllocPrefix>() };
+        assert_eq!(layout.op_params[0], ffi::GGML_PREC_F32);
+        // Source-precision selection is only wired into the Apple Metal backend.
+        #[cfg(target_os = "macos")]
+        assert_eq!(layout.op_params[3], ffi::GGML_PREC_F32);
+        graph.set_input(kernel).unwrap();
+        graph.set_input(input).unwrap();
+        graph
+            .set_f32_slice(
+                kernel,
+                &[1., -1., 0., 0., 0., 0., 0., 0., 1., 0., 1., 0.],
+                "kernel",
+            )
+            .unwrap();
+        // The first difference would vanish with half-precision patches.
+        let delta = 1.0 / 4096.0;
+        graph
+            .set_f32_slice(
+                input,
+                &[1. + delta, 1., 5., 2., 9., 1., 2., 3., 4., 5.],
+                "input",
+            )
+            .unwrap();
+        assert_eq!(
+            graph.compute_output_f32(output, 4).unwrap(),
+            [delta, 3., 7., 13.]
+        );
+    }
+
+    #[test]
+    fn conv_1d_valid_f32_reads_overlapping_windows_without_padding() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut graph = runner.start_graph();
+        let kernel = graph.new_tensor_4d_f32(3, 1, 1, 1, "kernel").unwrap();
+        let input = graph.new_tensor_4d_f32(7, 1, 1, 1, "input").unwrap();
+        let one_patch = graph.new_tensor_4d_f32(3, 1, 1, 1, "one_patch").unwrap();
+        let single = graph.conv_1d_valid_f32(kernel, one_patch, 2).unwrap();
+        assert_eq!(graph.tensor_shape_4d(single).unwrap(), [1, 1, 1, 1]);
+        let output = graph.conv_1d_valid_f32(kernel, input, 2).unwrap();
+        graph.set_input(kernel).unwrap();
+        graph.set_input(input).unwrap();
+        graph
+            .set_f32_slice(kernel, &[1., 0., 2.], "kernel")
+            .unwrap();
+        graph
+            .set_f32_slice(input, &[1., 2., 3., 4., 5., 6., 7.], "input")
+            .unwrap();
+        assert_eq!(graph.compute_output_f32(output, 3).unwrap(), [7., 13., 19.]);
+    }
+
+    #[test]
+    fn conv_1d_valid_f32_rejects_invalid_inputs_before_native_assertions() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let graph = runner.start_graph();
+        let kernel = graph.new_tensor_4d_f32(3, 1, 2, 2, "kernel").unwrap();
+        let input = graph.new_tensor_4d_f32(5, 1, 2, 1, "input").unwrap();
+        let half = graph.new_tensor_4d_f16(3, 1, 2, 2, "half").unwrap();
+        let tall = graph.new_tensor_4d_f32(3, 2, 2, 2, "tall").unwrap();
+        assert!(graph.conv_1d_valid_f32(tall, input, 1).is_err());
+        assert!(graph.conv_1d_valid_f32(half, input, 1).is_err());
+        assert!(graph.conv_1d_valid_f32(kernel, input, 0).is_err());
+        assert!(graph.conv_1d_valid_f32(kernel, input, usize::MAX).is_err());
+        for [t, h, c, n] in [[2, 1, 2, 1], [5, 1, 1, 1], [5, 2, 2, 1], [5, 1, 2, 2]] {
+            let bad = graph.new_tensor_4d_f32(t, h, c, n, "bad input").unwrap();
+            assert!(graph.conv_1d_valid_f32(kernel, bad, 1).is_err());
         }
     }
 

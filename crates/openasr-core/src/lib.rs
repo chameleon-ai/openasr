@@ -38,6 +38,7 @@ pub mod adapter_pack;
 pub mod api;
 pub mod apikeys;
 mod arch;
+pub mod archive;
 pub use arch::{
     COHERE_TRANSCRIBE_AUDIO_FRONTEND_ID, COHERE_TRANSCRIBE_DECODE_POLICY_ID,
     COHERE_TRANSCRIBE_GGML_ADAPTER_ID, COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
@@ -437,6 +438,10 @@ pub use models::{
         Qwen3ForcedAlignerLocalSourceImportRuntimeResult,
         convert_local_qwen_forced_aligner_source_to_runtime_pack,
         convert_local_qwen_source_to_runtime_pack,
+    },
+    s2t::{
+        S2tImportRequest, S2tImportResult, S2tQuantizationMode,
+        convert_local_s2t_source_to_runtime_pack,
     },
     sensevoice::{
         SenseVoiceImportRequest, SenseVoiceImportResult, SenseVoiceQuantizationMode,

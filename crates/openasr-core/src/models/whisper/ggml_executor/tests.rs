@@ -27,6 +27,60 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
+#[test]
+fn incremental_threads_only_narrow_measured_cpu_budgets() {
+    use WhisperLoadedF16WeightMode::{ArenaCopy, LoadedView};
+    let cpu = GgmlCpuGraphConfig {
+        backend: GgmlCpuGraphBackend::Cpu,
+        n_threads: Some(4),
+        use_scheduler: true,
+        ..Default::default()
+    };
+    for shape in [(4, 384), (6, 512)] {
+        // A shared owner keeps the decoder's baseline or explicit request
+        // even for the geometries that narrow the split scheduler team.
+        let direct = GgmlCpuGraphConfig {
+            use_scheduler: false,
+            ..cpu
+        };
+        assert!(small_float_cpu_decoder(direct, LoadedView, shape));
+        for request in [None, Some(8)] {
+            assert_eq!(
+                whisper_incremental_threads(direct, LoadedView, shape, request, false),
+                None
+            );
+        }
+        let budget = |request| whisper_incremental_threads(cpu, LoadedView, shape, request, false);
+        assert_eq!(budget(None), (shape == (6, 512)).then_some(3));
+        assert_eq!(budget(Some(8)), Some(4));
+        for n in [1, 2, 3, 4, 6, 16] {
+            assert_eq!(budget(Some(n)), None);
+        }
+    }
+    let policy = |config, weights, shape, forced| {
+        whisper_incremental_threads(config, weights, shape, Some(8), forced)
+    };
+    assert_eq!(policy(cpu, LoadedView, (4, 384), true), None);
+    assert_eq!(policy(cpu, ArenaCopy, (4, 384), false), None);
+    assert_eq!(policy(cpu, LoadedView, (12, 768), false), None);
+    for config in [
+        GgmlCpuGraphConfig {
+            backend: GgmlCpuGraphBackend::Gpu,
+            ..cpu
+        },
+        GgmlCpuGraphConfig {
+            use_scheduler: false,
+            ..cpu
+        },
+        GgmlCpuGraphConfig {
+            n_threads: Some(2),
+            ..cpu
+        },
+    ] {
+        assert_eq!(policy(config, LoadedView, (4, 384), false), None);
+    }
+}
+
 // Stock ggml CPU kernels need not be bit-identical across x86_64 runners:
 // AVX2 and AVX-512 builds reduce the F32 accumulations in different orders,
 // so an exact byte hash captured on one host fails on another. Bound the
@@ -88,22 +142,16 @@ fn exactly_addressable_preference(provider: ExecutionProvider) -> RequestBackend
 #[test]
 fn unified_offline_path_checkouts_combined_owner_instead_of_encoder_only_actor() {
     assert!(
-        whisper_should_checkout_unified_gpu_owner(false, false, true),
+        whisper_should_checkout_unified_owner(false, false, true),
         "offline unified GPU must skip the encoder-only actor so prelude cannot install a second TLS backend"
     );
-    assert!(!whisper_should_checkout_unified_gpu_owner(
-        true, false, true
-    ));
-    assert!(!whisper_should_checkout_unified_gpu_owner(
-        false, true, true
-    ));
-    assert!(!whisper_should_checkout_unified_gpu_owner(
-        false, false, false
-    ));
+    assert!(!whisper_should_checkout_unified_owner(true, false, true));
+    assert!(!whisper_should_checkout_unified_owner(false, true, true));
+    assert!(!whisper_should_checkout_unified_owner(false, false, false));
 }
 
 #[test]
-fn unified_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
+fn unified_gpu_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
     let direct_gpu = GgmlCpuGraphConfig {
         backend: GgmlCpuGraphBackend::Gpu,
         use_scheduler: false,

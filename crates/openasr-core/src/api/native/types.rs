@@ -325,6 +325,7 @@ pub struct NativeAsrRequestOptions {
     /// round-trip so the server rebuild does not drop
     /// `return_speaker_embeddings`.
     pub return_speaker_embeddings: bool,
+    pub speaker_embedding_policy: crate::api::backend::SpeakerEmbeddingPolicy,
     pub partial_results: bool,
     pub word_timestamps: bool,
     /// Opt-in `--word-timestamps=aligned` / `word_aligned` refinement tier;
@@ -365,6 +366,9 @@ impl NativeAsrRequestOptions {
         self
     }
 
+    /// Sets the native GGML CPU thread budget for this request, ahead of
+    /// `OPENASR_GGML_CPU_THREADS`. `None` uses the environment or workload
+    /// defaults. This does not cap process-wide concurrency.
     pub fn with_inference_threads(mut self, inference_threads: Option<u16>) -> Self {
         self.inference_threads = inference_threads;
         self
@@ -382,6 +386,14 @@ impl NativeAsrRequestOptions {
 
     pub fn with_diarize_speakers(mut self, diarize_speakers: Option<u8>) -> Self {
         self.diarize_speakers = diarize_speakers;
+        self
+    }
+
+    pub fn with_speaker_embedding_policy(
+        mut self,
+        policy: crate::api::backend::SpeakerEmbeddingPolicy,
+    ) -> Self {
+        self.speaker_embedding_policy = policy;
         self
     }
 
@@ -627,6 +639,7 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
             anonymous_diarize,
             return_speaker_embeddings,
             diarization_only,
+            speaker_embedding_policy,
             voice_id_segmenter,
             voice_id_embedder,
             diarize_speakers,
@@ -654,6 +667,7 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
                 diarize_speakers,
                 return_speaker_embeddings,
                 diarization_only,
+                speaker_embedding_policy,
                 partial_results: false,
                 word_timestamps,
                 word_timestamps_refine,

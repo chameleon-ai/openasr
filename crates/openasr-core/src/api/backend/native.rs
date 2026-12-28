@@ -1196,6 +1196,13 @@ impl PolicyResolvedNativeStreamingSession {
                 candidate_failure: None,
             };
         }
+        // Publish the session flag for this attempt so synchronous ggml calls
+        // and pinned runtime actors can stop an in-flight command. Do not arm
+        // it for control-only cleanup or leave it on the reused worker.
+        let _job_cancel = self
+            .cancellation_token
+            .as_ref()
+            .map(crate::ggml_runtime::InheritedJobCancelGuard::arm);
         let candidate = self.candidate().clone();
         let services = self.factory.execution_services();
         let _activation_reservation =
@@ -1882,6 +1889,7 @@ fn native_offline_request_to_transcription_request(
                 diarize_speakers,
                 return_speaker_embeddings,
                 diarization_only,
+                speaker_embedding_policy,
                 partial_results: _,
                 word_timestamps,
                 word_timestamps_refine,
@@ -1927,6 +1935,7 @@ fn native_offline_request_to_transcription_request(
         anonymous_diarize,
         return_speaker_embeddings,
         diarization_only,
+        speaker_embedding_policy,
         voice_id_segmenter,
         voice_id_embedder,
         diarize_speakers,
@@ -2895,6 +2904,10 @@ mod tests {
         );
         assert!(rebuilt.anonymous_diarize);
         assert!(rebuilt.return_speaker_embeddings);
+        assert_eq!(
+            rebuilt.speaker_embedding_policy,
+            crate::api::backend::SpeakerEmbeddingPolicy::Strict
+        );
 
         let rebuilt_default = native_offline_request_to_transcription_request(
             &pack,
@@ -4741,6 +4754,60 @@ mod tests {
     }
 
     #[test]
+    fn streaming_candidate_compute_observes_session_cancellation_without_leaking_it() {
+        use crate::ggml_runtime::{InheritedJobCancelGuard, thread_job_cancel_requested};
+
+        let (factory, _, _) = streaming_test_builder(false, false, false);
+        let execution_plan = streaming_auto_test_plan();
+        let (candidate_index, session) = PolicyResolvedNativeStreamingSession::construct_from(
+            factory.as_ref(),
+            &execution_plan,
+            0,
+        )
+        .unwrap();
+        let mut session = PolicyResolvedNativeStreamingSession {
+            factory,
+            execution_plan,
+            candidate_index,
+            session_id: session.session_id().to_string(),
+            session: Some(session),
+            terminal_error: None,
+            cancellation_token: None,
+            audio_started: false,
+            auxiliary_ready: false,
+        };
+        let caller_cancel = Arc::new(AtomicBool::new(false));
+        let _caller = InheritedJobCancelGuard::arm(&caller_cancel);
+        let session_cancel = Arc::new(AtomicBool::new(false));
+        session.set_cancellation_token(Arc::clone(&session_cancel));
+        session
+            .run_current(|_| {
+                assert!(!thread_job_cancel_requested());
+                session_cancel.store(true, Ordering::Release);
+                assert!(
+                    thread_job_cancel_requested(),
+                    "in-flight ggml compute must see the WS cancellation token"
+                );
+                Ok(())
+            })
+            .result
+            .unwrap();
+
+        assert!(!thread_job_cancel_requested());
+        caller_cancel.store(true, Ordering::Release);
+        assert!(
+            thread_job_cancel_requested(),
+            "the caller's flag was restored"
+        );
+        caller_cancel.store(false, Ordering::Release);
+        assert_eq!(
+            session.run_control_current(|_| thread_job_cancel_requested()),
+            Some(false),
+            "cleanup must run outside the canceled compute scope"
+        );
+    }
+
+    #[test]
     fn streaming_control_cleanup_cannot_overwrite_completed_execution_receipt() {
         let receipt = crate::NativeExecutionReceiptCollector::new();
         let builds = Arc::new(Mutex::new(Vec::new()));
@@ -4886,6 +4953,9 @@ mod tests {
                     .with_anonymous_diarize(true)
                     .with_diarize_speakers(Some(2))
                     .with_return_speaker_embeddings(true)
+                    .with_speaker_embedding_policy(
+                        crate::api::backend::SpeakerEmbeddingPolicy::BestEffort,
+                    )
                     .with_word_timestamps(true),
             )
             .with_voice_id_segmenter(crate::config::VoiceIdSegmenterPreference::Segmentation3_0)
@@ -4921,6 +4991,10 @@ mod tests {
         assert!(converted.anonymous_diarize);
         assert_eq!(converted.diarize_speakers, Some(2));
         assert!(converted.return_speaker_embeddings);
+        assert_eq!(
+            converted.speaker_embedding_policy,
+            crate::api::backend::SpeakerEmbeddingPolicy::BestEffort
+        );
         assert_eq!(converted.longform, Some(longform));
         assert_eq!(converted.display_file_name.as_deref(), Some("meeting.wav"));
     }

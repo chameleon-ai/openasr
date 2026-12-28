@@ -428,6 +428,14 @@ pub struct RumbleOptions {
     pub verbatim: Option<bool>,
 }
 
+/// Applies only to explicitly requested speaker vector exports, never to Voice ID matching.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakerEmbeddingPolicy {
+    #[default]
+    Strict,
+    BestEffort,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptionRequest {
     pub input_path: std::path::PathBuf,
@@ -493,6 +501,7 @@ pub struct TranscriptionRequest {
     /// structure can honor it.
     #[doc(hidden)]
     pub diarization_only: bool,
+    pub speaker_embedding_policy: SpeakerEmbeddingPolicy,
     /// Recording-level segmenter preference. Local callers may override the
     /// host default. Remote device requests inherit the host policy.
     #[doc(hidden)]
@@ -584,6 +593,7 @@ impl TranscriptionRequest {
             anonymous_diarize: false,
             return_speaker_embeddings: false,
             diarization_only: false,
+            speaker_embedding_policy: SpeakerEmbeddingPolicy::Strict,
             voice_id_segmenter: crate::config::VoiceIdSegmenterPreference::Auto,
             voice_id_embedder: crate::config::VoiceIdEmbedderPreference::ReDimNet2,
             diarize_speakers: None,
@@ -681,6 +691,9 @@ impl TranscriptionRequest {
         self
     }
 
+    /// Sets the native GGML CPU thread budget for this request, ahead of
+    /// `OPENASR_GGML_CPU_THREADS`. `None` uses the environment or workload
+    /// defaults. This does not cap process-wide concurrency.
     pub fn with_inference_threads(mut self, inference_threads: Option<u16>) -> Self {
         self.inference_threads = inference_threads;
         self
@@ -773,6 +786,11 @@ impl TranscriptionRequest {
     /// [`Transcription::diarization`](crate::Transcription::diarization).
     pub fn with_diarization_only(mut self, diarization_only: bool) -> Self {
         self.diarization_only = diarization_only;
+        self
+    }
+
+    pub fn with_speaker_embedding_policy(mut self, policy: SpeakerEmbeddingPolicy) -> Self {
+        self.speaker_embedding_policy = policy;
         self
     }
 
@@ -1081,6 +1099,8 @@ pub struct SpeakerEmbeddingSpace {
 pub struct SpeakerEmbeddingPayload {
     pub space: SpeakerEmbeddingSpace,
     pub vectors: BTreeMap<String, Vec<f32>>,
+    /// Recording-local labels and machine-readable reasons, only for best-effort exports.
+    pub omitted: BTreeMap<String, &'static str>,
 }
 
 impl SpeakerEmbeddingPayload {
@@ -1091,12 +1111,22 @@ impl SpeakerEmbeddingPayload {
         timeline: &crate::diarize::contract::SpeakerTimeline,
         embedder: &dyn crate::diarize::embed::SpeakerEmbedder,
     ) -> Result<Option<Self>, BackendError> {
-        if timeline.centroids.is_empty() {
+        if timeline.centroids.is_empty() || embedder.identity().is_none() {
             return Ok(None);
         }
-        let Some(identity) = embedder.identity() else {
-            return Ok(None);
-        };
+        Self::export(timeline, embedder, SpeakerEmbeddingPolicy::Strict).map(Some)
+    }
+
+    fn export(
+        timeline: &crate::diarize::contract::SpeakerTimeline,
+        embedder: &dyn crate::diarize::embed::SpeakerEmbedder,
+        policy: SpeakerEmbeddingPolicy,
+    ) -> Result<Self, BackendError> {
+        let identity = embedder
+            .identity()
+            .ok_or_else(|| BackendError::NativeFailClosed {
+                reason: "Speaker embedding identity unavailable.".into(),
+            })?;
         let expected_dim = identity.embedding_dim;
         if embedder.embedding_dim() != expected_dim {
             return Err(speaker_embedding_dimension_mismatch(
@@ -1118,7 +1148,7 @@ impl SpeakerEmbeddingPayload {
                 .map(|component| component * component)
                 .sum::<f32>()
                 .sqrt();
-            if (norm - 1.0).abs() > 1e-3 {
+            if !norm.is_finite() || (norm - 1.0).abs() > 1e-3 {
                 return Err(BackendError::NativeFailClosed {
                     reason: format!(
                         "Speaker embedding L2 norm {norm} is outside 1.0 ± 0.001; refusing to claim l2 normalization."
@@ -1127,7 +1157,20 @@ impl SpeakerEmbeddingPayload {
             }
             vectors.insert(speaker_id.label(), embedding.0.clone());
         }
-        Ok(Some(Self {
+        let mut omitted = BTreeMap::new();
+        for turn in &timeline.turns {
+            let label = turn.speaker.label();
+            if !vectors.contains_key(&label) {
+                if policy == SpeakerEmbeddingPolicy::Strict {
+                    return Err(BackendError::NativeFailClosed {
+                        reason: format!("insufficient clean speech to export a vector for {label}"),
+                    });
+                }
+                omitted.insert(label, "insufficient_clean_speech");
+            }
+        }
+        Ok(Self {
+            omitted,
             space: SpeakerEmbeddingSpace {
                 model_id: identity.catalog_model_id,
                 pack_fingerprint: identity.pack_fingerprint,
@@ -1135,7 +1178,7 @@ impl SpeakerEmbeddingPayload {
                 normalization: SpeakerEmbeddingNormalization::L2,
             },
             vectors,
-        }))
+        })
     }
 }
 

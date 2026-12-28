@@ -272,6 +272,10 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ("ggml_runtime/cpu_graph.rs", "try_reserve_invocation"),
     ("device/pack_weight_residency.rs", "attach_receipt"),
     ("models/native_execution_services.rs", "attach_receipt"),
+    (
+        "models/native_execution_services/session.rs",
+        "try_allocate_transaction",
+    ),
     ("models/cohere/ggml_executor.rs", "try_allocate_transaction"),
     ("models/dolphin/executor.rs", "try_allocate_transaction"),
     ("models/firered_aed/executor.rs", "try_allocate_transaction"),
@@ -305,13 +309,13 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "models/prepared_runtime_cache.rs",
         "try_allocate_transaction",
     ),
-    ("models/qwen/ggml_executor.rs", "try_allocate_transaction"),
     (
         "models/qwen/forced_aligner_runtime.rs",
         "try_allocate_transaction",
     ),
     ("models/qwen/kv_cache.rs", "try_allocate"),
     ("models/sensevoice/executor.rs", "try_allocate_transaction"),
+    ("models/s2t/executor.rs", "try_allocate_transaction"),
     ("models/system_memory_owner.rs", "try_allocate"),
     ("models/system_memory_owner.rs", "try_allocate_transaction"),
     (
@@ -551,6 +555,7 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         ("models/qwen/ggml_executor.rs", "Qwen3AsrDecoderRuntimePool"),
         ("models/qwen/ggml_executor.rs", "Qwen3AsrRuntimeOwnerPool"),
         ("models/sensevoice/executor.rs", "SenseVoiceRuntimePool"),
+        ("models/s2t/executor.rs", "RuntimePool"),
         ("models/wav2vec2_ctc/executor.rs", "Wav2Vec2RuntimePool"),
         (
             "models/whisper/ggml_executor.rs",
@@ -719,7 +724,7 @@ fn resident_footprint_inventory_is_complete() {
     let descriptors = registry.descriptors();
     assert_eq!(
         descriptors.len(),
-        19,
+        20,
         "the live ASR inventory must have one resident footprint row per architecture"
     );
 

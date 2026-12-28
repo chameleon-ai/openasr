@@ -140,6 +140,12 @@ impl<R: 'static> Drop for PinnedRuntimeActorInner<R> {
         // is load-bearing: it proves R and its memory lease were destroyed on
         // the owner thread before clear/evict returns.
         let _ = self.sender.send(ActorCommand::Shutdown);
+        self.join_worker();
+    }
+}
+
+impl<R: 'static> PinnedRuntimeActorInner<R> {
+    fn join_worker(&self) {
         let worker = self
             .worker
             .lock()
@@ -325,6 +331,15 @@ impl<R: 'static> PinnedRuntimeActor<R> {
 
     fn is_alive(&self) -> bool {
         self.inner.alive.load(Ordering::Acquire)
+    }
+
+    /// A failed job marks the actor dead before sending its reply. A cache
+    /// journal can retain the command handle past checkout return, so a
+    /// session must not rely on last-handle drop to finish native destruction.
+    pub(crate) fn join_if_terminated(&self) {
+        if !self.is_alive() {
+            self.inner.join_worker();
+        }
     }
 
     fn record_receipt_reuse(&self) {
@@ -1582,6 +1597,124 @@ mod tests {
         dropped_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("queued shutdown must drop the runtime on its owner thread");
+    }
+
+    #[test]
+    fn inference_threads_reuse_one_cached_runner_and_restore_environment() {
+        use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlCpuGraphConfig};
+        use crate::models::graph_runtime_config::install_request_inference_threads_override;
+        use crate::models::native_execution_services::current_execution_lane_key;
+        let services = test_native_execution_services();
+        let _root = install_native_execution_services(&services);
+        let pool = AdmittedPinnedRuntimeActorCheckoutPool::new(
+            "thread-budget-cache",
+            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(3, 96, 1),
+        );
+        let builds = Arc::new(AtomicUsize::new(0));
+        crate::test_process_env::with_test_process_env(
+            [(GgmlCpuGraphConfig::THREADS_ENV, Some("8".into()))],
+            || {
+                for (budget, expected) in [
+                    (Some(3), 3),
+                    (Some(2), 2),
+                    (None, 8),
+                    (Some(3), 3),
+                    (None, 8),
+                ] {
+                    let _threads = install_request_inference_threads_override(budget);
+                    let backend = GgmlCpuGraphBackend::Cpu;
+                    let count = Arc::clone(&builds);
+                    let actor = pool
+                        .checkout_or_try_build_with(
+                            current_execution_lane_key(backend),
+                            || Ok::<_, String>((32, ())),
+                            move |()| {
+                                count.fetch_add(1, Ordering::SeqCst);
+                                let config =
+                                    crate::models::qwen::qwen_decoder_graph_config(backend);
+                                assert_eq!(config.n_threads, Some(8));
+                                let runner =
+                                    crate::ggml_runtime::GgmlCpuGraphRunner::new(config).unwrap();
+                                Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                                    runner, 32,
+                                ))
+                            },
+                            |error| error.to_string(),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        actor
+                            .call_mut(|runner| {
+                                assert_eq!(runner.compute_add_f32(&[1.0], &[2.0]).unwrap(), [3.0]);
+                                runner.applied_cpu_threads_for_test()
+                            })
+                            .unwrap(),
+                        expected
+                    );
+                }
+            },
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn actor_inference_threads_follow_build_and_each_concurrent_caller() {
+        use crate::models::graph_runtime_config::{
+            install_request_inference_threads_override, request_inference_threads_override,
+        };
+        let services = test_native_execution_services();
+        let actor = {
+            let _root = install_native_execution_services(&services);
+            let _threads = install_request_inference_threads_override(Some(3));
+            PinnedRuntimeActor::spawn("thread-budget", || {
+                Ok::<_, String>(owner(
+                    request_inference_threads_override().unwrap_or_default(),
+                    16,
+                    Arc::new(AtomicUsize::new(0)),
+                ))
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            actor
+                .call_mut(|runtime| (runtime.value.get(), request_inference_threads_override()))
+                .unwrap(),
+            (3, None)
+        );
+        let barrier = Arc::new(Barrier::new(3));
+        thread::scope(|scope| {
+            for budget in [Some(2), Some(5), None] {
+                let actor = actor.clone();
+                let services = services.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    let _root = install_native_execution_services(&services);
+                    let _threads = install_request_inference_threads_override(budget);
+                    barrier.wait();
+                    assert_eq!(
+                        actor
+                            .call_mut(|_| request_inference_threads_override())
+                            .unwrap(),
+                        budget
+                    );
+                    assert_eq!(
+                        actor
+                            .call_mut_fallible(|_| Ok::<_, String>(
+                                request_inference_threads_override()
+                            ))
+                            .unwrap()
+                            .unwrap(),
+                        budget
+                    );
+                });
+            }
+        });
+        assert_eq!(
+            actor
+                .call_mut(|_| request_inference_threads_override())
+                .unwrap(),
+            None
+        );
     }
 
     /// The owner thread runs graph compute for whichever request currently
