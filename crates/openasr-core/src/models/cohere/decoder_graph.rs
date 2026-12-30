@@ -709,6 +709,12 @@ impl Seq2SeqGreedyDecodeStepExecutor for CohereDecoderGraphStepExecutor<'_> {
     }
 }
 
+enum CohereDecoderWeightSource<'a> {
+    Uploaded,
+    Preflight(&'a GgufRuntimeSourcePreflight),
+    SharedCpu(GgmlLoadedWeightContext),
+}
+
 impl CohereDecoderGraphRuntime {
     pub(crate) fn quoted_retained_system_memory_bytes(
         metadata: CohereTranscribeExecutionMetadata,
@@ -768,9 +774,29 @@ impl CohereDecoderGraphRuntime {
             backend,
             prefer_cpu_backend,
             1,
-            Some(preflight),
+            CohereDecoderWeightSource::Preflight(preflight),
             DeviceGreedyStepOutputMode::FullLogits,
             reuse_mode,
+        )
+    }
+
+    pub(super) fn new_with_shared_cpu_weights(
+        decoder_weights: &CohereTranscribeDecoderWeights,
+        metadata: CohereTranscribeExecutionMetadata,
+        decoder_state: Seq2SeqDecoderState,
+        loaded_weights: GgmlLoadedWeightContext,
+    ) -> Result<Self, CohereDecoderGraphError> {
+        Self::new_with_n_seq_impl(
+            decoder_weights,
+            metadata,
+            decoder_state,
+            metadata.decoder_d_model,
+            GgmlCpuGraphBackend::Cpu,
+            false,
+            1,
+            CohereDecoderWeightSource::SharedCpu(loaded_weights),
+            DeviceGreedyStepOutputMode::FullLogits,
+            GgmlDecodeReuseMode::FreshGraph,
         )
     }
 
@@ -811,7 +837,7 @@ impl CohereDecoderGraphRuntime {
             backend,
             prefer_cpu_backend,
             1,
-            None,
+            CohereDecoderWeightSource::Uploaded,
             DeviceGreedyStepOutputMode::FullLogits,
             reuse_mode,
         )
@@ -835,7 +861,7 @@ impl CohereDecoderGraphRuntime {
             backend,
             prefer_cpu_backend,
             n_seq,
-            None,
+            CohereDecoderWeightSource::Uploaded,
             DeviceGreedyStepOutputMode::FullLogits,
             GgmlDecodeReuseMode::FreshGraph,
         )
@@ -859,7 +885,7 @@ impl CohereDecoderGraphRuntime {
             backend,
             prefer_cpu_backend,
             n_seq,
-            None,
+            CohereDecoderWeightSource::Uploaded,
             DeviceGreedyStepOutputMode::FullLogits,
             reuse_mode,
         )
@@ -874,7 +900,7 @@ impl CohereDecoderGraphRuntime {
         backend: GgmlCpuGraphBackend,
         prefer_cpu_backend: bool,
         n_seq: usize,
-        runtime_preflight: Option<&GgufRuntimeSourcePreflight>,
+        weight_source: CohereDecoderWeightSource<'_>,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
         reuse_mode: GgmlDecodeReuseMode,
     ) -> Result<Self, CohereDecoderGraphError> {
@@ -920,13 +946,15 @@ impl CohereDecoderGraphRuntime {
                     config.graph_size,
                 ));
         let runner = GgmlCpuGraphRunner::new(config).map_err(build_err("runner_init"))?;
-        let loaded_weights = runtime_preflight
-            .map(|preflight| {
+        let loaded_weights = match weight_source {
+            CohereDecoderWeightSource::Uploaded => None,
+            CohereDecoderWeightSource::Preflight(preflight) => Some(
                 runner
                     .load_gguf_weight_context_from_preflight(preflight)
-                    .map_err(build_err("load_gguf_weight_context"))
-            })
-            .transpose()?;
+                    .map_err(build_err("load_gguf_weight_context"))?,
+            ),
+            CohereDecoderWeightSource::SharedCpu(loaded) => Some(loaded),
+        };
         let arena_state = build_cohere_decoder_arena_state(
             &runner,
             loaded_weights.as_ref(),
@@ -4136,7 +4164,7 @@ mod tests {
                 GgmlCpuGraphBackend::Cpu,
                 false,
                 1,
-                None,
+                CohereDecoderWeightSource::Uploaded,
                 DeviceGreedyStepOutputMode::DeviceTop1,
                 GgmlDecodeReuseMode::FreshGraph,
             )

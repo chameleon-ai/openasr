@@ -523,7 +523,7 @@ impl GgmlLaneDecodeEvidence {
     /// HIP and Vulkan local-dev qualification passed real-family token
     /// evidence.v1 with resident-KV graphs. Compact first-max stays unproven,
     /// so the planner keeps FullLogits while authorizing reusable graphs.
-    const fn discrete_gpu_reusable_full_logits() -> Self {
+    const fn gpu_reusable_full_logits() -> Self {
         Self {
             compact_selector: GgmlLaneCompactSelectorEvidence::unknown(),
             reuse: GgmlLaneReuseEvidence::validated(),
@@ -567,7 +567,11 @@ impl GgmlLaneDecodeEvidence {
     }
 }
 
-const GGML_DECODE_LANE_EVIDENCE_REVISION: u64 = 2;
+// Scope the new graph contract to Metal. Receipts for other lanes still
+// describe the same policy and remain comparable to their existing evidence.
+const fn decode_lane_evidence_revision(metal: bool) -> u64 {
+    if metal { 3 } else { 2 }
+}
 
 /// Conditional planner policy for an admitted provider lane, not proof that a
 /// device exists or that a particular request executed on it. Qualification
@@ -575,12 +579,15 @@ const GGML_DECODE_LANE_EVIDENCE_REVISION: u64 = 2;
 pub(crate) fn provider_decode_reuse_policy(
     provider: ExecutionProvider,
 ) -> (GgmlDecodeReuseMode, u64) {
-    let evidence = if discrete_gpu_reuse_is_proven(provider) {
-        GgmlLaneDecodeEvidence::discrete_gpu_reusable_full_logits()
+    let evidence = if gpu_reuse_is_proven(provider) {
+        GgmlLaneDecodeEvidence::gpu_reusable_full_logits()
     } else {
         GgmlLaneDecodeEvidence::unknown()
     };
-    (evidence.reuse.mode(), GGML_DECODE_LANE_EVIDENCE_REVISION)
+    (
+        evidence.reuse.mode(),
+        decode_lane_evidence_revision(provider == ExecutionProvider::Metal),
+    )
 }
 
 fn lane_decode_evidence_for_preference(
@@ -632,14 +639,14 @@ fn lane_decode_evidence_for_backend_capabilities(
     if capabilities.supports_native_argmax_first_op() && native_first_max_compact_is_proven(backend)
     {
         GgmlLaneDecodeEvidence::cpu_native_first_max_token()
-    } else if discrete_gpu_reuse_is_proven(provider) {
-        GgmlLaneDecodeEvidence::discrete_gpu_reusable_full_logits()
+    } else if gpu_reuse_is_proven(provider) {
+        GgmlLaneDecodeEvidence::gpu_reusable_full_logits()
     } else {
         GgmlLaneDecodeEvidence::unknown()
     }
 }
 
-const fn discrete_gpu_reuse_is_proven(provider: ExecutionProvider) -> bool {
+const fn gpu_reuse_is_proven(provider: ExecutionProvider) -> bool {
     // HIP gfx1200 local-dev qualification passed real-family token evidence.v1
     // with capture-on. Vulkan on the same GPU is capture-unsupported, but
     // keeping the ggml graph (ReusableGraph) is still far cheaper than
@@ -647,9 +654,13 @@ const fn discrete_gpu_reuse_is_proven(provider: ExecutionProvider) -> bool {
     // first-max stays unproven. CUDA on sm_86 produced the same JFK/longform
     // CUDA0 transcripts as the Vulkan reusable lane; leaving it FreshGraph
     // was a 2-8x RTF regression versus the 0.1.36 reusable CUDA sidecar.
+    // Metal also reuses the graph, without requiring capture or compact output.
     matches!(
         provider,
-        ExecutionProvider::Hip | ExecutionProvider::Vulkan | ExecutionProvider::Cuda
+        ExecutionProvider::Hip
+            | ExecutionProvider::Vulkan
+            | ExecutionProvider::Cuda
+            | ExecutionProvider::Metal
     )
 }
 
@@ -804,12 +815,8 @@ impl GgmlCpuGraphBackend {
     /// GPU-class backends (Metal and the generic discrete-GPU lane:
     /// HIP/CUDA/Vulkan), as opposed to the CPU backend.
     ///
-    /// These run the decode graph on a single GPU backend (no CPU-fallback
-    /// scheduler) and can build a fixed-span-KV decode graph once and reuse it
-    /// across tokens — each token re-encodes only the refreshed inputs. The CPU
-    /// compute path mis-recomputes such an in-place-KV reused graph (and so does
-    /// the multi-backend scheduler path, whose `sched_alloc_graph` drops the
-    /// per-token inputs), so both must rebuild every token instead.
+    /// This is a placement classification, not a graph reuse capability.
+    /// Only the resolved decode plan authorizes persistent KV writes.
     pub fn is_gpu_class(self) -> bool {
         matches!(self, Self::Metal | Self::Gpu)
     }
@@ -1300,7 +1307,7 @@ impl ResolvedFamilyRuntimeInput {
         // Compact native first-max requires both a live `supports_op`
         // declaration for GGML_OP_ARGMAX_FIRST and proven evidence
         // dimensions. Metal stays FullLogits because it does not support the
-        // op. CUDA, HIP, and Vulkan reuse is proven on local-dev qualification,
+        // op. Metal, CUDA, HIP, and Vulkan have independent reuse evidence,
         // so those lanes get ReusableGraph under FullLogits. Vulkan remains
         // capture-unsupported (no native executable cache) but still reuses
         // the ggml graph. Generic first/last-max
@@ -1314,7 +1321,7 @@ impl ResolvedFamilyRuntimeInput {
             native_gqa: resolve_native_gqa_capability(preference.as_ref(), backend),
             output_contract,
             decode_evidence: evidence,
-            evidence_revision: GGML_DECODE_LANE_EVIDENCE_REVISION,
+            evidence_revision: decode_lane_evidence_revision(backend == GgmlCpuGraphBackend::Metal),
             output_plan: plan_decode_output(output_contract, evidence, logits_consumers),
             reuse_mode: evidence.reuse.mode(),
         }
@@ -1342,6 +1349,18 @@ impl ResolvedFamilyRuntimeInput {
             ),
             ..self
         }
+    }
+
+    /// Only the qualified offline seq2seq plan can reuse CPU graphs. Keep the
+    /// provider default fresh: reuse also admits batch and device-only paths
+    /// that do not share this single-sequence KV contract. Unlike the LLM
+    /// specialization, preserve both compact and host-logit selection.
+    pub(crate) fn for_serial_cpu_seq2seq(mut self) -> Self {
+        if self.backend == GgmlCpuGraphBackend::Cpu {
+            self.decode_evidence.reuse = GgmlLaneReuseEvidence::validated();
+            self.reuse_mode = self.decode_evidence.reuse.mode();
+        }
+        self
     }
 
     /// Specialize a serial, resident-KV CPU decoder without authorizing reuse
@@ -4038,6 +4057,9 @@ impl GgmlCpuGraphRunner {
     /// Only the backing allocation survives a step. Graph, inputs (including
     /// the full host KV prefix), and selection evidence are rebuilt each time.
     /// The caller must release the pool when the decode session ends.
+    // Retained by this fork for the stock-ggml Metal scratch path; upstream's
+    // Metal reusable-graph path no longer calls it in production.
+    #[allow(dead_code)]
     pub(crate) fn start_fresh_decode_step(&mut self) -> GgmlCpuGraphBuilder<'_> {
         self.start_transient_graph(true)
     }
@@ -10901,6 +10923,13 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         }
     }
 
+    /// KV roots are registered at construction. At a request boundary rebuild
+    /// an uninstrumented graph once if the next caller needs a compute witness;
+    /// never infer KV writes after the fact or mint graph IDs on ordinary calls.
+    pub(crate) fn needs_lifecycle_instrumentation(&self) -> bool {
+        self.lifecycle.is_none() && super::current_graph_lifecycle_collector().is_some()
+    }
+
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned_after_failed_compute
             || self
@@ -14887,7 +14916,6 @@ impl GgmlBackendBufferGuard {
             false,
             native_allocate,
         )?;
-        residency.attach_receipt();
         Ok((buffer, residency))
     }
 }
@@ -15152,12 +15180,6 @@ fn maybe_allocate_weight_buffer_from_host_ptr(
     let Some(buffer) = attempt.ok() else {
         return Ok(None);
     };
-    // The pack-level receipt is attached only after this stage's native
-    // HOST_IMPORT succeeded; the shared residency Arc makes the attach happen
-    // once across all co-located contexts/backends.
-    if let Some(residency) = residency.as_ref() {
-        residency.attach_receipt();
-    }
     Ok(Some((buffer, mmap, residency)))
 }
 
@@ -17618,6 +17640,53 @@ mod tests {
     }
 
     #[test]
+    fn serial_cpu_seq2seq_preserves_selection_and_requires_every_reuse_proof() {
+        use super::{
+            GgmlDecodeLogitsConsumers, GgmlDecodeReuseMode, GgmlLaneEvidence::Unknown,
+            GgmlLaneReuseEvidence, RequestBackendPreference, ResolvedFamilyRuntimeInput,
+        };
+        let cpu = ResolvedFamilyRuntimeInput::resolve(
+            Some(RequestBackendPreference::CpuOnly),
+            AutoGpuPolicy::AllBackends,
+        );
+        for plan in [
+            cpu,
+            cpu.with_logits_consumers(GgmlDecodeLogitsConsumers::none().with_suppression(true)),
+        ] {
+            let serial = plan.for_serial_cpu_seq2seq();
+            assert_eq!(plan.reuse_mode(), GgmlDecodeReuseMode::FreshGraph);
+            assert_eq!(serial.reuse_mode(), GgmlDecodeReuseMode::ReusableGraph);
+            assert_eq!(serial.output_plan(), plan.output_plan());
+            assert_eq!(serial.output_contract(), plan.output_contract());
+        }
+        let proof = cpu.for_serial_cpu_seq2seq().decode_evidence.reuse;
+        for incomplete in [
+            GgmlLaneReuseEvidence {
+                persistent_input_refresh: Unknown,
+                ..proof
+            },
+            GgmlLaneReuseEvidence {
+                persistent_output_refresh: Unknown,
+                ..proof
+            },
+            GgmlLaneReuseEvidence {
+                reusable_kv_graph: Unknown,
+                ..proof
+            },
+            GgmlLaneReuseEvidence {
+                scheduler_compatibility: Unknown,
+                ..proof
+            },
+            GgmlLaneReuseEvidence {
+                capture_compatibility: Unknown,
+                ..proof
+            },
+        ] {
+            assert_eq!(incomplete.mode(), GgmlDecodeReuseMode::FreshGraph);
+        }
+    }
+
+    #[test]
     fn decode_output_planner_is_explicit_and_fail_closed() {
         use super::{
             GgmlDecodeOutputContract, GgmlDecodeOutputPlan, GgmlLaneDecodeEvidence,
@@ -17951,9 +18020,8 @@ mod tests {
             ));
             assert_eq!(resolved.output_plan(), GgmlDecodeOutputPlan::FullLogits);
             // Fake Exact ids such as "Hip0" do not match a live ROCm/Vulkan
-            // device, so this fixture still sees Unknown reuse. Live HIP and
-            // Vulkan Exact routes are covered by
-            // live_hip_or_vulkan_accelerated_authorizes_reusable_full_logits.
+            // device, so this fixture still sees Unknown reuse. Live routes are
+            // covered by live_qualified_gpu_authorizes_reusable_full_logits.
             assert_eq!(resolved.reuse_mode(), GgmlDecodeReuseMode::FreshGraph);
             assert!(!resolved.decode_evidence.reuse.is_validated());
             assert_eq!(
@@ -18000,7 +18068,14 @@ mod tests {
                     evidence.reuse.mode(),
                     "{provider:?} argmax={native_argmax}"
                 );
-                assert_eq!(revision, super::GGML_DECODE_LANE_EVIDENCE_REVISION);
+                assert_eq!(
+                    revision,
+                    if backend == GgmlCpuGraphBackend::Metal {
+                        3
+                    } else {
+                        2
+                    }
+                );
                 if matches!(
                     provider,
                     ExecutionProvider::Unknown | ExecutionProvider::Accelerator
@@ -18012,7 +18087,7 @@ mod tests {
     }
 
     #[test]
-    fn live_hip_vulkan_or_cuda_accelerated_authorizes_reusable_full_logits() {
+    fn live_qualified_gpu_authorizes_reusable_full_logits() {
         use super::{
             GgmlDecodeOutputContract, GgmlDecodeOutputPlan, GgmlDecodeReuseMode,
             RequestBackendPreference, ResolvedFamilyRuntimeInput,
@@ -18027,14 +18102,13 @@ mod tests {
             .filter(|device| {
                 matches!(
                     ExecutionProvider::from_backend_name(&device.name),
-                    ExecutionProvider::Hip | ExecutionProvider::Vulkan | ExecutionProvider::Cuda
+                    ExecutionProvider::Hip
+                        | ExecutionProvider::Vulkan
+                        | ExecutionProvider::Cuda
+                        | ExecutionProvider::Metal
                 )
             })
             .collect::<Vec<_>>();
-        if live.is_empty() {
-            return;
-        }
-
         for device in live {
             let provider = ExecutionProvider::from_backend_name(&device.name);
             let resolved = ResolvedFamilyRuntimeInput::resolve_with_output_contract(
@@ -19103,6 +19177,8 @@ mod tests {
 
     #[test]
     fn same_shape_persistent_graph_reuses_until_shape_changes() {
+        let request = GgmlGraphLifecycleCollector::new();
+        let _trace = request.install();
         let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
             .expect("cpu graph runner should initialize");
         let mut reuse = super::GgmlSameShapePersistentGraph::default();
@@ -19126,6 +19202,7 @@ mod tests {
             vec![1.0, 4.0, 9.0, 16.0]
         );
 
+        assert_eq!(request.graph_build_count(), 1);
         let (graph, reused) = reuse
             .builder_for_shape(&mut runner, shape)
             .expect("second same-shape open");
@@ -19137,11 +19214,17 @@ mod tests {
             graph.compute_output_f32(out, 4).expect("compute 2"),
             vec![4.0, 4.0, 25.0, 0.25]
         );
+        assert_eq!(
+            request.graph_build_count(),
+            1,
+            "stable steps must not rebuild"
+        );
 
         let (graph, reused) = reuse
             .builder_for_shape(&mut runner, super::GgmlGraphShapeKey::new(2, 1, 0, 0))
             .expect("shape change must rebuild");
         assert!(!reused, "a new shape must not reuse the previous session");
+        assert_eq!(request.graph_build_count(), 2);
         let input = graph
             .new_tensor_2d_f32(2, 1, "input")
             .expect("resized input");
@@ -19246,6 +19329,11 @@ mod tests {
         let mut session = runner
             .start_persistent_graph_session_with_node_capacity(4_096)
             .expect("reuse-sized session must park the idle runner context");
+        assert_eq!(
+            session._context.mem_size(),
+            GgmlCpuGraphConfig::metadata_context_bytes(4_096),
+            "a smaller session must not inherit the oversized prefill arena"
+        );
         assert_eq!(
             runner.runner_graph_context_bytes_for_test(),
             0,

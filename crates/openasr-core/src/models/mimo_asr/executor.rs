@@ -12,6 +12,9 @@
 
 #![allow(dead_code)]
 
+mod cpu;
+use crate::models::native_execution_services::session::Stage;
+use cpu::Tokenizer;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -25,10 +28,6 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlDecodeOutputPlan, GgmlNativeGqaCapability, RequestBackendPreference,
     ResolvedFamilyRuntimeInput,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
-};
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
@@ -39,6 +38,8 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
 };
+use crate::models::native_execution_services::session::{SessionCheckout, SessionPool};
+use crate::models::native_execution_services::session::{SessionError, SessionPoolLimits};
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::qwen::{
     Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
@@ -137,7 +138,7 @@ struct MimoAsrPreparedRuntime {
     encoder_runtime: MimoAudiotokEncoderRuntime,
     inlocal_runtime: MimoInputLocalRuntime,
     decoder: MimoLlmDecoderRuntime,
-    tokenizer: MimoAsrTokenizer,
+    tokenizer: Tokenizer,
     /// CPU exact-oracle RVQ tables. Accelerated lanes retain their host copy
     /// inside `encoder_runtime` for the same strict-first score oracle.
     codebooks: Option<MimoRvqCodebooks>,
@@ -167,9 +168,9 @@ type MimoAsrPreparedRuntimeCacheKey = (
 );
 
 type MimoAsrPreparedRuntimePool =
-    AdmittedPinnedRuntimeActorCheckoutPool<MimoAsrPreparedRuntimeCacheKey, MimoAsrPreparedRuntime>;
+    SessionPool<MimoAsrPreparedRuntimeCacheKey, MimoAsrPreparedRuntime>;
 type MimoAsrPreparedRuntimeActor =
-    PinnedRuntimeActorCheckout<MimoAsrPreparedRuntimeCacheKey, MimoAsrPreparedRuntime>;
+    SessionCheckout<MimoAsrPreparedRuntimeCacheKey, MimoAsrPreparedRuntime>;
 
 const MIMO_ASR_RUNTIME_MAX_IDLE_ENTRIES: usize = 2;
 const MIMO_ASR_RUNTIME_MAX_INSTANCES_PER_KEY: usize = 2;
@@ -177,6 +178,7 @@ const MIMO_ASR_RUNTIME_MAX_INSTANCES_PER_KEY: usize = 2;
 #[derive(Clone)]
 pub(crate) struct MimoAsrGgmlExecutor {
     prepared_runtimes: Arc<MimoAsrPreparedRuntimePool>,
+    cpu: Arc<cpu::CpuCache>,
 }
 
 impl std::fmt::Debug for MimoAsrGgmlExecutor {
@@ -190,22 +192,40 @@ impl std::fmt::Debug for MimoAsrGgmlExecutor {
 impl Default for MimoAsrGgmlExecutor {
     fn default() -> Self {
         Self {
-            prepared_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            cpu: Arc::new(cpu::CpuCache::new(runtime_limits())),
+            prepared_runtimes: Arc::new(SessionPool::new(
                 "openasr-mimo-asr-runtime-owner",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-                    MIMO_ASR_RUNTIME_MAX_IDLE_ENTRIES,
-                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                    MIMO_ASR_RUNTIME_MAX_INSTANCES_PER_KEY,
-                ),
+                runtime_limits(),
             )),
         }
     }
+}
+
+fn runtime_limits() -> SessionPoolLimits {
+    SessionPoolLimits::new(
+        MIMO_ASR_RUNTIME_MAX_IDLE_ENTRIES,
+        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+        MIMO_ASR_RUNTIME_MAX_INSTANCES_PER_KEY,
+    )
+}
+
+fn build_tokenizer(
+    preflight: &crate::GgufRuntimeSourcePreflight,
+) -> Result<MimoAsrTokenizer, MimoAsrExecutorError> {
+    let special_tokens = parse_mimo_special_tokens(&preflight.metadata)
+        .map_err(|e| contract_error(e.to_string()))?;
+    MimoAsrTokenizer::from_gguf_metadata(&preflight.metadata, special_tokens).map_err(
+        |error: NativeAsrError| MimoAsrExecutorError::TokenizerBuildFailed {
+            reason: error.to_string(),
+        },
+    )
 }
 
 impl MimoAsrPreparedRuntime {
     fn quoted_system_memory_bytes(
         preflight: &crate::GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
+        shared_tokenizer: bool,
     ) -> Result<(u64, u64), MimoAsrExecutorError> {
         let llm_metadata = parse_mimo_llm_metadata(&preflight.metadata)
             .map_err(|error| contract_error(error.to_string()))?;
@@ -230,8 +250,12 @@ impl MimoAsrPreparedRuntime {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let tokenizer = MimoAsrTokenizer::quoted_retained_system_memory_bytes(&preflight.metadata)
-            .map_err(capacity_error)?;
+        let tokenizer = if shared_tokenizer {
+            0
+        } else {
+            MimoAsrTokenizer::quoted_retained_system_memory_bytes(&preflight.metadata)
+                .map_err(capacity_error)?
+        };
         let mel = MimoMelFrontendPlan::quoted_retained_system_memory_bytes(&mel_metadata)
             .map_err(capacity_error)?;
         let encoder = MimoAudiotokEncoderRuntime::quoted_retained_system_memory_bytes(
@@ -285,9 +309,12 @@ impl MimoAsrPreparedRuntime {
                 self.decoder
                     .retained_system_memory_bytes()
                     .map_err(capacity_error)?,
-                self.tokenizer
-                    .retained_system_memory_bytes()
-                    .map_err(capacity_error)?,
+                match &self.tokenizer {
+                    Tokenizer::Owned(tokenizer) => tokenizer
+                        .retained_system_memory_bytes()
+                        .map_err(capacity_error)?,
+                    Tokenizer::Shared(_) => 0,
+                },
                 self.codebooks
                     .as_ref()
                     .map(MimoRvqCodebooks::retained_system_memory_bytes)
@@ -318,6 +345,7 @@ impl MimoAsrPreparedRuntime {
     fn build(
         preflight: &crate::GgufRuntimeSourcePreflight,
         resolved_runtime: ResolvedFamilyRuntimeInput,
+        tokenizer: Tokenizer,
     ) -> Result<Self, MimoAsrExecutorError> {
         let backend = resolved_runtime.backend();
         let llm_metadata = parse_mimo_llm_metadata(&preflight.metadata).map_err(|error| {
@@ -339,17 +367,6 @@ impl MimoAsrPreparedRuntime {
             })?;
         let mel_metadata = parse_mimo_mel_metadata(&preflight.metadata).map_err(|error| {
             MimoAsrExecutorError::RuntimeContractViolation {
-                reason: error.to_string(),
-            }
-        })?;
-        let special_tokens = parse_mimo_special_tokens(&preflight.metadata).map_err(|error| {
-            MimoAsrExecutorError::RuntimeContractViolation {
-                reason: error.to_string(),
-            }
-        })?;
-        let tokenizer = MimoAsrTokenizer::from_gguf_metadata(&preflight.metadata, special_tokens)
-            .map_err(|error: NativeAsrError| {
-            MimoAsrExecutorError::TokenizerBuildFailed {
                 reason: error.to_string(),
             }
         })?;
@@ -515,7 +532,7 @@ fn mimo_native_gqa_candidate(
 }
 
 impl MimoAsrGgmlExecutor {
-    fn map_actor_error(error: PinnedRuntimeActorError) -> MimoAsrExecutorError {
+    fn map_actor_error(error: SessionError) -> MimoAsrExecutorError {
         MimoAsrExecutorError::RuntimeOwnershipFailed {
             stage: "prepared-runtime",
             reason: error.to_string(),
@@ -542,7 +559,11 @@ impl MimoAsrGgmlExecutor {
             key,
             move || {
                 let (peak_bytes, retained_bytes) =
-                    MimoAsrPreparedRuntime::quoted_system_memory_bytes(&quote_preflight, backend)?;
+                    MimoAsrPreparedRuntime::quoted_system_memory_bytes(
+                        &quote_preflight,
+                        backend,
+                        false,
+                    )?;
                 let quote = SystemMemoryAllocationQuote::new(
                     format!("mimo-asr-runtime:{content_id}"),
                     peak_bytes,
@@ -552,7 +573,11 @@ impl MimoAsrGgmlExecutor {
                 Ok((retained_bytes, quote))
             },
             move |quote| match SystemMemoryOwner::try_allocate_transaction(quote, || {
-                let runtime = MimoAsrPreparedRuntime::build(&build_preflight, resolved_runtime)?;
+                let runtime = MimoAsrPreparedRuntime::build(
+                    &build_preflight,
+                    resolved_runtime,
+                    Tokenizer::Owned(Box::new(build_tokenizer(&build_preflight)?)),
+                )?;
                 let retained = runtime.retained_system_memory_bytes()?;
                 Ok(SystemMemoryAllocationOutcome::new(
                     runtime, retained, retained,
@@ -569,11 +594,13 @@ impl MimoAsrGgmlExecutor {
     }
 
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
+        self.cpu.evict(pack_content_id);
         self.prepared_runtimes
             .evict_where(|key| key.0.pack_content_id == pack_content_id);
     }
 
     fn clear_runtime_actors(&self) {
+        self.cpu.clear();
         self.prepared_runtimes.clear();
     }
 
@@ -605,7 +632,6 @@ impl MimoAsrGgmlExecutor {
             super::capacity::MIMO_ASR_SELF_KV_STATE_ID,
         )
         .map_err(|source| MimoAsrExecutorError::DecoderStateCapacity { source })?;
-        let actor = self.checkout_prepared_runtime(preflight, request.resolved_runtime)?;
         let samples = samples.to_vec();
         let input_rate = request.prepared_audio.sample_rate_hz;
         let control = Arc::clone(&request.execution_context.control);
@@ -617,21 +643,36 @@ impl MimoAsrGgmlExecutor {
             .execution_context
             .unstable_decode_text_observer()
             .cloned();
-        let result = actor
-            .call_mut(move |runtime| {
-                let result = Self::transcribe_with_prepared(
-                    runtime,
-                    samples,
-                    input_rate,
-                    kv_capacity,
-                    control,
-                    decode_work_progress,
-                    unstable_decode_text,
-                );
-                runtime.decoder.release_session_scoped_buffers();
-                result
-            })
-            .map_err(Self::map_actor_error)??;
+        let encode =
+            move |runtime: &mut MimoAsrPreparedRuntime| Self::encode(runtime, samples, input_rate);
+        let decode = move |runtime: &mut MimoAsrPreparedRuntime, encoded| {
+            let result = Self::decode(
+                runtime,
+                encoded,
+                kv_capacity,
+                control,
+                decode_work_progress,
+                unstable_decode_text,
+            );
+            runtime.decoder.release_session_scoped_buffers();
+            result
+        };
+        let result = if let Some(session) = self.cpu.checkout(request)? {
+            let encoded = session
+                .run(Stage::Encoder, encode)
+                .map_err(Self::map_actor_error)??;
+            session
+                .run(Stage::Decoder, move |runtime| decode(runtime, encoded))
+                .map_err(Self::map_actor_error)??
+        } else {
+            let actor = self.checkout_prepared_runtime(preflight, request.resolved_runtime)?;
+            actor
+                .call_mut(move |runtime| {
+                    let encoded = encode(runtime)?;
+                    decode(runtime, encoded)
+                })
+                .map_err(Self::map_actor_error)??
+        };
         let text = strip_mimo_language_tags(&result.text);
         let transcription =
             Transcription::single_segment(text, audio_duration_seconds.max(0.0), Vec::new(), None);
@@ -652,15 +693,11 @@ impl MimoAsrGgmlExecutor {
     /// graphs and returns the greedy decode result. Fields are borrowed
     /// disjointly (`&mut` encoder, then `&mut` input-local, then `&mut` decoder
     /// alongside `&` tokenizer) so the resident runtime is reused in place.
-    fn transcribe_with_prepared(
+    fn encode(
         prepared: &mut MimoAsrPreparedRuntime,
         samples: Vec<f32>,
         input_rate: u32,
-        kv_capacity: Qwen3AsrKvCacheCapacity,
-        control: Arc<crate::api::backend::TranscriptionControl>,
-        decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
-        unstable_decode_text: Option<crate::api::backend::UnstableDecodeTextObserver>,
-    ) -> Result<Seq2SeqGreedyDecodeResult, MimoAsrExecutorError> {
+    ) -> Result<(Vec<f32>, usize), MimoAsrExecutorError> {
         // The OpenASR pipeline delivers 16kHz mono to every executor, but
         // MiMo's audio tokenizer (and its baked mel filterbank/window) is
         // trained at 24kHz -- resample up before the mel front-end, matching
@@ -756,12 +793,24 @@ impl MimoAsrGgmlExecutor {
                 });
             }
         };
-        let audio_group_count = usable_frames / group_size;
+        Ok((speech_rows, usable_frames / group_size))
+    }
 
+    fn decode(
+        prepared: &mut MimoAsrPreparedRuntime,
+        (speech_rows, audio_group_count): (Vec<f32>, usize),
+        kv_capacity: Qwen3AsrKvCacheCapacity,
+        control: Arc<crate::api::backend::TranscriptionControl>,
+        decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
+        unstable_decode_text: Option<crate::api::backend::UnstableDecodeTextObserver>,
+    ) -> Result<Seq2SeqGreedyDecodeResult, MimoAsrExecutorError> {
         // Disjoint field borrows: `&mut decoder` for the decode graph and
         // `&tokenizer` for prompt/text decoding are distinct fields of the
         // same resident runtime, so both are live at once without conflict.
-        let tokenizer = &prepared.tokenizer;
+        let tokenizer = match &prepared.tokenizer {
+            Tokenizer::Owned(local) => local.as_ref(),
+            Tokenizer::Shared(model) => &model.tokenizer,
+        };
         let llm_metadata = prepared.llm_metadata;
         let decoder = &mut prepared.decoder;
 

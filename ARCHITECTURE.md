@@ -70,8 +70,9 @@ audio bytes -> frontend -> ggml graph -> decode -> transcript
 5. **Transcript.** Tokens become the transcript, with optional word timestamps,
    diarization labels, and the requested output format (`text`/`json`/`srt`/...).
 
-For Qwen3-ASR 0.6B, eligible FunASR Nano (FP16 or Q8_0) and the qualified
-Parakeet TDT 0.6B v3 FP16 and Q8_0 offline CPU sessions without adapters,
+For Qwen3-ASR 0.6B and eligible FP16 and Q8_0 packs of FunASR Nano,
+Parakeet TDT 0.6B v3 and FireRed AED L-v2, offline CPU sessions without
+adapters share a model across requests.
 `LoadedModel` keeps the admitted mapping and immutable prepared state in the
 content cache. `SessionPool` leases a pinned owner for the encoder, optional
 audio adapter, decoder and logits, with a process CPU budget shared across
@@ -80,8 +81,20 @@ the model. A failed session is retired synchronously; the next lease can bind
 the same model. Parakeet uses two concurrent leases per pack, with the encoder,
 predictor and joint on the same owner. Its Q4_K artifact has the same tensor
 storage types as Q8_0, so the opt-in uses verified content identities, not
-filenames or tensor types. Streaming, selection traces and accelerated execution
+filenames or tensor types. FireRed AED also gates on verified pack identity.
+It leases one owner across encoder and decoder stages, keeps CMVN and
+tokenization request-local, and leaves serve batching on its existing path.
+Streaming, selection traces and accelerated execution
 retain their prior paths. See [graph cancellation](docs/design/graph-cancellation.md).
+
+CPU graph reuse is a separate decision from model sharing and compact token
+selection. On Linux x86-64 GNU with OpenMP, offline Moonshine Tiny (unquantized
+or Q8_0) reuses one graph for incremental steps within a request. The graph
+updates resident KV rows and
+masks the unwritten tail. It does not reuse a previous request's token history.
+Other families, adapters, serve batching, streaming and
+explicit scheduler or thread environment overrides keep their existing plans.
+An API thread budget is not an environment override.
 
 For local file Voice ID, the architecture descriptor selects exactly one source
 of recording-local speaker turns:

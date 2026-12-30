@@ -37,6 +37,13 @@ pub(crate) const MOSS_TD_DECODER_STATE_STREAMS:
 pub(crate) fn plan_moss_td_decoder_state(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
 ) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
+    plan_with_prompt_count(input, None)
+}
+
+pub(super) fn plan_with_prompt_count(
+    input: &GgmlAsrDecoderStatePlanningInput<'_>,
+    cached_default: Option<usize>,
+) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
     let family = "moss-transcribe-diarize";
     let metadata = input.preflight.metadata.as_ref();
     let encoder = super::runtime_contract::parse_encoder_metadata(metadata).map_err(|error| {
@@ -57,23 +64,30 @@ pub(crate) fn plan_moss_td_decoder_state(
             reason: error.to_string(),
         }
     })?;
-    let tokenizer =
-        super::tokenizer::MossTdTokenizer::from_gguf_metadata(metadata).map_err(|error| {
+    // Phrase bias changes the prompt even when the model generation is identical.
+    let fixed_prompt_tokens = if let Some(count) =
+        cached_default.filter(|_| input.request_options.phrase_bias.is_none())
+    {
+        count
+    } else {
+        let tokenizer =
+            super::tokenizer::MossTdTokenizer::from_gguf_metadata(metadata).map_err(|error| {
+                GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
+                    family,
+                    reason: error.to_string(),
+                }
+            })?;
+        super::decode_prompt::moss_td_fixed_prompt_token_count(
+            &tokenizer,
+            input.request_options.phrase_bias.as_ref(),
+        )
+        .map_err(|error| {
             GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
                 family,
                 reason: error.to_string(),
             }
-        })?;
-    let fixed_prompt_tokens = super::decode_prompt::moss_td_fixed_prompt_token_count(
-        &tokenizer,
-        input.request_options.phrase_bias.as_ref(),
-    )
-    .map_err(
-        |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-            family,
-            reason: error.to_string(),
-        },
-    )?;
+        })?
+    };
     let geometry = moss_td_kv_geometry(&decoder);
     let spec = crate::models::qwen::resolve_qwen_family_production_kv_cache_policy(
         input.backend,

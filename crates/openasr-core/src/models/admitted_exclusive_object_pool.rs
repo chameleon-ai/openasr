@@ -1,3 +1,7 @@
+// Upstream consolidated other families onto sealed sessions; this fork-only
+// pool stays for nemotron-transcribe, leaving some generic helpers exercised
+// only by unit tests.
+#![allow(dead_code)]
 //! Process-owned exclusive checkout pool for admitted mutable runtimes.
 //!
 //! Immutable host materializations belong in `AdmittedHostObjectCache`. A

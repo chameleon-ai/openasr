@@ -1,3 +1,7 @@
+// Upstream consolidated other families onto sealed sessions; this fork-only
+// pool stays for nemotron-transcribe, leaving some generic helpers exercised
+// only by unit tests.
+#![allow(dead_code)]
 //! Process-owned cache of runtimes pinned to dedicated owner threads.
 //!
 //! ggml backend contexts can contain `Rc` state and non-owning views into a
