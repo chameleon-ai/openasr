@@ -77,6 +77,8 @@ WORD_TO_NUMBER = {
     "eighteen": 18,
     "nineteen": 19,
     "twenty": 20,
+    "twenty-one": 21,
+    "twentyone": 21,
 }
 
 # Matches phrasing like "eight model families" / "Eight native families" /
