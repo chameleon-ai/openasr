@@ -27,7 +27,7 @@ on:
         required: false
         type: string
       skip_apple:
-        description: "Drop the macOS CLI build and macOS regression lane (temporary: no Apple runner capacity, release carries no macOS artifacts)"
+        description: "Drop the macOS CLI build and macOS regression lane (retained for release dispatch compatibility; the macos-26 lane is currently disabled for every trigger until runner capacity returns)"
         required: false
         type: boolean
         default: false
@@ -202,10 +202,15 @@ jobs:
 
   build-cli-macos:
     name: Build CLI (macos-26)
+    # Disabled: macos-26 jobs queue for the full 15-minute runner-acquisition
+    # timeout and fail with "job was not acquired by Runner of type hosted"
+    # (e.g. run 52964190321), blocking nightly and pre-publication runs.
+    # The job body is kept so re-enabling only requires dropping the leading
+    # `false &&` and restoring the macos-26 entry in the family matrix below.
     # A skip_apple release has no macos-arm64 CLI to fetch or compare against,
     # so the lane is dropped rather than failing on the missing asset.
     if: >-
-      ${{ !inputs.skip_apple &&
+      ${{ false && !inputs.skip_apple &&
           (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')) }}
     runs-on: macos-26
     timeout-minutes: 90
@@ -306,33 +311,31 @@ jobs:
   family:
     name: ${{ matrix.case.name }} (${{ matrix.os }})
     needs: [build-cli-linux, build-cli-macos]
-    # build-cli-macos is skipped under skip_apple; keep the Linux lane running
-    # in that case (the default success() would skip this whole job).
+    # build-cli-macos is currently disabled (see that job); keep the Linux
+    # lane running when it is skipped (the default success() would skip
+    # this whole job).
     if: >-
       ${{ !cancelled() &&
           needs.build-cli-linux.result == 'success' &&
           (needs.build-cli-macos.result == 'success' ||
-           (inputs.skip_apple && needs.build-cli-macos.result == 'skipped')) &&
+           needs.build-cli-macos.result == 'skipped') &&
           (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')) }}
     strategy:
       # A single family failure must stay readable and must not cancel the
       # rest of the net.
       fail-fast: false
       matrix:
-        # macos pinned to macos-26 (not macos-latest): the regression net's
-        # environment must not drift under the alias. macos-15 is
-        # capacity-starved in practice (jobs queue with no runner and are
-        # cancelled after ~15 minutes); macos-26 is the current stable
-        # image. If exact goldens drift on macOS 26, re-baseline them or
-        # add golden.<os>.txt variants (see below).
-        os: ${{ fromJSON(inputs.skip_apple && '["ubuntu-latest"]' || '["ubuntu-latest","macos-26"]') }}
+        # macos-26 is disabled (see build-cli-macos): its jobs are not
+        # acquired by a hosted runner and block the whole run. Restore the
+        # "macos-26" entry here only together with re-enabling that job.
+        os: ["ubuntu-latest"]
         # Family registry: one entry per public model family, smallest
         # checkpoint x smallest quant. ONBOARDING A NEW FAMILY IS NOT DONE
         # until it is registered here with a committed golden under
         # tooling/family-regression/goldens/<name>/ (generate it with
         # `tooling/family-regression/run.sh --case <name> --ref <ref>
-        # --update-golden` on a local CPU run, then confirm both CI
-        # platforms; add golden.<os>.txt variants when platforms disagree).
+        # --update-golden` on a local CPU run, then confirm the Linux CI
+        # run; add golden.<os>.txt variants when platforms disagree).
         #
         # mode=transcribe runs the real user chain (pull -> transcribe on the
         # CPU backend -> golden compare). mode=verify covers packs with no

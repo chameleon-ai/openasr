@@ -874,11 +874,16 @@ class SkipAppleContractTests(unittest.TestCase):
         self.assertIn("Drop every apple-darwin leg", self.core)
         self.assertEqual(self.core.count("skip_apple: ${{ inputs.skip_apple }}"), 2)
 
-    def test_family_regression_drops_the_macos_lane_under_skip_apple(self) -> None:
+    def test_family_regression_macos_26_lane_is_disabled(self) -> None:
+        # macos-26 jobs are not acquired by hosted runners (run
+        # 52964190321); the build job is gated off and the family matrix
+        # is Linux-only until capacity returns. The skip_apple plumbing
+        # is retained for release dispatch compatibility.
         self.assertIn("skip_apple:", self.family)
-        self.assertIn("!inputs.skip_apple", self.family)
-        self.assertIn("fromJSON(inputs.skip_apple", self.family)
+        self.assertIn("false && !inputs.skip_apple", self.family)
         self.assertIn("needs.build-cli-macos.result == 'skipped'", self.family)
+        self.assertIn('os: ["ubuntu-latest"]', self.family)
+        self.assertNotIn('"ubuntu-latest","macos-26"', self.family)
 
     def test_verify_and_finalize_derive_apple_expectations_from_the_release(self) -> None:
         self.assertIn("apple_args=(--skip-apple)", self.verify)
