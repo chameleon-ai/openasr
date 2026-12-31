@@ -607,7 +607,6 @@ fn main() {
                 "GGML_HIP_ROCWMMA_FATTN",
                 hip_tuning.rocwmma_flash_attention,
             ))
-            .arg(cmake_flag("GGML_HIP_MMQ_MFMA", hip_tuning.mmq_mfma))
             .arg(cmake_flag("GGML_CUDA_FORCE_MMQ", hip_tuning.force_mmq))
             .arg(cmake_flag("GGML_HIP_NO_VMM", hip_tuning.no_vmm))
             .arg(cmake_flag(
@@ -985,7 +984,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OPENASR_HIP_FLASH_ATTENTION");
     println!("cargo:rerun-if-env-changed=OPENASR_HIP_FA_ALL_QUANTS");
     println!("cargo:rerun-if-env-changed=OPENASR_HIP_ROCWMMA_FATTN");
-    println!("cargo:rerun-if-env-changed=OPENASR_HIP_MMQ_MFMA");
     println!("cargo:rerun-if-env-changed=OPENASR_HIP_FORCE_MMQ");
     println!("cargo:rerun-if-env-changed=OPENASR_HIP_NO_VMM");
     println!("cargo:rerun-if-env-changed=OPENASR_HIP_EXPORT_METRICS");
@@ -1907,7 +1905,6 @@ struct HipTuning {
     flash_attention: bool,
     flash_attention_all_quants: bool,
     rocwmma_flash_attention: bool,
-    mmq_mfma: bool,
     force_mmq: bool,
     no_vmm: bool,
     export_metrics: bool,
@@ -1920,7 +1917,6 @@ impl HipTuning {
             flash_attention: env_bool_or("OPENASR_HIP_FLASH_ATTENTION", true),
             flash_attention_all_quants: env_bool_or("OPENASR_HIP_FA_ALL_QUANTS", false),
             rocwmma_flash_attention: env_bool_or("OPENASR_HIP_ROCWMMA_FATTN", false),
-            mmq_mfma: env_bool_or("OPENASR_HIP_MMQ_MFMA", true),
             force_mmq: env_bool_or("OPENASR_HIP_FORCE_MMQ", false),
             no_vmm: env_bool_or("OPENASR_HIP_NO_VMM", true),
             export_metrics: env_bool_or("OPENASR_HIP_EXPORT_METRICS", false),
@@ -1942,7 +1938,6 @@ impl HipTuning {
                 "OPENASR_HIP_ROCWMMA_FATTN",
                 false,
             ),
-            mmq_mfma: bool_lookup_or(&mut lookup, "OPENASR_HIP_MMQ_MFMA", true),
             force_mmq: bool_lookup_or(&mut lookup, "OPENASR_HIP_FORCE_MMQ", false),
             no_vmm: bool_lookup_or(&mut lookup, "OPENASR_HIP_NO_VMM", true),
             export_metrics: bool_lookup_or(&mut lookup, "OPENASR_HIP_EXPORT_METRICS", false),
@@ -1951,12 +1946,11 @@ impl HipTuning {
 
     fn summary(self) -> String {
         format!(
-            "graphs={},fa={},fa_all_quants={},rocwmma_fattn={},mmq_mfma={},force_mmq={},no_vmm={},export_metrics={}",
+            "graphs={},fa={},fa_all_quants={},rocwmma_fattn={},force_mmq={},no_vmm={},export_metrics={}",
             on_off(self.graphs),
             on_off(self.flash_attention),
             on_off(self.flash_attention_all_quants),
             on_off(self.rocwmma_flash_attention),
-            on_off(self.mmq_mfma),
             on_off(self.force_mmq),
             on_off(self.no_vmm),
             on_off(self.export_metrics),
@@ -2558,7 +2552,6 @@ mod tests {
                 flash_attention: true,
                 flash_attention_all_quants: false,
                 rocwmma_flash_attention: false,
-                mmq_mfma: true,
                 force_mmq: false,
                 no_vmm: true,
                 export_metrics: false,
@@ -2573,7 +2566,6 @@ mod tests {
             ("OPENASR_HIP_FLASH_ATTENTION", "off"),
             ("OPENASR_HIP_FA_ALL_QUANTS", "yes"),
             ("OPENASR_HIP_ROCWMMA_FATTN", "1"),
-            ("OPENASR_HIP_MMQ_MFMA", "false"),
             ("OPENASR_HIP_FORCE_MMQ", "true"),
             ("OPENASR_HIP_NO_VMM", "no"),
             ("OPENASR_HIP_EXPORT_METRICS", "on"),
@@ -2585,7 +2577,6 @@ mod tests {
                 flash_attention: false,
                 flash_attention_all_quants: true,
                 rocwmma_flash_attention: true,
-                mmq_mfma: false,
                 force_mmq: true,
                 no_vmm: false,
                 export_metrics: true,
@@ -2598,7 +2589,7 @@ mod tests {
         let summary = HipTuning::from_lookup(|_| None).summary();
         assert_eq!(
             summary,
-            "graphs=on,fa=on,fa_all_quants=off,rocwmma_fattn=off,mmq_mfma=on,force_mmq=off,no_vmm=on,export_metrics=off"
+            "graphs=on,fa=on,fa_all_quants=off,rocwmma_fattn=off,force_mmq=off,no_vmm=on,export_metrics=off"
         );
     }
 
