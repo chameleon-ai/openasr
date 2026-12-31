@@ -3,27 +3,28 @@ use thiserror::Error;
 use crate::GgufTensorIndex;
 use crate::arch::GENERAL_ARCHITECTURE_KEY;
 use crate::models::decode_policy_component_registry::BuiltinSeq2SeqDecodePolicyTokenSource;
+use crate::models::oasr_metadata::{required_u32_scalar, required_usize_scalar};
 use crate::models::phrase_bias_decode::PhraseBiasTokenEncoder;
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_string_scalar, required_u64_scalar,
-    u64_to_u32, u64_to_usize, validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, required_string_scalar, validate_positive_usize,
 };
 use crate::models::tensor_binding::{
     TensorBindingDescriptor, TensorBindingDescriptorRequirement, render_shape,
-    require_tensor as require_tensor_binding, validate_tensor_binding_descriptors,
+    require_tensor as require_tensor_binding, validate_named_tensors,
+    validate_tensor_binding_descriptors,
 };
 
-use super::QwenFamilyLlmLayerTensorNames;
-use super::decoder_contract::{
-    QwenDecoderContract, QwenDecoderContractGeometry, QwenDecoderTailTensorNames,
-    QwenDecoderVariant, QwenFamilyDecoderProfile,
-};
 use super::tensor_names::{
     AUDIO_CONV_OUT_BIAS, AUDIO_CONV_OUT_WEIGHT, AUDIO_CONV1_BIAS, AUDIO_CONV1_WEIGHT,
     AUDIO_CONV2_BIAS, AUDIO_CONV2_WEIGHT, AUDIO_CONV3_BIAS, AUDIO_CONV3_WEIGHT, AUDIO_LN_POST_BIAS,
     AUDIO_LN_POST_WEIGHT, AUDIO_MEL_FILTERS, AUDIO_MEL_WINDOW, AUDIO_PROJ1_BIAS,
     AUDIO_PROJ1_WEIGHT, AUDIO_PROJ2_BIAS, AUDIO_PROJ2_WEIGHT, OUTPUT_NORM_WEIGHT, OUTPUT_WEIGHT,
     TOKEN_EMBD_WEIGHT, audio_layer_tensor_names, llm_layer_tensor_names,
+};
+use crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames;
+use crate::nn::causal_lm::{
+    QwenDecoderContract, QwenDecoderContractGeometry, QwenDecoderTailTensorNames,
+    QwenDecoderVariant, QwenFamilyDecoderProfile,
 };
 
 pub(crate) const QWEN3_AUDIO_CONV_KERNEL: usize = 3;
@@ -131,146 +132,49 @@ pub(crate) fn parse_qwen3_execution_metadata<M: ScalarMetadataView>(
         });
     }
 
-    let sample_rate_hz = u64_to_u32(
-        required_u64_scalar(metadata, QWEN3_SAMPLE_RATE_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_SAMPLE_RATE_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let n_mels = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_MELS_COUNT_KEY).map_err(map_metadata_contract_error)?,
-        QWEN3_MELS_COUNT_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let n_fft = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_N_FFT_KEY).map_err(map_metadata_contract_error)?,
-        QWEN3_N_FFT_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let win_length = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_WIN_LENGTH_KEY).map_err(map_metadata_contract_error)?,
-        QWEN3_WIN_LENGTH_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let hop_length = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_HOP_LENGTH_KEY).map_err(map_metadata_contract_error)?,
-        QWEN3_HOP_LENGTH_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let audio_layers = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_AUDIO_LAYERS_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_AUDIO_LAYERS_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let audio_d_model = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_AUDIO_D_MODEL_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_AUDIO_D_MODEL_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let audio_heads = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_AUDIO_HEADS_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_AUDIO_HEADS_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let llm_layers = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_LLM_LAYERS_KEY).map_err(map_metadata_contract_error)?,
-        QWEN3_LLM_LAYERS_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let llm_d_model = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_LLM_D_MODEL_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_LLM_D_MODEL_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let llm_heads = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_LLM_HEADS_KEY).map_err(map_metadata_contract_error)?,
-        QWEN3_LLM_HEADS_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let llm_kv_heads = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_LLM_KV_HEADS_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_LLM_KV_HEADS_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let llm_head_dim = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_LLM_HEAD_DIM_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_LLM_HEAD_DIM_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let vocab_size = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_LLM_VOCAB_SIZE_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_LLM_VOCAB_SIZE_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let llm_max_positions = u64_to_usize(
-        required_u64_scalar(metadata, QWEN3_LLM_MAX_POSITIONS_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_LLM_MAX_POSITIONS_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let audio_start_token_id = u64_to_u32(
-        required_u64_scalar(metadata, QWEN3_AUDIO_START_TOKEN_ID_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_AUDIO_START_TOKEN_ID_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let audio_end_token_id = u64_to_u32(
-        required_u64_scalar(metadata, QWEN3_AUDIO_END_TOKEN_ID_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_AUDIO_END_TOKEN_ID_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let audio_pad_token_id = u64_to_u32(
-        required_u64_scalar(metadata, QWEN3_AUDIO_PAD_TOKEN_ID_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_AUDIO_PAD_TOKEN_ID_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let eos_token_id = u64_to_u32(
-        required_u64_scalar(metadata, QWEN3_EOS_TOKEN_ID_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_EOS_TOKEN_ID_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
-    let pad_token_id = u64_to_u32(
-        required_u64_scalar(metadata, QWEN3_PAD_TOKEN_ID_KEY)
-            .map_err(map_metadata_contract_error)?,
-        QWEN3_PAD_TOKEN_ID_KEY,
-    )
-    .map_err(map_metadata_contract_error)?;
+    let required_usize =
+        |key| required_usize_scalar(metadata, key).map_err(map_metadata_contract_error);
+    let required_u32 =
+        |key| required_u32_scalar(metadata, key).map_err(map_metadata_contract_error);
+    let sample_rate_hz = required_u32(QWEN3_SAMPLE_RATE_KEY)?;
+    let n_mels = required_usize(QWEN3_MELS_COUNT_KEY)?;
+    let n_fft = required_usize(QWEN3_N_FFT_KEY)?;
+    let win_length = required_usize(QWEN3_WIN_LENGTH_KEY)?;
+    let hop_length = required_usize(QWEN3_HOP_LENGTH_KEY)?;
+    let audio_layers = required_usize(QWEN3_AUDIO_LAYERS_KEY)?;
+    let audio_d_model = required_usize(QWEN3_AUDIO_D_MODEL_KEY)?;
+    let audio_heads = required_usize(QWEN3_AUDIO_HEADS_KEY)?;
+    let llm_layers = required_usize(QWEN3_LLM_LAYERS_KEY)?;
+    let llm_d_model = required_usize(QWEN3_LLM_D_MODEL_KEY)?;
+    let llm_heads = required_usize(QWEN3_LLM_HEADS_KEY)?;
+    let llm_kv_heads = required_usize(QWEN3_LLM_KV_HEADS_KEY)?;
+    let llm_head_dim = required_usize(QWEN3_LLM_HEAD_DIM_KEY)?;
+    let vocab_size = required_usize(QWEN3_LLM_VOCAB_SIZE_KEY)?;
+    let llm_max_positions = required_usize(QWEN3_LLM_MAX_POSITIONS_KEY)?;
+    let audio_start_token_id = required_u32(QWEN3_AUDIO_START_TOKEN_ID_KEY)?;
+    let audio_end_token_id = required_u32(QWEN3_AUDIO_END_TOKEN_ID_KEY)?;
+    let audio_pad_token_id = required_u32(QWEN3_AUDIO_PAD_TOKEN_ID_KEY)?;
+    let eos_token_id = required_u32(QWEN3_EOS_TOKEN_ID_KEY)?;
+    let pad_token_id = required_u32(QWEN3_PAD_TOKEN_ID_KEY)?;
 
-    validate_positive_usize(n_mels, QWEN3_MELS_COUNT_KEY).map_err(map_metadata_contract_error)?;
-    validate_positive_usize(n_fft, QWEN3_N_FFT_KEY).map_err(map_metadata_contract_error)?;
-    validate_positive_usize(win_length, QWEN3_WIN_LENGTH_KEY)
-        .map_err(map_metadata_contract_error)?;
-    validate_positive_usize(hop_length, QWEN3_HOP_LENGTH_KEY)
-        .map_err(map_metadata_contract_error)?;
-    validate_positive_usize(audio_layers, QWEN3_AUDIO_LAYERS_KEY)
-        .map_err(map_metadata_contract_error)?;
-    validate_positive_usize(audio_d_model, QWEN3_AUDIO_D_MODEL_KEY)
-        .map_err(map_metadata_contract_error)?;
-    validate_positive_usize(audio_heads, QWEN3_AUDIO_HEADS_KEY)
-        .map_err(map_metadata_contract_error)?;
-    validate_positive_usize(llm_layers, QWEN3_LLM_LAYERS_KEY)
-        .map_err(map_metadata_contract_error)?;
-    validate_positive_usize(llm_d_model, QWEN3_LLM_D_MODEL_KEY)
-        .map_err(map_metadata_contract_error)?;
-    validate_positive_usize(llm_heads, QWEN3_LLM_HEADS_KEY).map_err(map_metadata_contract_error)?;
-    validate_positive_usize(llm_kv_heads, QWEN3_LLM_KV_HEADS_KEY)
-        .map_err(map_metadata_contract_error)?;
-    validate_positive_usize(llm_head_dim, QWEN3_LLM_HEAD_DIM_KEY)
-        .map_err(map_metadata_contract_error)?;
-    validate_positive_usize(vocab_size, QWEN3_LLM_VOCAB_SIZE_KEY)
-        .map_err(map_metadata_contract_error)?;
-    validate_positive_usize(llm_max_positions, QWEN3_LLM_MAX_POSITIONS_KEY)
-        .map_err(map_metadata_contract_error)?;
+    for (value, key) in [
+        (n_mels, QWEN3_MELS_COUNT_KEY),
+        (n_fft, QWEN3_N_FFT_KEY),
+        (win_length, QWEN3_WIN_LENGTH_KEY),
+        (hop_length, QWEN3_HOP_LENGTH_KEY),
+        (audio_layers, QWEN3_AUDIO_LAYERS_KEY),
+        (audio_d_model, QWEN3_AUDIO_D_MODEL_KEY),
+        (audio_heads, QWEN3_AUDIO_HEADS_KEY),
+        (llm_layers, QWEN3_LLM_LAYERS_KEY),
+        (llm_d_model, QWEN3_LLM_D_MODEL_KEY),
+        (llm_heads, QWEN3_LLM_HEADS_KEY),
+        (llm_kv_heads, QWEN3_LLM_KV_HEADS_KEY),
+        (llm_head_dim, QWEN3_LLM_HEAD_DIM_KEY),
+        (vocab_size, QWEN3_LLM_VOCAB_SIZE_KEY),
+        (llm_max_positions, QWEN3_LLM_MAX_POSITIONS_KEY),
+    ] {
+        validate_positive_usize(value, key).map_err(map_metadata_contract_error)?;
+    }
 
     if !audio_d_model.is_multiple_of(audio_heads) {
         return Err(Qwen3AsrRuntimeContractError::InvalidMetadataValue {
@@ -601,21 +505,22 @@ fn validate_qwen3_audio_stem_tensor_shapes(
     if index.get(AUDIO_CONV_OUT_BIAS).is_some() {
         require_exact_dims(index, AUDIO_CONV_OUT_BIAS, &[metadata.audio_d_model as u64])?;
     }
-    for name in [AUDIO_LN_POST_WEIGHT, AUDIO_LN_POST_BIAS, AUDIO_PROJ1_BIAS] {
-        require_exact_dims(index, name, &[metadata.audio_d_model as u64])?;
-    }
-    require_exact_dims(
+    let audio_dim = metadata.audio_d_model as u64;
+    let llm_dim = metadata.llm_d_model as u64;
+    let bindings: [(&str, &[u64]); 6] = [
+        (AUDIO_LN_POST_WEIGHT, &[audio_dim]),
+        (AUDIO_LN_POST_BIAS, &[audio_dim]),
+        (AUDIO_PROJ1_BIAS, &[audio_dim]),
+        (AUDIO_PROJ1_WEIGHT, &[audio_dim, audio_dim]),
+        (AUDIO_PROJ2_WEIGHT, &[audio_dim, llm_dim]),
+        (AUDIO_PROJ2_BIAS, &[llm_dim]),
+    ];
+    validate_named_tensors(
         index,
-        AUDIO_PROJ1_WEIGHT,
-        &[metadata.audio_d_model as u64, metadata.audio_d_model as u64],
-    )?;
-    require_exact_dims(
-        index,
-        AUDIO_PROJ2_WEIGHT,
-        &[metadata.audio_d_model as u64, metadata.llm_d_model as u64],
-    )?;
-    require_exact_dims(index, AUDIO_PROJ2_BIAS, &[metadata.llm_d_model as u64])?;
-    Ok(())
+        bindings,
+        missing_required_tensor,
+        validate_exact_dims,
+    )
 }
 
 fn require_conv2d_kernel(
@@ -640,17 +545,23 @@ fn require_conv2d_kernel(
     Ok(tensor.dims[3])
 }
 
-fn require_exact_dims<'a>(
-    index: &'a GgufTensorIndex,
+fn require_exact_dims(
+    index: &GgufTensorIndex,
     name: &str,
     expected: &[u64],
-) -> Result<&'a crate::GgufTensorMetadata, Qwen3AsrRuntimeContractError> {
-    let tensor = require_tensor(index, name)?;
-    if tensor.dims == expected {
-        return Ok(tensor);
+) -> Result<(), Qwen3AsrRuntimeContractError> {
+    validate_exact_dims(require_tensor(index, name)?, expected)
+}
+
+fn validate_exact_dims(
+    tensor: &crate::GgufTensorMetadata,
+    expected: &[u64],
+) -> Result<(), Qwen3AsrRuntimeContractError> {
+    if tensor.has_shape(expected) {
+        return Ok(());
     }
     Err(invalid_tensor_shape(
-        name,
+        &tensor.name,
         &tensor.dims,
         format!("expected {}", render_shape(expected)),
     ))
@@ -688,16 +599,21 @@ fn map_metadata_contract_error(error: MetadataContractError) -> Qwen3AsrRuntimeC
     }
 }
 
+pub(super) fn validate_qwen3_runtime_preflight(
+    preflight: &crate::GgufRuntimeSourcePreflight,
+) -> Result<(Qwen3AsrExecutionMetadata, QwenDecoderContract), Qwen3AsrRuntimeContractError> {
+    let metadata = parse_qwen3_execution_metadata(preflight.metadata())?;
+    let decoder_contract =
+        validate_qwen3_runtime_tensors_with_index(preflight.tensor_index(), metadata)?;
+    Ok((metadata, decoder_contract))
+}
+
 pub(crate) fn validate_runtime_pack_contract(
     preflight: &crate::GgufRuntimeSourcePreflight,
 ) -> Result<(), String> {
-    crate::models::runtime_tensor_contract_registry::validate_builtin_runtime_tensor_contract_for_architecture(
-        crate::arch::QWEN3_ASR_GGML_ARCHITECTURE_ID,
-        preflight.metadata(),
-        preflight.tensor_index(),
-    )
-    .map(|_| ())
-    .map_err(crate::models::runtime_pack_contract::tensor_validation_error)
+    validate_qwen3_runtime_preflight(preflight)
+        .map(|_| ())
+        .map_err(crate::models::runtime_pack_contract::tensor_validation_error)
 }
 
 #[cfg(test)]
@@ -883,18 +799,52 @@ mod tests {
     }
 
     #[test]
-    fn runtime_ready_fixture_admits_contract_exact_dims() {
+    fn audio_stem_requires_exact_extents_in_declaration_order() {
         use crate::read_gguf_tensor_index;
+        use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
+        use tempfile::NamedTempFile;
+
+        let file = NamedTempFile::new().expect("temp file");
+        let base = TinyGgufFixtureSpec::qwen3_asr_oasr_v1_runtime_ready("qwen-stem-extents");
+        let metadata = parse_qwen3_execution_metadata(&base.metadata).expect("metadata");
+        let width = metadata.audio_d_model as u64;
+        let spec = base
+            .with_tensor_shape(AUDIO_PROJ1_BIAS, [1, width])
+            .without_tensor(AUDIO_PROJ2_BIAS);
+        write_tiny_gguf_runtime_source(file.path(), &spec).expect("write fixture");
+        let index = read_gguf_tensor_index(file.path()).expect("read tensor index");
+
+        let error = validate_qwen3_runtime_tensors_with_index(&index, metadata)
+            .expect_err("a leading unit extent is not the expected stored vector");
+        assert!(matches!(
+            error,
+            Qwen3AsrRuntimeContractError::InvalidTensorShape { name, shape, reason }
+                if name == AUDIO_PROJ1_BIAS && shape == format!("[1, {width}]")
+                    && reason == format!("expected [{width}]")
+        ));
+    }
+
+    #[test]
+    fn runtime_ready_fixture_admits_contract_exact_dims() {
+        use crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index;
         use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
         use tempfile::NamedTempFile;
 
         let file = NamedTempFile::new().expect("temp file");
         let spec = TinyGgufFixtureSpec::qwen3_asr_oasr_v1_runtime_ready("qwen-rank2-ok");
         write_tiny_gguf_runtime_source(file.path(), &spec).expect("write fixture");
-        let index = read_gguf_tensor_index(file.path()).expect("read tensor index");
-        let metadata = parse_qwen3_execution_metadata(&spec.metadata).expect("metadata");
-        let contract = validate_qwen3_runtime_tensors_with_index(&index, metadata)
+        let preflight =
+            load_runtime_source_metadata_and_tensor_index(file.path()).expect("preflight");
+        validate_runtime_pack_contract(&preflight).expect("pack admission contract");
+        let (metadata, contract) = validate_qwen3_runtime_preflight(&preflight)
             .expect("descriptor-projected fixture must satisfy ExactDims tail");
+        let audio_name = audio_layer_tensor_names(0).attn_norm_weight;
+        assert!(
+            qwen3_runtime_tensor_descriptors(metadata, &contract)
+                .expect("qwen descriptors")
+                .iter()
+                .any(|descriptor| descriptor.tensor_name == audio_name)
+        );
         let q_name = llm_layer_tensor_names(0).attn_q_weight;
         let q_descriptor = contract
             .runtime_tensor_descriptors()
@@ -906,5 +856,42 @@ mod tests {
             q_descriptor.requirement,
             TensorBindingDescriptorRequirement::ExactDims(_)
         ));
+    }
+
+    #[test]
+    fn qwen_runtime_pack_contract_rejects_wrong_architecture_and_missing_audio_tensor() {
+        use crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index;
+        use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let spec = TinyGgufFixtureSpec::qwen3_asr_oasr_v1_runtime_ready("qwen-contract-negative");
+        let missing_name = audio_layer_tensor_names(0).attn_norm_weight;
+        let wrong_arch = "not-qwen";
+        let wrong_path = temp.path().join("wrong-arch.gguf");
+        write_tiny_gguf_runtime_source(
+            &wrong_path,
+            &spec
+                .clone()
+                .with_metadata(GENERAL_ARCHITECTURE_KEY, wrong_arch),
+        )
+        .expect("write wrong-architecture fixture");
+        let wrong_preflight =
+            load_runtime_source_metadata_and_tensor_index(&wrong_path).expect("preflight");
+        assert!(matches!(
+            validate_qwen3_runtime_preflight(&wrong_preflight),
+            Err(Qwen3AsrRuntimeContractError::UnexpectedArchitecture { found, .. }) if found == wrong_arch
+        ));
+        assert!(validate_runtime_pack_contract(&wrong_preflight).is_err());
+
+        let missing_path = temp.path().join("missing-audio-tensor.gguf");
+        write_tiny_gguf_runtime_source(&missing_path, &spec.without_tensor(&missing_name))
+            .expect("write missing-tensor fixture");
+        let missing_preflight =
+            load_runtime_source_metadata_and_tensor_index(&missing_path).expect("preflight");
+        assert!(matches!(
+            validate_qwen3_runtime_preflight(&missing_preflight),
+            Err(Qwen3AsrRuntimeContractError::MissingRequiredTensor { name }) if name == missing_name
+        ));
+        assert!(validate_runtime_pack_contract(&missing_preflight).is_err());
     }
 }

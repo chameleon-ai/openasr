@@ -16,7 +16,6 @@ use super::encoder_graph::CohereTranscribeEncoderOutput;
 use super::graph_config::cohere_decoder_graph_config;
 use super::greedy_decode::{greedy_decode_message, run_cohere_transcribe_greedy_decode_loop};
 use super::runtime_contract::CohereTranscribeExecutionMetadata;
-use super::tokenizer::CohereTranscribeTokenizer;
 use super::weights::{CohereMatrixLayout, CohereMatrixWeight, CohereVectorWeight};
 use crate::PhraseBiasConfig;
 use crate::api::backend::WordTimestamp;
@@ -32,11 +31,12 @@ use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
     Seq2SeqGreedyDecodeStopReason,
 };
+use crate::models::seq2seq_step::{BatchStep, Prefill, StepError};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
+use crate::nn::cohere_bpe::CohereTranscribeTokenizer;
 use crate::nn::decoder::{
     Seq2SeqReusableDecodeGraph, build_causal_mask_f16_bits, build_fixed_kv_attention_mask_bits,
-    build_fixed_kv_attention_mask_bits_for_sequences, reusable_decode_graph_supported,
-    seq2seq_layer_stack,
+    reusable_decode_graph_supported, seq2seq_layer_stack,
 };
 use crate::nn::norm::{AffineLayerNormSteps, apply_affine_layer_norm};
 
@@ -52,7 +52,7 @@ const COHERE_DECODER_LAYER_NORM_EPSILON: f32 = 1.0e-5;
 const COHERE_DECODER_GRAPH_SIZE_FLOOR: usize = 16_384;
 const COHERE_DISABLE_INCREMENTAL_SELF_KV_ENV: &str = "OPENASR_COHERE_DISABLE_INCREMENTAL_SELF_KV";
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CohereCrossAttentionLayerCache {
     pub frame_count: usize,
@@ -61,7 +61,7 @@ pub(crate) struct CohereCrossAttentionLayerCache {
     pub value_rows: Vec<f32>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CohereCrossAttentionCache {
     pub frame_count: usize,
@@ -82,7 +82,6 @@ pub(crate) struct CohereDecoderGraphDecodeOutput {
 pub(crate) enum CohereDecoderGraphError {
     #[error("cohere-transcribe decoder graph input is invalid: {reason}")]
     InvalidInput { reason: String },
-    #[cfg_attr(not(test), allow(dead_code))]
     #[error("cohere-transcribe decoder graph weight projection is invalid: {reason}")]
     InvalidWeight { reason: String },
     #[error("cohere-transcribe decoder graph construction failed at '{step}': {source}")]
@@ -97,11 +96,22 @@ pub(crate) enum CohereDecoderGraphError {
     ShapeOverflow,
 }
 
+impl From<StepError> for CohereDecoderGraphError {
+    fn from(error: StepError) -> Self {
+        match error {
+            StepError::Invalid(reason) => Self::InvalidInput { reason },
+            StepError::Overflow => Self::ShapeOverflow,
+            StepError::Build(step, source) => Self::GraphBuildFailed { step, source },
+            StepError::Execution(reason) => Self::GraphExecutionFailed { reason },
+        }
+    }
+}
+
 fn build_err(step: &'static str) -> impl FnOnce(GgmlCpuGraphError) -> CohereDecoderGraphError {
     move |source| CohereDecoderGraphError::GraphBuildFailed { step, source }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn build_cohere_cross_attention_cache_from_encoder_output(
     decoder_weights: &CohereTranscribeDecoderWeights,
     metadata: CohereTranscribeExecutionMetadata,
@@ -253,7 +263,6 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
             });
         }
     };
-    let text = decode.text.trim().to_string();
     // Align the captured per-token cross-attention rows to the audio timeline
     // with a monotone DTW pass, and use the resulting word spans in place of
     // the uniform post-hoc timestamps. If the DTW pass returns nothing (empty
@@ -278,40 +287,19 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
         .transpose()?
         .filter(|words| !words.is_empty());
     let plain_words_override = dtw_words.as_ref();
-    let transcription = if request_diarization_from_prompt(prompt_tokens, tokenizer) {
-        let segments = cohere_diarized_segments_from_generated_tokens(
+    let segments = if request_diarization_from_prompt(prompt_tokens, tokenizer) {
+        cohere_diarized_segments_from_generated_tokens(
             tokenizer,
             &decode.generated_tokens,
             audio_duration_seconds,
             &decode_text_token_ids,
-        )?;
-        if segments.is_empty() {
-            cohere_plain_transcription_from_generated_tokens(
-                text,
-                &decode.generated_tokens,
-                &decode.generated_probabilities,
-                plain_words_override.map(|w| w.to_vec()),
-                word_timestamps,
-                audio_duration_seconds,
-                &decode_text_token_ids,
-            )?
-        } else {
-            let text = crate::transcript_text::join_segment_texts(
-                segments.iter().map(|segment| segment.text.as_str()),
-            );
-            Transcription {
-                truncated_decodes: Vec::new(),
-                unnamed_speakers: Vec::new(),
-                text,
-                segments,
-                longform: None,
-                language: None,
-                ..Default::default()
-            }
-        }
+        )?
     } else {
+        Vec::new()
+    };
+    let transcription = if segments.is_empty() {
         cohere_plain_transcription_from_generated_tokens(
-            text,
+            decode.text.trim().to_string(),
             &decode.generated_tokens,
             &decode.generated_probabilities,
             plain_words_override.map(|w| w.to_vec()),
@@ -319,6 +307,15 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
             audio_duration_seconds,
             &decode_text_token_ids,
         )?
+    } else {
+        let text = crate::transcript_text::join_segment_texts(
+            segments.iter().map(|segment| segment.text.as_str()),
+        );
+        Transcription {
+            text,
+            segments,
+            ..Default::default()
+        }
     };
     Ok(CohereDecoderGraphDecodeOutput {
         transcription,
@@ -800,7 +797,7 @@ impl CohereDecoderGraphRuntime {
         )
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn new(
         decoder_weights: &CohereTranscribeDecoderWeights,
         metadata: CohereTranscribeExecutionMetadata,
@@ -829,7 +826,7 @@ impl CohereDecoderGraphRuntime {
         prefer_cpu_backend: bool,
         reuse_mode: GgmlDecodeReuseMode,
     ) -> Result<Self, CohereDecoderGraphError> {
-        Self::new_with_n_seq_impl(
+        Self::new_with_n_seq_and_reuse_mode(
             decoder_weights,
             metadata,
             decoder_state,
@@ -837,13 +834,11 @@ impl CohereDecoderGraphRuntime {
             backend,
             prefer_cpu_backend,
             1,
-            CohereDecoderWeightSource::Uploaded,
-            DeviceGreedyStepOutputMode::FullLogits,
             reuse_mode,
         )
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn new_with_n_seq(
         decoder_weights: &CohereTranscribeDecoderWeights,
         metadata: CohereTranscribeExecutionMetadata,
@@ -853,7 +848,7 @@ impl CohereDecoderGraphRuntime {
         prefer_cpu_backend: bool,
         n_seq: usize,
     ) -> Result<Self, CohereDecoderGraphError> {
-        Self::new_with_n_seq_impl(
+        Self::new_with_n_seq_and_reuse_mode(
             decoder_weights,
             metadata,
             decoder_state,
@@ -861,8 +856,6 @@ impl CohereDecoderGraphRuntime {
             backend,
             prefer_cpu_backend,
             n_seq,
-            CohereDecoderWeightSource::Uploaded,
-            DeviceGreedyStepOutputMode::FullLogits,
             GgmlDecodeReuseMode::FreshGraph,
         )
     }
@@ -1112,216 +1105,65 @@ fn build_cohere_decoder_arena_state(
             arena_tensor_count,
         ))
         .map_err(build_err("static_tensor_arena"))?;
-    let token_embedding = decoder_embedding_tensor(
-        loaded_weights,
-        &arena,
-        &decoder_weights.token_embedding,
-        "dec_emb",
-    )?;
-    let positional_embedding = decoder_embedding_tensor(
-        loaded_weights,
-        &arena,
-        &decoder_weights.positional_embedding,
-        "dec_pos",
-    )?;
-    let emb_ln_weight = decoder_vector_tensor(
-        loaded_weights,
-        &arena,
-        &decoder_weights.emb_ln_weight,
-        "dec_emb_ln_w",
-    )?;
-    let emb_ln_bias = decoder_vector_tensor(
-        loaded_weights,
-        &arena,
-        &decoder_weights.emb_ln_bias,
-        "dec_emb_ln_b",
-    )?;
-    let out_ln_weight = decoder_vector_tensor(
-        loaded_weights,
-        &arena,
-        &decoder_weights.out_ln_weight,
-        "dec_out_ln_w",
-    )?;
-    let out_ln_bias = decoder_vector_tensor(
-        loaded_weights,
-        &arena,
-        &decoder_weights.out_ln_bias,
-        "dec_out_ln_b",
-    )?;
-    let output_head_weight = decoder_projection_tensor(
-        loaded_weights,
-        &arena,
-        &decoder_weights.output_head_weight,
-        "dec_head",
-    )?;
-    let output_head_bias = decoder_vector_tensor(
-        loaded_weights,
-        &arena,
-        &decoder_weights.output_head_bias,
-        "dec_head_b",
-    )?;
+    let vector = |weight, name| decoder_vector_tensor(loaded_weights, &arena, weight, name);
+    let projection = |weight, name| {
+        decoder_matrix_tensor(
+            loaded_weights,
+            &arena,
+            weight,
+            name,
+            new_projection_tensor_in_arena,
+        )
+    };
+    let embedding = |weight, name| {
+        decoder_matrix_tensor(
+            loaded_weights,
+            &arena,
+            weight,
+            name,
+            new_embedding_tensor_in_arena,
+        )
+    };
+    let token_embedding = embedding(&decoder_weights.token_embedding, "dec_emb")?;
+    let positional_embedding = embedding(&decoder_weights.positional_embedding, "dec_pos")?;
+    let emb_ln_weight = vector(&decoder_weights.emb_ln_weight, "dec_emb_ln_w")?;
+    let emb_ln_bias = vector(&decoder_weights.emb_ln_bias, "dec_emb_ln_b")?;
+    let out_ln_weight = vector(&decoder_weights.out_ln_weight, "dec_out_ln_w")?;
+    let out_ln_bias = vector(&decoder_weights.out_ln_bias, "dec_out_ln_b")?;
+    let output_head_weight = projection(&decoder_weights.output_head_weight, "dec_head")?;
+    let output_head_bias = vector(&decoder_weights.output_head_bias, "dec_head_b")?;
 
     let mut layers = Vec::with_capacity(decoder_weights.layers.len());
     let mut cross_layers = Vec::with_capacity(decoder_weights.layers.len());
     let mut self_kv_layers = Vec::with_capacity(decoder_weights.layers.len());
     for layer in &decoder_weights.layers {
         let runtime = CohereDecoderLayerRuntime {
-            attn_ln_weight: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.attn_ln_weight,
-                "dec_attn_ln_w",
-            )?,
-            attn_ln_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.attn_ln_bias,
-                "dec_attn_ln_b",
-            )?,
-            attn_q_weight: decoder_projection_tensor(
-                loaded_weights,
-                &arena,
-                &layer.attn_q_weight,
-                "dec_attn_q_w",
-            )?,
-            attn_q_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.attn_q_bias,
-                "dec_attn_q_b",
-            )?,
-            attn_k_weight: decoder_projection_tensor(
-                loaded_weights,
-                &arena,
-                &layer.attn_k_weight,
-                "dec_attn_k_w",
-            )?,
-            attn_k_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.attn_k_bias,
-                "dec_attn_k_b",
-            )?,
-            attn_v_weight: decoder_projection_tensor(
-                loaded_weights,
-                &arena,
-                &layer.attn_v_weight,
-                "dec_attn_v_w",
-            )?,
-            attn_v_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.attn_v_bias,
-                "dec_attn_v_b",
-            )?,
-            attn_o_weight: decoder_projection_tensor(
-                loaded_weights,
-                &arena,
-                &layer.attn_o_weight,
-                "dec_attn_o_w",
-            )?,
-            attn_o_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.attn_o_bias,
-                "dec_attn_o_b",
-            )?,
-            cross_ln_weight: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.cross_ln_weight,
-                "dec_cross_ln_w",
-            )?,
-            cross_ln_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.cross_ln_bias,
-                "dec_cross_ln_b",
-            )?,
-            cross_k_weight: decoder_projection_tensor(
-                loaded_weights,
-                &arena,
-                &layer.cross_k_weight,
-                "dec_cross_k_w",
-            )?,
-            cross_k_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.cross_k_bias,
-                "dec_cross_k_b",
-            )?,
-            cross_v_weight: decoder_projection_tensor(
-                loaded_weights,
-                &arena,
-                &layer.cross_v_weight,
-                "dec_cross_v_w",
-            )?,
-            cross_v_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.cross_v_bias,
-                "dec_cross_v_b",
-            )?,
-            cross_q_weight: decoder_projection_tensor(
-                loaded_weights,
-                &arena,
-                &layer.cross_q_weight,
-                "dec_cross_q_w",
-            )?,
-            cross_q_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.cross_q_bias,
-                "dec_cross_q_b",
-            )?,
-            cross_o_weight: decoder_projection_tensor(
-                loaded_weights,
-                &arena,
-                &layer.cross_o_weight,
-                "dec_cross_o_w",
-            )?,
-            cross_o_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.cross_o_bias,
-                "dec_cross_o_b",
-            )?,
-            ffn_ln_weight: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.ffn_ln_weight,
-                "dec_ffn_ln_w",
-            )?,
-            ffn_ln_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.ffn_ln_bias,
-                "dec_ffn_ln_b",
-            )?,
-            ffn_up_weight: decoder_projection_tensor(
-                loaded_weights,
-                &arena,
-                &layer.ffn_up_weight,
-                "dec_ffn_up_w",
-            )?,
-            ffn_up_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.ffn_up_bias,
-                "dec_ffn_up_b",
-            )?,
-            ffn_down_weight: decoder_projection_tensor(
-                loaded_weights,
-                &arena,
-                &layer.ffn_down_weight,
-                "dec_ffn_down_w",
-            )?,
-            ffn_down_bias: decoder_vector_tensor(
-                loaded_weights,
-                &arena,
-                &layer.ffn_down_bias,
-                "dec_ffn_down_b",
-            )?,
+            attn_ln_weight: vector(&layer.attn_ln_weight, "dec_attn_ln_w")?,
+            attn_ln_bias: vector(&layer.attn_ln_bias, "dec_attn_ln_b")?,
+            attn_q_weight: projection(&layer.attn_q_weight, "dec_attn_q_w")?,
+            attn_q_bias: vector(&layer.attn_q_bias, "dec_attn_q_b")?,
+            attn_k_weight: projection(&layer.attn_k_weight, "dec_attn_k_w")?,
+            attn_k_bias: vector(&layer.attn_k_bias, "dec_attn_k_b")?,
+            attn_v_weight: projection(&layer.attn_v_weight, "dec_attn_v_w")?,
+            attn_v_bias: vector(&layer.attn_v_bias, "dec_attn_v_b")?,
+            attn_o_weight: projection(&layer.attn_o_weight, "dec_attn_o_w")?,
+            attn_o_bias: vector(&layer.attn_o_bias, "dec_attn_o_b")?,
+            cross_ln_weight: vector(&layer.cross_ln_weight, "dec_cross_ln_w")?,
+            cross_ln_bias: vector(&layer.cross_ln_bias, "dec_cross_ln_b")?,
+            cross_k_weight: projection(&layer.cross_k_weight, "dec_cross_k_w")?,
+            cross_k_bias: vector(&layer.cross_k_bias, "dec_cross_k_b")?,
+            cross_v_weight: projection(&layer.cross_v_weight, "dec_cross_v_w")?,
+            cross_v_bias: vector(&layer.cross_v_bias, "dec_cross_v_b")?,
+            cross_q_weight: projection(&layer.cross_q_weight, "dec_cross_q_w")?,
+            cross_q_bias: vector(&layer.cross_q_bias, "dec_cross_q_b")?,
+            cross_o_weight: projection(&layer.cross_o_weight, "dec_cross_o_w")?,
+            cross_o_bias: vector(&layer.cross_o_bias, "dec_cross_o_b")?,
+            ffn_ln_weight: vector(&layer.ffn_ln_weight, "dec_ffn_ln_w")?,
+            ffn_ln_bias: vector(&layer.ffn_ln_bias, "dec_ffn_ln_b")?,
+            ffn_up_weight: projection(&layer.ffn_up_weight, "dec_ffn_up_w")?,
+            ffn_up_bias: vector(&layer.ffn_up_bias, "dec_ffn_up_b")?,
+            ffn_down_weight: projection(&layer.ffn_down_weight, "dec_ffn_down_w")?,
+            ffn_down_bias: vector(&layer.ffn_down_bias, "dec_ffn_down_b")?,
         };
         layers.push(runtime);
         cross_layers.push(CohereDecoderCrossCacheLayerRuntime {
@@ -1431,8 +1273,8 @@ fn build_cohere_decoder_arena_state(
         &decoder_weights.output_head_bias,
         "dec_head_b",
     )?;
-    for (layer_idx, (runtime, layer)) in layers.iter().zip(&decoder_weights.layers).enumerate() {
-        upload_decoder_layer_to_arena(&mut arena, runtime, layer, layer_idx)?;
+    for (runtime, layer) in layers.iter().zip(&decoder_weights.layers) {
+        upload_decoder_layer_to_arena(&mut arena, runtime, layer)?;
     }
 
     Ok(CohereDecoderArenaState {
@@ -1948,14 +1790,16 @@ impl CohereDecoderGraphRuntime {
             let expected_probs = frame_count
                 .checked_mul(heads)
                 .ok_or(CohereDecoderGraphError::ShapeOverflow)?;
-            let outputs = graph
-                .compute_outputs_f32(&[
+            let output = graph
+                .compute_outputs_f32_with_evidence(&[
                     (logits, self.metadata.vocab_size),
                     (cross_frame_probs, expected_probs),
                 ])
                 .map_err(|error| CohereDecoderGraphError::GraphExecutionFailed {
                     reason: error.to_string(),
                 })?;
+            let (outputs, evidence) = output.into_parts();
+            self.last_step_compute_evidence = evidence;
             if outputs.len() != 2 {
                 return Err(CohereDecoderGraphError::InvalidInput {
                     reason: "cross-attention capture expected two outputs".to_string(),
@@ -2106,62 +1950,15 @@ impl CohereDecoderGraphRuntime {
                 reason: "cohere batched decode requires ReusableGraph evidence".to_string(),
             });
         }
-        if self.n_seq == 1 {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: "batched cohere decode step requires n_seq > 1".to_string(),
-            });
-        }
-        if token_ids.len() != self.n_seq
-            || positions.len() != self.n_seq
-            || total_tokens_by_sequence.len() != self.n_seq
-        {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: format!(
-                    "batched cohere decode inputs must have n_seq={} entries",
-                    self.n_seq
-                ),
-            });
-        }
         let logical_max_positions = self.decoder_state.self_attention.logical_positions;
-        if positions
-            .iter()
-            .any(|&position| position >= logical_max_positions)
-        {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: format!(
-                    "batched cohere decoder position exceeds max context {}",
-                    logical_max_positions
-                ),
-            });
-        }
-        if total_tokens_by_sequence
-            .iter()
-            .any(|&total_tokens| total_tokens == 0 || total_tokens > logical_max_positions)
-        {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: format!(
-                    "batched cohere total token count must be in 1..={}",
-                    logical_max_positions
-                ),
-            });
-        }
-
-        let token_ids = token_ids
-            .iter()
-            .map(|&token_id| {
-                i32::try_from(token_id).map_err(|_| CohereDecoderGraphError::InvalidInput {
-                    reason: format!("token id {token_id} does not fit i32"),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let positions = positions
-            .iter()
-            .map(|&position| {
-                i32::try_from(position).map_err(|_| CohereDecoderGraphError::InvalidInput {
-                    reason: format!("decoder position {position} does not fit i32"),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let step = BatchStep::new(
+            "cohere",
+            self.n_seq,
+            logical_max_positions,
+            token_ids,
+            positions,
+            total_tokens_by_sequence,
+        )?;
         let active_cross_frame_count = self
             .cross_layers
             .first()
@@ -2185,115 +1982,33 @@ impl CohereDecoderGraphRuntime {
             .reuse
             .as_mut()
             .expect("cohere batched reusable decode graph built above");
-        let token_tensor = reuse.token_id;
-        let row_index = reuse.row_index;
-        let position_tensor = reuse.position;
-        let attention_mask = reuse.attention_mask;
-        let logits = reuse.logits;
-        let max_positions = reuse.max_positions;
-        let graph = reuse.builder();
-
-        graph
-            .set_i32_slice(token_tensor, &token_ids, "cohere_reuse_batch_token")
-            .map_err(build_err("ggml_set_i32_slice(reuse_batch_token)"))?;
-        graph
-            .set_i32_slice(row_index, &positions, "cohere_reuse_batch_row")
-            .map_err(build_err("ggml_set_i32_slice(reuse_batch_row)"))?;
-        graph
-            .set_i32_slice(position_tensor, &positions, "cohere_reuse_batch_position")
-            .map_err(build_err("ggml_set_i32_slice(reuse_batch_position)"))?;
-        let mask_bits = build_fixed_kv_attention_mask_bits_for_sequences(
-            max_positions,
-            total_tokens_by_sequence,
-        )
-        .map_err(build_err("cohere_reuse_batch_self_mask"))?;
-        graph
-            .set_f16_bits_slice(attention_mask, &mask_bits, "cohere_reuse_batch_self_mask")
-            .map_err(build_err("ggml_set_f16_bits_slice(reuse_batch_mask)"))?;
-
-        graph
-            .compute_output_f32(logits, self.metadata.vocab_size * self.n_seq)
-            .map_err(|error| CohereDecoderGraphError::GraphExecutionFailed {
-                reason: error.to_string(),
-            })
+        step.run(reuse, self.metadata.vocab_size)
+            .map_err(Into::into)
     }
 
     pub(super) fn compute_batched_prefill_logits(
         &mut self,
         prompt_tokens: &[u32],
     ) -> Result<Vec<f32>, CohereDecoderGraphError> {
-        if self.n_seq == 1 {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: "batched cohere prefill requires n_seq > 1".to_string(),
-            });
-        }
         let token_count = prompt_tokens.len();
-        if token_count == 0 {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: "batched cohere prefill token_count must be > 0".to_string(),
-            });
-        }
-        let logical_max_positions = self.decoder_state.self_attention.logical_positions;
-        if token_count > logical_max_positions {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: format!(
-                    "batched cohere prefill token_count {} exceeds max context {}",
-                    token_count, logical_max_positions
-                ),
-            });
-        }
-        let output_tokens = token_count
-            .checked_mul(self.n_seq)
-            .ok_or(CohereDecoderGraphError::ShapeOverflow)?;
-        let prompt_tokens_i32 = tokens_as_i32(prompt_tokens)?;
-        let mut token_ids = Vec::with_capacity(output_tokens);
-        let mut positions = Vec::with_capacity(output_tokens);
-        let mut row_indices = Vec::with_capacity(output_tokens);
-        for _ in 0..self.n_seq {
-            for (position, &token_id) in prompt_tokens_i32.iter().enumerate() {
-                token_ids.push(token_id);
-                let position_i32 =
-                    i32::try_from(position).map_err(|_| CohereDecoderGraphError::InvalidInput {
-                        reason: format!("decoder position {position} does not fit i32"),
-                    })?;
-                positions.push(position_i32);
-                row_indices.push(position_i32);
-            }
-        }
-
+        let prefill = Prefill::new(
+            "cohere",
+            self.n_seq,
+            self.decoder_state.self_attention.logical_positions,
+            prompt_tokens,
+        )?;
         self.reuse = None;
         let mut graph = self.runner.start_graph();
         let hidden = self.metadata.decoder_d_model;
-        let token_ids_tensor = graph
-            .new_tensor_1d_i32(output_tokens, "cohere_prefill_token")
-            .map_err(build_err("ggml_new_tensor_1d(prefill_token)"))?;
-        let position_tensor = graph
-            .new_tensor_1d_i32(output_tokens, "cohere_prefill_position")
-            .map_err(build_err("ggml_new_tensor_1d(prefill_position)"))?;
-        let row_index_tensor = graph
-            .new_tensor_4d_i32(token_count, 1, self.n_seq, 1, "cohere_prefill_row")
-            .map_err(build_err("ggml_new_tensor_4d(prefill_row)"))?;
         let attention_mask = graph
             .new_tensor_3d_f16(token_count, token_count, 1, "cohere_prefill_self_mask")
             .map_err(build_err("ggml_new_tensor_3d(prefill_mask)"))?;
-        graph
-            .set_input(token_ids_tensor)
-            .map_err(build_err("ggml_set_input(prefill_token)"))?;
-        graph
-            .set_input(position_tensor)
-            .map_err(build_err("ggml_set_input(prefill_position)"))?;
-        graph
-            .set_input(row_index_tensor)
-            .map_err(build_err("ggml_set_input(prefill_row)"))?;
-        graph
-            .set_input(attention_mask)
-            .map_err(build_err("ggml_set_input(prefill_mask)"))?;
-
+        let inputs = prefill.inputs(&mut graph, attention_mask)?;
         let token_state = graph
-            .get_rows(self.token_embedding.as_graph_tensor(), token_ids_tensor)
+            .get_rows(self.token_embedding.as_graph_tensor(), inputs.token)
             .map_err(build_err("ggml_get_rows(prefill_token)"))?;
         let position_state = graph
-            .get_rows(self.positional_embedding.as_graph_tensor(), position_tensor)
+            .get_rows(self.positional_embedding.as_graph_tensor(), inputs.position)
             .map_err(build_err("ggml_get_rows(prefill_position)"))?;
         let mut state = graph
             .add(token_state, position_state)
@@ -2319,7 +2034,7 @@ impl CohereDecoderGraphRuntime {
             &self.layers,
             &self.cross_layers,
             &self.self_kv_layers,
-            Some(row_index_tensor),
+            Some(inputs.row),
             Some(attention_mask),
             &mut uploads,
             &mut prompt_debug_tensors,
@@ -2346,40 +2061,17 @@ impl CohereDecoderGraphRuntime {
         let logits = graph
             .add(logits, bias)
             .map_err(build_err("ggml_add(prefill_output_head_bias)"))?;
-        graph
-            .set_output(logits)
-            .map_err(build_err("ggml_set_output(prefill_logits)"))?;
-        // Allocate the batched prefill graph through the scheduler's gallocr
-        // before uploading inputs, same ordering as the single-step decoder
-        // above and the sibling firered/moonshine decoders. `uploads` is always
-        // empty here (n_seq > 1 never emits cross-KV deferred writes; see the
-        // debug_assert above), so there is nothing to defer past this point.
-        graph
-            .prepare_outputs_for_upload(&[logits])
-            .map_err(build_err("ggml_prepare_outputs(prefill_logits)"))?;
-
-        graph
-            .set_i32_slice(token_ids_tensor, &token_ids, "cohere_prefill_token")
-            .map_err(build_err("ggml_set_i32_slice(prefill_token)"))?;
-        graph
-            .set_i32_slice(position_tensor, &positions, "cohere_prefill_position")
-            .map_err(build_err("ggml_set_i32_slice(prefill_position)"))?;
-        graph
-            .set_i32_slice(row_index_tensor, &row_indices, "cohere_prefill_row")
-            .map_err(build_err("ggml_set_i32_slice(prefill_row)"))?;
         let mask_bits =
             build_causal_mask_f16_bits(token_count, "cohere_prefill_self_mask", |step, source| {
                 CohereDecoderGraphError::GraphBuildFailed { step, source }
             })?;
-        graph
-            .set_f16_bits_slice(attention_mask, &mask_bits, "cohere_prefill_self_mask")
-            .map_err(build_err("ggml_set_f16_bits_slice(prefill_mask)"))?;
-
-        let output = graph
-            .compute_output_f32(logits, self.metadata.vocab_size * self.n_seq)
-            .map_err(|error| CohereDecoderGraphError::GraphExecutionFailed {
-                reason: error.to_string(),
-            })?;
+        let output = prefill.run(
+            &mut graph,
+            inputs,
+            logits,
+            self.metadata.vocab_size,
+            &mask_bits,
+        )?;
         self.cached_positions = token_count;
         Ok(output)
     }
@@ -2948,7 +2640,7 @@ fn emit_cohere_debug_step_logits_if_enabled(
     );
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn project_hidden_sequence_with_bias(
     weight: &CohereMatrixWeight,
     bias: &CohereVectorWeight,
@@ -3084,11 +2776,18 @@ fn decoder_vector_tensor(
     }
 }
 
-fn decoder_projection_tensor(
+// Loaded matrices share a view, but static projections and embeddings have
+// different raw layout requirements and allocation routines.
+fn decoder_matrix_tensor(
     loaded: Option<&GgmlLoadedWeightContext>,
     arena: &GgmlStaticTensorArena,
     weight: &CohereMatrixWeight,
     tensor_name: &'static str,
+    allocate: impl FnOnce(
+        &GgmlStaticTensorArena,
+        &CohereMatrixWeight,
+        &'static str,
+    ) -> Result<GgmlStaticTensor, CohereDecoderGraphError>,
 ) -> Result<CohereDecoderWeightTensor, CohereDecoderGraphError> {
     match loaded {
         Some(loaded) => arena
@@ -3100,29 +2799,7 @@ fn decoder_projection_tensor(
             )
             .map(CohereDecoderWeightTensor::LoadedMatrixView)
             .map_err(build_err(tensor_name)),
-        None => new_projection_tensor_in_arena(arena, weight, tensor_name)
-            .map(CohereDecoderWeightTensor::Static),
-    }
-}
-
-fn decoder_embedding_tensor(
-    loaded: Option<&GgmlLoadedWeightContext>,
-    arena: &GgmlStaticTensorArena,
-    weight: &CohereMatrixWeight,
-    tensor_name: &'static str,
-) -> Result<CohereDecoderWeightTensor, CohereDecoderGraphError> {
-    match loaded {
-        Some(loaded) => arena
-            .reshape_loaded_tensor_2d(
-                loaded_decoder_tensor(loaded, &weight.name)?,
-                weight.cols,
-                weight.rows,
-                tensor_name,
-            )
-            .map(CohereDecoderWeightTensor::LoadedMatrixView)
-            .map_err(build_err(tensor_name)),
-        None => new_embedding_tensor_in_arena(arena, weight, tensor_name)
-            .map(CohereDecoderWeightTensor::Static),
+        None => allocate(arena, weight, tensor_name).map(CohereDecoderWeightTensor::Static),
     }
 }
 
@@ -3260,13 +2937,8 @@ fn vector_values_for_cpu(
         });
     }
     let mut values = Vec::with_capacity(weight.len);
-    for chunk in raw
-        .bytes()
-        .as_chunks::<{ std::mem::size_of::<f32>() }>()
-        .0
-        .iter()
-    {
-        values.push(f32::from_ne_bytes(*chunk));
+    for chunk in raw.bytes().chunks_exact(std::mem::size_of::<f32>()) {
+        values.push(f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     if values.len() != weight.len {
         return Err(CohereDecoderGraphError::InvalidWeight {
@@ -3327,165 +2999,78 @@ fn upload_embedding_to_arena(
 
 fn upload_decoder_layer_to_arena(
     arena: &mut GgmlStaticTensorArena,
-    runtime: &CohereDecoderLayerRuntime,
-    layer: &CohereDecoderLayerWeights,
-    layer_idx: usize,
+    dst: &CohereDecoderLayerRuntime,
+    src: &CohereDecoderLayerWeights,
 ) -> Result<(), CohereDecoderGraphError> {
-    let _ = layer_idx;
     upload_vector_to_arena(
         arena,
-        runtime.attn_ln_weight,
-        &layer.attn_ln_weight,
+        dst.attn_ln_weight,
+        &src.attn_ln_weight,
         "dec_attn_ln_w",
     )?;
+    upload_vector_to_arena(arena, dst.attn_ln_bias, &src.attn_ln_bias, "dec_attn_ln_b")?;
+    upload_projection_to_arena(arena, dst.attn_q_weight, &src.attn_q_weight, "dec_attn_q_w")?;
+    upload_vector_to_arena(arena, dst.attn_q_bias, &src.attn_q_bias, "dec_attn_q_b")?;
+    upload_projection_to_arena(arena, dst.attn_k_weight, &src.attn_k_weight, "dec_attn_k_w")?;
+    upload_vector_to_arena(arena, dst.attn_k_bias, &src.attn_k_bias, "dec_attn_k_b")?;
+    upload_projection_to_arena(arena, dst.attn_v_weight, &src.attn_v_weight, "dec_attn_v_w")?;
+    upload_vector_to_arena(arena, dst.attn_v_bias, &src.attn_v_bias, "dec_attn_v_b")?;
+    upload_projection_to_arena(arena, dst.attn_o_weight, &src.attn_o_weight, "dec_attn_o_w")?;
+    upload_vector_to_arena(arena, dst.attn_o_bias, &src.attn_o_bias, "dec_attn_o_b")?;
     upload_vector_to_arena(
         arena,
-        runtime.attn_ln_bias,
-        &layer.attn_ln_bias,
-        "dec_attn_ln_b",
-    )?;
-    upload_projection_to_arena(
-        arena,
-        runtime.attn_q_weight,
-        &layer.attn_q_weight,
-        "dec_attn_q_w",
-    )?;
-    upload_vector_to_arena(
-        arena,
-        runtime.attn_q_bias,
-        &layer.attn_q_bias,
-        "dec_attn_q_b",
-    )?;
-    upload_projection_to_arena(
-        arena,
-        runtime.attn_k_weight,
-        &layer.attn_k_weight,
-        "dec_attn_k_w",
-    )?;
-    upload_vector_to_arena(
-        arena,
-        runtime.attn_k_bias,
-        &layer.attn_k_bias,
-        "dec_attn_k_b",
-    )?;
-    upload_projection_to_arena(
-        arena,
-        runtime.attn_v_weight,
-        &layer.attn_v_weight,
-        "dec_attn_v_w",
-    )?;
-    upload_vector_to_arena(
-        arena,
-        runtime.attn_v_bias,
-        &layer.attn_v_bias,
-        "dec_attn_v_b",
-    )?;
-    upload_projection_to_arena(
-        arena,
-        runtime.attn_o_weight,
-        &layer.attn_o_weight,
-        "dec_attn_o_w",
-    )?;
-    upload_vector_to_arena(
-        arena,
-        runtime.attn_o_bias,
-        &layer.attn_o_bias,
-        "dec_attn_o_b",
-    )?;
-    upload_vector_to_arena(
-        arena,
-        runtime.cross_ln_weight,
-        &layer.cross_ln_weight,
+        dst.cross_ln_weight,
+        &src.cross_ln_weight,
         "dec_cross_ln_w",
     )?;
     upload_vector_to_arena(
         arena,
-        runtime.cross_ln_bias,
-        &layer.cross_ln_bias,
+        dst.cross_ln_bias,
+        &src.cross_ln_bias,
         "dec_cross_ln_b",
     )?;
     upload_projection_to_arena(
         arena,
-        runtime.cross_k_weight,
-        &layer.cross_k_weight,
+        dst.cross_k_weight,
+        &src.cross_k_weight,
         "dec_cross_k_w",
     )?;
-    upload_vector_to_arena(
-        arena,
-        runtime.cross_k_bias,
-        &layer.cross_k_bias,
-        "dec_cross_k_b",
-    )?;
+    upload_vector_to_arena(arena, dst.cross_k_bias, &src.cross_k_bias, "dec_cross_k_b")?;
     upload_projection_to_arena(
         arena,
-        runtime.cross_v_weight,
-        &layer.cross_v_weight,
+        dst.cross_v_weight,
+        &src.cross_v_weight,
         "dec_cross_v_w",
     )?;
-    upload_vector_to_arena(
-        arena,
-        runtime.cross_v_bias,
-        &layer.cross_v_bias,
-        "dec_cross_v_b",
-    )?;
+    upload_vector_to_arena(arena, dst.cross_v_bias, &src.cross_v_bias, "dec_cross_v_b")?;
     upload_projection_to_arena(
         arena,
-        runtime.cross_q_weight,
-        &layer.cross_q_weight,
+        dst.cross_q_weight,
+        &src.cross_q_weight,
         "dec_cross_q_w",
     )?;
-    upload_vector_to_arena(
-        arena,
-        runtime.cross_q_bias,
-        &layer.cross_q_bias,
-        "dec_cross_q_b",
-    )?;
+    upload_vector_to_arena(arena, dst.cross_q_bias, &src.cross_q_bias, "dec_cross_q_b")?;
     upload_projection_to_arena(
         arena,
-        runtime.cross_o_weight,
-        &layer.cross_o_weight,
+        dst.cross_o_weight,
+        &src.cross_o_weight,
         "dec_cross_o_w",
     )?;
-    upload_vector_to_arena(
-        arena,
-        runtime.cross_o_bias,
-        &layer.cross_o_bias,
-        "dec_cross_o_b",
-    )?;
-    upload_vector_to_arena(
-        arena,
-        runtime.ffn_ln_weight,
-        &layer.ffn_ln_weight,
-        "dec_ffn_ln_w",
-    )?;
-    upload_vector_to_arena(
-        arena,
-        runtime.ffn_ln_bias,
-        &layer.ffn_ln_bias,
-        "dec_ffn_ln_b",
-    )?;
+    upload_vector_to_arena(arena, dst.cross_o_bias, &src.cross_o_bias, "dec_cross_o_b")?;
+    upload_vector_to_arena(arena, dst.ffn_ln_weight, &src.ffn_ln_weight, "dec_ffn_ln_w")?;
+    upload_vector_to_arena(arena, dst.ffn_ln_bias, &src.ffn_ln_bias, "dec_ffn_ln_b")?;
+    upload_projection_to_arena(arena, dst.ffn_up_weight, &src.ffn_up_weight, "dec_ffn_up_w")?;
+    upload_vector_to_arena(arena, dst.ffn_up_bias, &src.ffn_up_bias, "dec_ffn_up_b")?;
     upload_projection_to_arena(
         arena,
-        runtime.ffn_up_weight,
-        &layer.ffn_up_weight,
-        "dec_ffn_up_w",
-    )?;
-    upload_vector_to_arena(
-        arena,
-        runtime.ffn_up_bias,
-        &layer.ffn_up_bias,
-        "dec_ffn_up_b",
-    )?;
-    upload_projection_to_arena(
-        arena,
-        runtime.ffn_down_weight,
-        &layer.ffn_down_weight,
+        dst.ffn_down_weight,
+        &src.ffn_down_weight,
         "dec_ffn_down_w",
     )?;
     upload_vector_to_arena(
         arena,
-        runtime.ffn_down_bias,
-        &layer.ffn_down_bias,
+        dst.ffn_down_bias,
+        &src.ffn_down_bias,
         "dec_ffn_down_b",
     )
 }
@@ -3979,10 +3564,8 @@ mod tests {
                     &reader, metadata,
                 )
                 .expect("decoder weights");
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,
@@ -4032,10 +3615,8 @@ mod tests {
                     &reader, metadata,
                 )
                 .expect("decoder weights");
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,
@@ -4130,10 +3711,8 @@ mod tests {
                     &reader, metadata,
                 )
                 .expect("decoder weights");
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,
@@ -4287,10 +3866,8 @@ mod tests {
                 .expect("larger planned logical shape should populate without reallocating");
             assert_eq!(runtime.cross_capacity_frames, resident_capacity);
 
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,
@@ -4401,6 +3978,27 @@ mod tests {
                 .expect("batched reusable graph should compute");
             assert_eq!(logits.len(), metadata.vocab_size * 2);
             assert!(logits.iter().all(|value| value.is_finite()));
+
+            let capacity = encoder_output.frame_count;
+            let mut shorter = encoder_output;
+            shorter.frame_count -= 1;
+            shorter
+                .rows
+                .truncate(shorter.frame_count * shorter.hidden_size);
+            runtime
+                .activate_decoder_state(decoder_state(metadata, shorter.frame_count, capacity))
+                .unwrap();
+            assert!(runtime.reuse.is_none());
+            for slot in 0..2 {
+                runtime
+                    .populate_cross_attention_cache_slot(slot, &shorter)
+                    .unwrap();
+            }
+            let logits = runtime
+                .compute_reused_batched_step_logits(&[0, 1], &[0, 0], &[1, 1])
+                .unwrap();
+            assert_eq!(runtime.reuse_cross_frame_count, shorter.frame_count);
+            assert!(logits.iter().all(|value| value.is_finite()));
         });
     }
 
@@ -4419,10 +4017,8 @@ mod tests {
                     &reader, metadata,
                 )
                 .expect("decoder weights");
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,
@@ -4532,10 +4128,8 @@ mod tests {
                     &reader, metadata,
                 )
                 .expect("decoder weights");
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,
@@ -4598,10 +4192,8 @@ mod tests {
                     &reader, metadata,
                 )
                 .expect("decoder weights");
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,

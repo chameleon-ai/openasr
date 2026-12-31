@@ -920,6 +920,12 @@ pub(crate) const S2T_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
 pub(crate) const CANARY_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
 
+/// Encoder-only test fixture footprint: model binding and execution state,
+/// with no decoder or text state.
+#[cfg(test)]
+pub(crate) const OMNILINGUAL_LLM_FIXTURE_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
+    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
+
 const STREAM_VAD_EMBEDDED: ResidentComponentSpec = ResidentComponentSpec::new(
     "embedded-model",
     "v1",

@@ -30,6 +30,7 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlDecodeOutputPlan, GgmlNativeGqaCapability,
     RequestBackendPreference, ResolvedFamilyRuntimeInput, request_backend_override,
 };
+use crate::models::audio_frontend::whisper_log_mel::whisper_log_mel_spectrogram_16khz_mono_v0;
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
@@ -48,10 +49,6 @@ use crate::models::native_execution_services::{ExecutionLaneKey, current_executi
 use crate::models::prepared_runtime_cache::{
     PreparedRuntimeCache, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
 };
-use crate::models::qwen::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
-    Qwen3AsrPromptTokenInput,
-};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
@@ -62,7 +59,10 @@ use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
 };
-use crate::models::whisper::whisper_log_mel_spectrogram_16khz_mono_v0;
+use crate::nn::causal_lm::{
+    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
+    Qwen3AsrPromptTokenInput,
+};
 
 pub(super) mod cpu;
 use super::adaptor_graph::MossAdaptorWeights;
@@ -2274,8 +2274,7 @@ mod tests {
     ///
     /// Rationale for tolerating (2) rather than requiring (1)'s strictness
     /// there too: this repo's own firered-aed encoder parity investigation
-    /// (`firered_aed::encoder_graph::parity_tests`, see its `dump_...`
-    /// harness doc comment) already concluded that cross-backend/cross-
+    /// already concluded that cross-backend/cross-
     /// implementation fp32 bit-identical output is not a goal this runtime
     /// has ever held anywhere -- ggml's vs another implementation's non-
     /// bit-identical fp32 reduction order routinely produces small absolute
@@ -2496,7 +2495,7 @@ mod tests {
             return None;
         }
         assert_eq!(
-            crate::models::qwen::resolve_qwen_family_production_kv_cache_policy(
+            crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
                 GgmlCpuGraphBackend::Cpu,
                 super::super::capacity::shipped_pack_decoder_fixture().head_dim,
             ),

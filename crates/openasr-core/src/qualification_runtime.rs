@@ -27,7 +27,7 @@ use thiserror::Error;
 use crate::{
     BackendHostAbi, DiagnosticDecodeConformanceSuite, ExecutionProvider, GgmlBackendKind,
     NativeExecutionServices, PullError, PullProgress, QualificationBinaryArtifact,
-    QualificationProvider, VerifiedQualificationManifest, atomic_file,
+    QualificationHostAbi, QualificationProvider, VerifiedQualificationManifest, atomic_file,
     pull::{
         PreparedQualificationArchive, PreparedQualificationFile, file_size_and_sha256,
         installed_backend_relative_path, prepare_qualification_release_artifacts,
@@ -460,7 +460,7 @@ fn prepare_attested_backend_qualification(
     if !cfg!(windows) {
         return Err(QualificationRuntimeError::UnsupportedPlatform);
     }
-    require_exact_host_abi(verified)?;
+    require_exact_host_abi(&verified.manifest().host_abi)?;
     let qualification_home = initialize_qualification_home(verified, qualification_home)?;
     let active_pointer = qualification_home.join("backends").join("active.json");
     if active_pointer.exists() {
@@ -737,9 +737,8 @@ impl AttestedQualificationBackend {
 }
 
 fn require_exact_host_abi(
-    verified: &VerifiedQualificationManifest,
+    declared: &QualificationHostAbi,
 ) -> Result<(), QualificationRuntimeError> {
-    let declared = &verified.manifest().host_abi;
     let current = BackendHostAbi::current();
     let exact = declared.schema_version == current.schema_version
         && declared.fingerprint == current.fingerprint
@@ -748,8 +747,7 @@ fn require_exact_host_abi(
         && declared.toolchain == current.toolchain
         && declared.compile_flags_sha256 == current.compile_flags_sha256
         && declared.ggml_backend_api_version == current.ggml_backend_api_version
-        && declared.ggml_revision == current.ggml_revision
-        && declared.ggml_headers_sha256 == current.ggml_headers_sha256
+        && declared.ggml_host_surface_sha256 == current.ggml_host_surface_sha256
         && declared.openasr_ffi_sha256 == current.openasr_ffi_sha256
         && declared.openasr_extension_sha256 == current.openasr_extension_sha256;
     exact
@@ -1239,6 +1237,21 @@ mod tests {
     use crate::pull::InstalledBackendMaterializedFile;
 
     #[test]
+    fn qualification_binds_host_surface_not_source_revision() {
+        let mut declared: QualificationHostAbi =
+            serde_json::from_value(serde_json::to_value(BackendHostAbi::current()).unwrap())
+                .unwrap();
+        declared.ggml_revision = "d".repeat(40);
+        declared.ggml_headers_sha256 = "f".repeat(64);
+        require_exact_host_abi(&declared).unwrap();
+        declared.ggml_host_surface_sha256 = "e".repeat(64);
+        assert!(matches!(
+            require_exact_host_abi(&declared),
+            Err(QualificationRuntimeError::HostAbiMismatch)
+        ));
+    }
+
+    #[test]
     fn qualification_only_uses_a_memory_identity_for_vulkan_without_a_bus_id() {
         use ExecutionProvider::{Cuda, Hip, Vulkan};
         let no_query = || panic!("unexpected memory-domain query");
@@ -1310,7 +1323,7 @@ mod tests {
             &[
                 ("release/openasr.exe", b"host"),
                 ("release/ggml.dll", b"runtime"),
-                ("release/docs/FAQ.md", b"docs"),
+                ("release/docs/example.md", b"docs"),
             ],
         );
         verify_prepared_archive_tree(&bundle).unwrap();
@@ -1319,7 +1332,7 @@ mod tests {
         fs::write(extracted.join("openasr.exe"), b"host").unwrap();
         fs::write(extracted.join("ggml.dll"), b"runtime").unwrap();
         fs::create_dir(extracted.join("docs")).unwrap();
-        fs::write(extracted.join("docs").join("FAQ.md"), b"docs").unwrap();
+        fs::write(extracted.join("docs").join("example.md"), b"docs").unwrap();
         let binary = QualificationBinaryArtifact {
             file_name: "openasr.exe".to_string(),
             sha256: hex::encode(Sha256::digest(b"host")),
@@ -1338,7 +1351,11 @@ mod tests {
         let bound =
             verify_binary_bundle_at_path(&bundle, &binary, &extracted.join("openasr.exe")).unwrap();
         assert_eq!(bound.len(), 3);
-        assert!(bound.iter().any(|file| file.relative_path == "docs/FAQ.md"));
+        assert!(
+            bound
+                .iter()
+                .any(|file| file.relative_path == "docs/example.md")
+        );
 
         fs::write(extracted.join("ggml.dll"), b"changed").unwrap();
         assert!(matches!(

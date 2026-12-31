@@ -1,8 +1,8 @@
-//! funasr-nano dedicated executor: fbank+LFR frontend (`sensevoice` WavFrontend,
-//! NO CMVN -- Fun-ASR-Nano runs directly on fbank+LFR) -> the SAN-M
+//! funasr-nano dedicated executor: shared SAN-M fbank+LFR frontend
+//! (no CMVN -- Fun-ASR-Nano runs directly on fbank+LFR) -> the SAN-M
 //! [`encoder_graph`] (eps 1e-5, hidden-state output) -> the 2-layer transformer
 //! [`adapter_graph`] -> low-frame-rate audio-token truncation -> ChatML+audio
-//! splice ([`decode_prompt`] + `qwen::build_qwen3_prompt_embeddings_with_audio_splice`)
+//! splice ([`decode_prompt`] + `crate::nn::causal_lm::build_qwen3_prompt_embeddings_with_audio_splice`)
 //! -> Qwen3-0.6B [`llm_transformer`] prefill/decode, driven through the ONE
 //! shared greedy decode loop (`models::decode_policy_component_registry::
 //! run_builtin_seq2seq_decode_policy`) via a `Seq2SeqGreedyDecodeStepExecutor`
@@ -42,20 +42,22 @@ use crate::models::native_execution_services::session::{
 use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
 };
-use crate::models::prepared_runtime_cache::{PreparedRuntimeHandle, PreparedRuntimeQuoteContext};
-use crate::models::qwen::qwen_decoder_graph_config;
-use crate::models::qwen::{
-    Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
-};
+use crate::models::prepared_runtime_cache::PreparedRuntimeHandle;
+#[cfg(test)]
+use crate::models::prepared_runtime_cache::PreparedRuntimeQuoteContext;
 use crate::models::runtime_cache_coordinator::PackContentKey;
-use crate::models::sensevoice::encoder_graph::build_sensevoice_encoder_input;
-use crate::models::sensevoice::frontend::{SenseVoiceFbankFrontend, apply_lfr};
-use crate::models::sensevoice::graph_config::sensevoice_encoder_graph_config;
+use crate::models::runtime_memory::transaction_error;
 use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::system_memory_owner::{
-    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
-    SystemMemoryAllocationTransactionError, SystemMemoryOwner,
+    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote, SystemMemoryOwner,
 };
+use crate::nn::causal_lm::qwen_decoder_graph_config;
+use crate::nn::causal_lm::{
+    Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
+};
+use crate::nn::sanm_support::frontend::{SanmFbankFrontend, apply_lfr};
+use crate::nn::sanm_support::input::{SanmEncoderInput, build_sanm_encoder_input};
+use crate::nn::sanm_support::sanm_graph_config;
 
 use super::adapter_graph::FunasrNanoAdapterGraph;
 use super::decode_prompt::{build_funasr_nano_decode_prompt, funasr_nano_audio_token_count};
@@ -235,6 +237,25 @@ fn validate_funasr_nano_unified_runtime(
     Ok(())
 }
 
+fn contract_error(error: impl ToString) -> FunasrNanoExecutorError {
+    FunasrNanoExecutorError::RuntimeContractViolation {
+        reason: error.to_string(),
+    }
+}
+
+fn frontend_error(error: impl ToString) -> FunasrNanoExecutorError {
+    FunasrNanoExecutorError::FrontendFailed {
+        reason: error.to_string(),
+    }
+}
+
+fn decoder_ownership_error(reason: String) -> FunasrNanoExecutorError {
+    FunasrNanoExecutorError::RuntimeOwnershipFailed {
+        stage: "decoder",
+        reason,
+    }
+}
+
 fn funasr_nano_decoder_system_memory_quote(
     preflight: &crate::GgufRuntimeSourcePreflight,
     metadata: FunasrNanoDecoderMetadata,
@@ -250,10 +271,7 @@ fn funasr_nano_decoder_system_memory_quote(
         super::llm_transformer::quoted_funasr_nano_decoder_system_memory_bytes(
             &reader, &metadata, backend,
         )
-        .map_err(|reason| FunasrNanoExecutorError::RuntimeOwnershipFailed {
-            stage: "decoder",
-            reason,
-        })?;
+        .map_err(decoder_ownership_error)?;
     SystemMemoryAllocationQuote::new(
         format!(
             "funasr-nano-decoder-runtime:{}",
@@ -262,10 +280,7 @@ fn funasr_nano_decoder_system_memory_quote(
         peak_bytes,
         retained_bytes,
     )
-    .map_err(|error| FunasrNanoExecutorError::RuntimeOwnershipFailed {
-        stage: "decoder",
-        reason: error.to_string(),
-    })
+    .map_err(|error| decoder_ownership_error(error.to_string()))
 }
 
 fn allocate_funasr_nano_decoder_runtime(
@@ -274,37 +289,26 @@ fn allocate_funasr_nano_decoder_runtime(
     resolved_runtime: crate::ggml_runtime::ResolvedFamilyRuntimeInput,
     quote: SystemMemoryAllocationQuote,
 ) -> Result<SystemMemoryOwner<FunasrNanoDecoderRuntime>, FunasrNanoExecutorError> {
-    match SystemMemoryOwner::try_allocate_transaction(quote, || {
+    SystemMemoryOwner::try_allocate_transaction(quote, || {
         let runtime =
             FunasrNanoDecoderRuntime::new_from_preflight(preflight, metadata, resolved_runtime)
                 .map_err(|error| FunasrNanoExecutorError::DecoderFailed {
                     reason: error.to_string(),
                 })?;
-        let retained = runtime.retained_system_memory_bytes().map_err(|reason| {
-            FunasrNanoExecutorError::RuntimeOwnershipFailed {
-                stage: "decoder",
-                reason,
-            }
-        })?;
+        let retained = runtime
+            .retained_system_memory_bytes()
+            .map_err(decoder_ownership_error)?;
         Ok(SystemMemoryAllocationOutcome::new(
             runtime, retained, retained,
         ))
-    }) {
-        Ok(owner) => Ok(owner),
-        Err(SystemMemoryAllocationTransactionError::Allocation(error)) => Err(error),
-        Err(SystemMemoryAllocationTransactionError::Capacity(error)) => {
-            Err(FunasrNanoExecutorError::RuntimeOwnershipFailed {
-                stage: "decoder",
-                reason: error.to_string(),
-            })
-        }
-    }
+    })
+    .map_err(transaction_error(decoder_ownership_error))
 }
 
 fn encode_funasr_nano_with_runtime(
     encoder: &mut FunasrNanoEncoderGraph,
     adapter: &mut FunasrNanoAdapterGraph,
-    encoder_input: &crate::models::sensevoice::encoder_graph::SenseVoiceEncoderInput,
+    encoder_input: &SanmEncoderInput,
     adapter_metadata: super::runtime_contract::FunasrNanoAdapterMetadata,
 ) -> Result<(Vec<f32>, usize), FunasrNanoExecutorError> {
     let encode_result = encoder.encode(
@@ -461,7 +465,7 @@ impl FunasrNanoGgmlExecutor {
         preflight: &crate::GgufRuntimeSourcePreflight,
         encoder_metadata: super::runtime_contract::FunasrNanoEncoderMetadata,
         adapter_metadata: super::runtime_contract::FunasrNanoAdapterMetadata,
-        encoder_input: crate::models::sensevoice::encoder_graph::SenseVoiceEncoderInput,
+        encoder_input: SanmEncoderInput,
         backend: GgmlCpuGraphBackend,
     ) -> Result<(Vec<f32>, usize), FunasrNanoExecutorError> {
         let actor = self.checkout_encoder_adapter_runtime(
@@ -541,12 +545,10 @@ impl FunasrNanoGgmlExecutor {
         self.models.get_or_try_insert_with(
             ticket,
             || control.is_canceled(),
-            PreparedRuntimeQuoteContext {
-                model_architecture: crate::arch::FUNASR_NANO_GGML_ARCHITECTURE_ID,
-                metadata: preflight.metadata(),
-                tensor_index: preflight.tensor_index(),
-                backend: GgmlCpuGraphBackend::Cpu,
-            },
+            crate::models::runtime_memory::cpu_quote_context(
+                crate::arch::FUNASR_NANO_GGML_ARCHITECTURE_ID,
+                preflight,
+            ),
             || Self::load_model(preflight),
             Self::cache_error,
             |error| FunasrNanoExecutorError::RuntimeOwnershipFailed {
@@ -621,7 +623,7 @@ impl FunasrNanoGgmlExecutor {
                 content_id: preflight.runtime_source.content_id(),
                 control,
                 cpu: Some([
-                    sensevoice_encoder_graph_config(backend),
+                    sanm_graph_config(backend),
                     qwen_decoder_graph_config(backend),
                 ]),
                 max_sessions: FUNASR_NANO_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
@@ -692,11 +694,7 @@ impl FunasrNanoGgmlExecutor {
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
         self.execute_inner_with_runtime_mode(request, false)
-            .map_err(|error| GgmlAsrExecutionError::ExecutorFailed {
-                executor_id: FUNASR_NANO_STREAMING_EXECUTOR_ID,
-                adapter_id: request.selected_family.adapter_id,
-                reason: error.to_string(),
-            })
+            .map_err(request.executor_error(FUNASR_NANO_STREAMING_EXECUTOR_ID))
     }
 
     fn execute_inner_with_runtime_mode(
@@ -714,23 +712,11 @@ impl FunasrNanoGgmlExecutor {
         let preflight = request.runtime_source_preflight();
 
         let encoder_metadata =
-            parse_funasr_nano_encoder_metadata(&*preflight.metadata).map_err(|error| {
-                FunasrNanoExecutorError::RuntimeContractViolation {
-                    reason: error.to_string(),
-                }
-            })?;
+            parse_funasr_nano_encoder_metadata(&*preflight.metadata).map_err(contract_error)?;
         let adapter_metadata =
-            parse_funasr_nano_adapter_metadata(&*preflight.metadata).map_err(|error| {
-                FunasrNanoExecutorError::RuntimeContractViolation {
-                    reason: error.to_string(),
-                }
-            })?;
+            parse_funasr_nano_adapter_metadata(&*preflight.metadata).map_err(contract_error)?;
         let decoder_metadata =
-            parse_funasr_nano_decoder_metadata(&*preflight.metadata).map_err(|error| {
-                FunasrNanoExecutorError::RuntimeContractViolation {
-                    reason: error.to_string(),
-                }
-            })?;
+            parse_funasr_nano_decoder_metadata(&*preflight.metadata).map_err(contract_error)?;
         let backend = request.resolved_runtime.backend();
         // Only the offline planner opts into resident CPU graphs. Host-KV
         // fallbacks must not construct private decoder weights before encode.
@@ -765,16 +751,10 @@ impl FunasrNanoGgmlExecutor {
         // Frontend: kaldi fbank + FunASR LFR stacking, NO CMVN (Fun-ASR-Nano's
         // config carries `cmvn_file: null`; the official runtime runs directly
         // on fbank+LFR).
-        let fbank = SenseVoiceFbankFrontend::new()
+        let fbank = SanmFbankFrontend::new()
             .compute(samples)
-            .map_err(|error| FunasrNanoExecutorError::FrontendFailed {
-                reason: error.to_string(),
-            })?;
-        let lfr = apply_lfr(&fbank.data, fbank.n_mels).map_err(|error| {
-            FunasrNanoExecutorError::FrontendFailed {
-                reason: error.to_string(),
-            }
-        })?;
+            .map_err(frontend_error)?;
+        let lfr = apply_lfr(&fbank.data, fbank.n_mels).map_err(frontend_error)?;
         if lfr.feature_dim != encoder_metadata.feature_dim {
             return Err(FunasrNanoExecutorError::FrontendFailed {
                 reason: format!(
@@ -783,15 +763,13 @@ impl FunasrNanoGgmlExecutor {
                 ),
             });
         }
-        let encoder_input = build_sensevoice_encoder_input(
+        let encoder_input = build_sanm_encoder_input(
             &[],
             &lfr.data,
             encoder_metadata.feature_dim,
             encoder_metadata.d_model,
         )
-        .map_err(|error| FunasrNanoExecutorError::FrontendFailed {
-            reason: error.to_string(),
-        })?;
+        .map_err(frontend_error)?;
 
         let backend_preference = request_backend_override();
         let placement = current_execution_placement();
@@ -853,9 +831,7 @@ impl FunasrNanoGgmlExecutor {
                 FUNASR_NANO_MAX_GENERATED_TOKENS,
                 decoder_metadata.max_positions,
             )
-            .map_err(|error| FunasrNanoExecutorError::RuntimeContractViolation {
-                reason: error.to_string(),
-            })?;
+            .map_err(contract_error)?;
         let kv_capacity = Qwen3AsrKvCacheCapacity::from_decoder_state(
             &request.decoder_state,
             super::capacity::FUNASR_NANO_SELF_KV_STATE_ID,
@@ -916,7 +892,7 @@ impl FunasrNanoGgmlExecutor {
 fn decode_with_decoder(
     decoder: &mut FunasrNanoDecoderRuntime,
     decoder_metadata: &FunasrNanoDecoderMetadata,
-    decode_prompt: &crate::models::qwen::Qwen3AsrDecodePrompt,
+    decode_prompt: &crate::nn::causal_lm::Qwen3AsrDecodePrompt,
     speech_rows: &[f32],
     tokenizer: &FunasrNanoTokenizer,
     kv_capacity: Qwen3AsrKvCacheCapacity,
@@ -999,11 +975,7 @@ impl GgmlAsrViewExecutor for FunasrNanoGgmlExecutor {
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
         self.execute_inner(request)
-            .map_err(|error| GgmlAsrExecutionError::ExecutorFailed {
-                executor_id: GgmlAsrViewExecutor::executor_id(self),
-                adapter_id: request.selected_family.adapter_id,
-                reason: error.to_string(),
-            })
+            .map_err(request.executor_error(GgmlAsrViewExecutor::executor_id(self)))
     }
 
     fn unload_idle_state(&self) {
@@ -1355,7 +1327,7 @@ mod tests {
             let ref_adp = read_f32(&dir.join(format!("adp_{tag}.bin")));
             let n_frames = lfr.len() / encoder_metadata.feature_dim;
 
-            let encoder_input = build_sensevoice_encoder_input(
+            let encoder_input = build_sanm_encoder_input(
                 &[],
                 &lfr,
                 encoder_metadata.feature_dim,
@@ -1468,7 +1440,7 @@ mod tests {
         // frame count, en again = cache hit at a previously seen frame count.
         for tag in ["en", "zh", "en"] {
             let lfr = read_f32(&dir.join(format!("lfr_{tag}.bin")));
-            let encoder_input = build_sensevoice_encoder_input(
+            let encoder_input = build_sanm_encoder_input(
                 &[],
                 &lfr,
                 encoder_metadata.feature_dim,

@@ -3,8 +3,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::local_source_import::{
+    LocalSourceImportError, SafetensorsTensorHeader, decode_safetensors_payload_as_f32,
+    encode_f16_bits_le, encode_mapped_tensor, f32_tensor, tensor_element_count, validate_error,
+};
+use super::runtime_contract::{
+    MetadataContractError, ScalarMetadataView, required_u64_scalar, u64_to_u32, u64_to_usize,
+};
 use crate::NativeAsrError;
-use crate::ggml_runtime::{GgufMetadata, GgufWriteTensor, GgufWriteValue};
+use crate::ggml_runtime::{
+    GgufMetadata, GgufWriteTensor, GgufWriteTensorType, GgufWriteValue,
+    quantize_f32_to_ggml_tensor_data,
+};
 use thiserror::Error;
 
 // Build provenance lives at the single GGUF write choke point (ggml_runtime::
@@ -81,7 +91,10 @@ impl PackEnvelope {
         }
     }
 
-    fn protected_metadata(self) -> Result<BTreeMap<String, GgufWriteValue>, PackEnvelopeError> {
+    fn protected_metadata_with_registry(
+        self,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<BTreeMap<String, GgufWriteValue>, PackEnvelopeError> {
         let mut metadata = BTreeMap::new();
         insert_metadata(
             &mut metadata,
@@ -90,7 +103,7 @@ impl PackEnvelope {
         );
         match self {
             Self::Asr { model_architecture } => {
-                let descriptor = crate::arch::OpenAsrArchitectureRegistry::with_builtins()
+                let descriptor = registry
                     .find_by_model_architecture(model_architecture)
                     .ok_or(PackEnvelopeError::UnknownAsrArchitecture { model_architecture })?;
                 insert_metadata(
@@ -143,6 +156,7 @@ impl PackEnvelope {
         Ok(metadata)
     }
 
+    #[cfg(test)]
     fn seal(
         self,
         family_metadata: BTreeMap<String, GgufWriteValue>,
@@ -150,17 +164,39 @@ impl PackEnvelope {
         self.seal_with_existing(family_metadata, &BTreeMap::new())
     }
 
+    fn seal_with_registry(
+        self,
+        family_metadata: BTreeMap<String, GgufWriteValue>,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<BTreeMap<String, GgufWriteValue>, PackEnvelopeError> {
+        self.seal_with_existing_with_registry(family_metadata, &BTreeMap::new(), registry)
+    }
+
+    #[cfg(test)]
     fn seal_with_existing(
+        self,
+        family_metadata: BTreeMap<String, GgufWriteValue>,
+        existing_metadata: &BTreeMap<String, GgufWriteValue>,
+    ) -> Result<BTreeMap<String, GgufWriteValue>, PackEnvelopeError> {
+        self.seal_with_existing_with_registry(
+            family_metadata,
+            existing_metadata,
+            crate::arch::OpenAsrArchitectureRegistry::with_builtins(),
+        )
+    }
+
+    fn seal_with_existing_with_registry(
         self,
         mut family_metadata: BTreeMap<String, GgufWriteValue>,
         existing_metadata: &BTreeMap<String, GgufWriteValue>,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
     ) -> Result<BTreeMap<String, GgufWriteValue>, PackEnvelopeError> {
         if family_metadata.contains_key(OASR_METADATA_KEY_BUILD_COMMIT) {
             return Err(PackEnvelopeError::ProtectedMetadataOverride {
                 key: OASR_METADATA_KEY_BUILD_COMMIT.to_string(),
             });
         }
-        let protected = self.protected_metadata()?;
+        let protected = self.protected_metadata_with_registry(registry)?;
         if let Some(key) = protected
             .keys()
             .find(|key| family_metadata.contains_key(*key))
@@ -243,22 +279,34 @@ pub(crate) enum OasrPackWriteError {
 pub(crate) struct OasrPackWriter;
 
 impl OasrPackWriter {
-    fn seal_output_metadata(
+    fn seal_output_metadata_with_registry(
         envelope: PackEnvelope,
         family_metadata: BTreeMap<String, GgufWriteValue>,
         existing_metadata: &BTreeMap<String, GgufWriteValue>,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
     ) -> Result<BTreeMap<String, GgufWriteValue>, OasrPackWriteError> {
         let mut metadata = if existing_metadata.is_empty() {
-            envelope.seal(family_metadata)?
+            envelope.seal_with_registry(family_metadata, registry)?
         } else {
-            envelope.seal_with_existing(family_metadata, existing_metadata)?
+            envelope.seal_with_existing_with_registry(
+                family_metadata,
+                existing_metadata,
+                registry,
+            )?
         };
+        Self::insert_build_provenance(&mut metadata)?;
+        Ok(metadata)
+    }
+
+    fn insert_build_provenance(
+        metadata: &mut BTreeMap<String, GgufWriteValue>,
+    ) -> Result<(), OasrPackWriteError> {
         if let Some((key, value)) = crate::ggml_runtime::build_provenance_from_env()
             .map_err(|source| OasrPackWriteError::GgufWrite { source })?
         {
             metadata.insert(key, value);
         }
-        Ok(metadata)
+        Ok(())
     }
 
     /// Starts the only supported custom `.oasr` write path. Importers that
@@ -271,6 +319,20 @@ impl OasrPackWriter {
         envelope: PackEnvelope,
         family_metadata: BTreeMap<String, GgufWriteValue>,
     ) -> Result<OasrPackTransaction, OasrPackWriteError> {
+        Self::begin_with_registry(
+            output_path,
+            envelope,
+            family_metadata,
+            crate::arch::OpenAsrArchitectureRegistry::with_builtins(),
+        )
+    }
+
+    fn begin_with_registry(
+        output_path: &Path,
+        envelope: PackEnvelope,
+        family_metadata: BTreeMap<String, GgufWriteValue>,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<OasrPackTransaction, OasrPackWriteError> {
         if output_path.exists() {
             return Err(OasrPackWriteError::OutputExists {
                 path: output_path.to_path_buf(),
@@ -280,13 +342,32 @@ impl OasrPackWriter {
             output_path: output_path.to_path_buf(),
             staging_path: staging_path_for(output_path)?,
             envelope,
-            sealed_metadata: Self::seal_output_metadata(
+            sealed_metadata: Self::seal_output_metadata_with_registry(
                 envelope,
                 family_metadata,
                 &BTreeMap::new(),
+                registry,
             )?,
             committed: false,
         })
+    }
+
+    /// Keep the verified generation, not the input slice, authoritative for the count.
+    pub(crate) fn write_import(
+        output_path: &Path,
+        envelope: PackEnvelope,
+        metadata: BTreeMap<String, GgufWriteValue>,
+        tensors: &[GgufWriteTensor],
+        writer_label: &str,
+    ) -> Result<(super::pack_verifier::VerifiedPack, usize), LocalSourceImportError> {
+        let verified = Self::write(output_path, envelope, metadata, tensors).map_err(|error| {
+            validate_error(format!(
+                "{writer_label} writer failed for '{}': {error}",
+                output_path.display()
+            ))
+        })?;
+        let count = verified.preflight().tensor_index().tensors().len();
+        Ok((verified, count))
     }
 
     pub(crate) fn write(
@@ -295,14 +376,46 @@ impl OasrPackWriter {
         family_metadata: BTreeMap<String, GgufWriteValue>,
         tensors: &[GgufWriteTensor],
     ) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
-        let transaction = Self::begin(output_path, envelope, family_metadata)?;
+        Self::write_with_registry(
+            output_path,
+            envelope,
+            family_metadata,
+            tensors,
+            crate::arch::OpenAsrArchitectureRegistry::with_builtins(),
+        )
+    }
+
+    fn write_with_registry(
+        output_path: &Path,
+        envelope: PackEnvelope,
+        family_metadata: BTreeMap<String, GgufWriteValue>,
+        tensors: &[GgufWriteTensor],
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
+        let transaction =
+            Self::begin_with_registry(output_path, envelope, family_metadata, registry)?;
         crate::ggml_runtime::write_gguf_file_v0(
             transaction.staging_path(),
             transaction.sealed_metadata(),
             tensors,
         )
         .map_err(|source| OasrPackWriteError::GgufWrite { source })?;
-        transaction.commit()
+        transaction.commit_with_registry(registry)
+    }
+
+    /// Test-only variant of [`OasrPackWriter::write`] that seals and verifies
+    /// against a caller-supplied registry. Production callers always use
+    /// [`OasrPackWriter::write`]; the fixture registry exists only under
+    /// `cfg(test)`.
+    #[cfg(test)]
+    pub(crate) fn write_with_registry_for_test(
+        output_path: &Path,
+        envelope: PackEnvelope,
+        family_metadata: BTreeMap<String, GgufWriteValue>,
+        tensors: &[GgufWriteTensor],
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
+        Self::write_with_registry(output_path, envelope, family_metadata, tensors, registry)
     }
 }
 
@@ -327,8 +440,13 @@ impl OasrPackTransaction {
         &self.sealed_metadata
     }
 
-    pub(crate) fn commit(
+    pub(crate) fn commit(self) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
+        self.commit_with_registry(crate::arch::OpenAsrArchitectureRegistry::with_builtins())
+    }
+
+    fn commit_with_registry(
         mut self,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
     ) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
         // `File::open` creates a read-only handle. Windows requires write
         // access for `FlushFileBuffers`, which backs `sync_all`, so reopening
@@ -345,7 +463,10 @@ impl OasrPackTransaction {
                 source,
             })?;
         let verified = super::pack_verifier::PackVerifier
-            .verify_candidate(super::pack_verifier::PackCandidate::new(&self.staging_path))
+            .verify_candidate_with_registry(
+                super::pack_verifier::PackCandidate::new(&self.staging_path),
+                registry,
+            )
             .map_err(|source| OasrPackWriteError::Verification { source })?;
         self.envelope.validate_verified_route(verified.route())?;
         fs::hard_link(&self.staging_path, &self.output_path).map_err(|source| {
@@ -390,6 +511,120 @@ fn staging_path_for(output_path: &Path) -> Result<PathBuf, OasrPackWriteError> {
         std::process::id(),
         NEXT_STAGING_ID.fetch_add(1, Ordering::Relaxed)
     )))
+}
+
+/// Encode already decoded values, including synthesized or folded weights.
+/// The importer supplies the final GGUF extents; never transpose the payload.
+pub(crate) fn float_tensor(
+    name: String,
+    dims: Vec<u64>,
+    values: &[f32],
+    force_f32: bool,
+) -> GgufWriteTensor {
+    if force_f32 {
+        return f32_tensor(name, dims, values);
+    }
+    let bits = values
+        .iter()
+        .copied()
+        .map(crate::nn::half::f32_to_f16_bits)
+        .collect();
+    GgufWriteTensor {
+        name,
+        dims,
+        tensor_type: GgufWriteTensorType::F16,
+        data: encode_f16_bits_le(bits),
+    }
+}
+
+/// Some importers check the mapped element count after decoding to F32,
+/// but preserve the source bits on the native F16 path.
+pub(crate) fn encode_count_checked_tensor(
+    family: &str,
+    source: &SafetensorsTensorHeader,
+    data: &[u8],
+    name: String,
+    dims: Vec<u64>,
+    quantized: Option<GgufWriteTensorType>,
+    force_f32: bool,
+) -> Result<GgufWriteTensor, LocalSourceImportError> {
+    if quantized.is_none() && !force_f32 {
+        return encode_mapped_tensor(family, source, data, name, dims, None, false);
+    }
+    let values = decode_safetensors_payload_as_f32(&source.name, &source.dtype, data)?;
+    let expected = tensor_element_count(&source.name, &dims)?;
+    if values.len() != expected {
+        return Err(validate_error(format!(
+            "{family} tensor '{}' decoded {} values but expected {expected} for dims {dims:?}",
+            source.name,
+            values.len()
+        )));
+    }
+    let Some(tensor_type) = quantized else {
+        return Ok(f32_tensor(name, dims, &values));
+    };
+    let data = quantize_f32_to_ggml_tensor_data(tensor_type, &dims, &values).map_err(|error| {
+        validate_error(format!(
+            "{family} quantization failed for tensor '{}' -> '{name}' ({tensor_type:?}): {error}",
+            source.name
+        ))
+    })?;
+    Ok(GgufWriteTensor {
+        name,
+        dims,
+        tensor_type,
+        data,
+    })
+}
+
+/// Importers that validate every source as f32 must not bypass that check
+/// via a raw F16 copy (even an F16 source can contain NaN or infinity).
+pub(crate) fn encode_import_tensor(
+    family: &str,
+    name: String,
+    dims: Vec<u64>,
+    values: &[f32],
+    quantized: Option<GgufWriteTensorType>,
+    force_f32: bool,
+) -> Result<GgufWriteTensor, LocalSourceImportError> {
+    let Some(tensor_type) = quantized else {
+        return Ok(float_tensor(name, dims, values, force_f32));
+    };
+    let data = quantize_f32_to_ggml_tensor_data(tensor_type, &dims, values).map_err(|error| {
+        validate_error(format!(
+            "{family} quantization failed for '{name}' ({tensor_type:?}): {error}"
+        ))
+    })?;
+    Ok(GgufWriteTensor {
+        name,
+        dims,
+        tensor_type,
+        data,
+    })
+}
+
+/// Later entries override earlier ids. Ignore out-of-vocabulary entries, but
+/// unlike padded vocabularies, every declared slot must have a real token.
+pub(crate) fn dense_vocab_tokens(
+    family: &str,
+    vocab_size: usize,
+    entries: impl IntoIterator<Item = (String, u32)>,
+) -> Result<Vec<String>, LocalSourceImportError> {
+    let mut tokens = vec![None; vocab_size];
+    for (token, id) in entries {
+        if let Some(slot) = tokens.get_mut(id as usize) {
+            *slot = Some(token);
+        }
+    }
+    tokens
+        .into_iter()
+        .enumerate()
+        .map(|(id, token)| {
+            token.ok_or_else(|| {
+                validate_error(format!("{family} tokenizer is missing token for id {id}"))
+            })
+        })
+        .collect()
 }
 
 /// Shared `tokenizer.ggml.*` GGUF key names. Every builtin tokenizer family
@@ -486,6 +721,20 @@ impl OasrMetadataBuilder {
 // spliced into the error text. Centralizing them here (mirroring the
 // write-side `insert_metadata*` helpers above) means a metadata-parsing fix
 // lands once instead of five times.
+
+pub(crate) fn required_usize_scalar(
+    metadata: &impl ScalarMetadataView,
+    key: &'static str,
+) -> Result<usize, MetadataContractError> {
+    u64_to_usize(required_u64_scalar(metadata, key)?, key)
+}
+
+pub(crate) fn required_u32_scalar(
+    metadata: &impl ScalarMetadataView,
+    key: &'static str,
+) -> Result<u32, MetadataContractError> {
+    u64_to_u32(required_u64_scalar(metadata, key)?, key)
+}
 
 /// Read a required string-valued GGUF metadata key, trimmed and rejected if
 /// empty after trimming.
@@ -595,6 +844,38 @@ mod envelope_tests {
             Some(GgufWriteValue::String(value)) => Some(value),
             _ => None,
         }
+    }
+
+    #[test]
+    fn dense_vocab_respects_overlays_and_rejects_holes() {
+        let entries: [(String, u32); 4] = [
+            ("old".into(), 1),
+            ("a".into(), 0),
+            ("b".into(), 1),
+            ("extra".into(), 3),
+        ];
+        assert_eq!(
+            dense_vocab_tokens("test", 2, entries.clone()).unwrap(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            dense_vocab_tokens("test", 3, entries)
+                .unwrap_err()
+                .to_string(),
+            "test tokenizer is missing token for id 2"
+        );
+    }
+
+    #[test]
+    fn required_token_id_rejects_overflow_without_truncation() {
+        let metadata = BTreeMap::from([("token".to_string(), "4294967296".to_string())]);
+        assert_eq!(
+            required_u32_scalar(&metadata, "token"),
+            Err(MetadataContractError::InvalidValue {
+                key: "token",
+                reason: "value does not fit target u32".into(),
+            })
+        );
     }
 
     #[test]

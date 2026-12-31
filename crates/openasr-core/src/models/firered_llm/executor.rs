@@ -1,10 +1,9 @@
-//! firered-llm dedicated executor: fbank+CMVN [`frontend`](super::super::firered_aed::frontend)
-//! -> the parity-verified Conformer encoder
-//! [`encoder_graph`](super::super::firered_aed::encoder_graph) (both reused
-//! byte-for-byte from `firered_aed` -- architecturally identical, see
-//! `package_import`'s module doc) -> the 2x frame-stacking [`adapter_graph`]
+//! firered-llm dedicated executor: shared FireRed fbank+CMVN
+//! [`frontend`](crate::nn::firered_encoder_support::frontend) -> the shared,
+//! parity-verified [Conformer encoder](FireRedEncoderGraphRuntime) -> the 2x
+//! frame-stacking [`adapter_graph`]
 //! -> ChatML+`<speech>` splice ([`decode_prompt`] +
-//! `qwen::build_qwen3_prompt_embeddings_with_audio_splice`) -> Qwen2
+//! `crate::nn::causal_lm::build_qwen3_prompt_embeddings_with_audio_splice`) -> Qwen2
 //! [`llm_transformer`] prefill/decode, driven through the ONE shared greedy
 //! decode loop (`models::decode_policy_component_registry::
 //! run_builtin_seq2seq_decode_policy`) via a
@@ -28,7 +27,7 @@ use thiserror::Error;
 use crate::NativeAsrError;
 use crate::NativeAsrSession;
 use crate::api::backend::Transcription;
-use crate::arch::{FIRERED_LLM_DECODE_POLICY_ID, firered_llm_unified_runtime_enabled};
+use crate::arch::FIRERED_LLM_DECODE_POLICY_ID;
 #[cfg(test)]
 use crate::device::execution_policy::ExecutionPlacement;
 use crate::device::execution_route::ExecutionProvider;
@@ -39,11 +38,6 @@ use crate::ggml_runtime::{
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
-use crate::models::firered_aed::encoder_graph::{
-    FireRedEncoderGraphRuntime, start_firered_component_receipt,
-};
-use crate::models::firered_aed::frontend::{FireRedFbankFrontend, apply_cmvn};
-use crate::models::firered_aed::runtime_contract::FireRedAedExecutionMetadata;
 use crate::models::ggml_asr_executor::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
     GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor,
@@ -57,10 +51,6 @@ use crate::models::native_execution_services::session::{
 use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
 };
-use crate::models::qwen::{
-    Qwen3AsrDecodePrompt, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
-    Qwen3AsrPromptTokenInput, qwen_llm_effective_native_gqa_capability,
-};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
@@ -68,9 +58,19 @@ use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
 };
+use crate::nn::causal_lm::{
+    Qwen3AsrDecodePrompt, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
+    Qwen3AsrPromptTokenInput, qwen_llm_effective_native_gqa_capability,
+};
+use crate::nn::firered_encoder_support::FireRedEncoderMetadata;
+use crate::nn::firered_encoder_support::frontend::{FireRedFbankFrontend, apply_cmvn};
+use crate::nn::firered_encoder_support::graph::{
+    FireRedEncoderGraphRuntime, start_firered_component_receipt,
+};
 
 use super::adapter_graph::FireRedLlmAdapterGraphRuntime;
 use super::decode_prompt::build_firered_llm_decode_prompt;
+use super::firered_llm_unified_runtime_enabled;
 use super::llm_transformer::FireRedLlmDecoderRuntime;
 use super::runtime_contract::{
     FIRERED_LLM_CMVN_INV_STDDEV_TENSOR, FIRERED_LLM_CMVN_NEG_MEAN_TENSOR,
@@ -177,7 +177,7 @@ type FireRedLlmUnifiedRuntimeActor =
 impl FireRedLlmUnifiedRuntimeState {
     fn build(
         preflight: &crate::GgufRuntimeSourcePreflight,
-        encoder_metadata: FireRedAedExecutionMetadata,
+        encoder_metadata: FireRedEncoderMetadata,
         decoder_metadata: FireRedLlmDecoderMetadata,
         resolved_runtime: ResolvedFamilyRuntimeInput,
     ) -> Result<Self, FireRedLlmExecutorError> {
@@ -209,7 +209,7 @@ impl FireRedLlmUnifiedRuntimeState {
 
     fn system_memory_quote(
         preflight: &crate::GgufRuntimeSourcePreflight,
-        encoder_metadata: FireRedAedExecutionMetadata,
+        encoder_metadata: FireRedEncoderMetadata,
         decoder_metadata: FireRedLlmDecoderMetadata,
         backend: GgmlCpuGraphBackend,
     ) -> Result<SystemMemoryAllocationQuote, String> {
@@ -395,7 +395,7 @@ fn firered_llm_native_gqa_candidate(
 #[allow(clippy::too_many_arguments)]
 fn allocate_firered_llm_unified_runtime(
     preflight: crate::GgufRuntimeSourcePreflight,
-    encoder_metadata: FireRedAedExecutionMetadata,
+    encoder_metadata: FireRedEncoderMetadata,
     decoder_metadata: FireRedLlmDecoderMetadata,
     resolved_runtime: ResolvedFamilyRuntimeInput,
     quote: SystemMemoryAllocationQuote,
@@ -442,7 +442,7 @@ fn allocate_firered_llm_unified_runtime(
 
 fn allocate_split_encoder_runtime_owner(
     preflight: crate::GgufRuntimeSourcePreflight,
-    metadata: FireRedAedExecutionMetadata,
+    metadata: FireRedEncoderMetadata,
     backend: GgmlCpuGraphBackend,
     quote: SystemMemoryAllocationQuote,
 ) -> Result<SystemMemoryOwner<FireRedEncoderGraphRuntime>, FireRedLlmExecutorError> {
@@ -700,7 +700,7 @@ impl FireRedLlmGgmlExecutor {
     fn checkout_unified_gpu_runtime(
         &self,
         preflight: &crate::GgufRuntimeSourcePreflight,
-        encoder_metadata: FireRedAedExecutionMetadata,
+        encoder_metadata: FireRedEncoderMetadata,
         decoder_metadata: FireRedLlmDecoderMetadata,
         resolved_runtime: ResolvedFamilyRuntimeInput,
     ) -> Result<FireRedLlmUnifiedRuntimeActor, FireRedLlmExecutorError> {

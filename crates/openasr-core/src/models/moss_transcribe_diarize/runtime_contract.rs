@@ -17,9 +17,12 @@ use thiserror::Error;
 use crate::GgufTensorIndex;
 use crate::arch::{GENERAL_ARCHITECTURE_KEY, MOSS_TD_GGML_ARCHITECTURE_ID};
 use crate::capacity::decode_schedule::greedy_self_kv_positions;
+use crate::models::oasr_metadata::{
+    required_u32_scalar as u32_key, required_usize_scalar as usize_key,
+};
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_string_scalar, required_u64_scalar,
-    u64_to_u32, u64_to_usize, validate_bounded_usize, validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, required_string_scalar, validate_bounded_usize,
+    validate_positive_usize,
 };
 use crate::models::tensor_binding::{
     TensorBindingDescriptor, TensorBindingDescriptorRequirement, render_shape,
@@ -245,15 +248,12 @@ pub(crate) enum MossTdRuntimeContractError {
 pub(crate) fn parse_encoder_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<MossTdEncoderMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let n_layers = usize_key(ENCODER_N_LAYERS_KEY)?;
-    let d_model = usize_key(ENCODER_D_MODEL_KEY)?;
-    let n_heads = usize_key(ENCODER_N_HEADS_KEY)?;
-    let ffn_dim = usize_key(ENCODER_FFN_DIM_KEY)?;
-    let n_mels = usize_key(ENCODER_N_MELS_KEY)?;
-    let max_source_positions = usize_key(ENCODER_MAX_SOURCE_POSITIONS_KEY)?;
+    let n_layers = usize_key(metadata, ENCODER_N_LAYERS_KEY)?;
+    let d_model = usize_key(metadata, ENCODER_D_MODEL_KEY)?;
+    let n_heads = usize_key(metadata, ENCODER_N_HEADS_KEY)?;
+    let ffn_dim = usize_key(metadata, ENCODER_FFN_DIM_KEY)?;
+    let n_mels = usize_key(metadata, ENCODER_N_MELS_KEY)?;
+    let max_source_positions = usize_key(metadata, ENCODER_MAX_SOURCE_POSITIONS_KEY)?;
     for (key, value) in [
         (ENCODER_N_LAYERS_KEY, n_layers),
         (ENCODER_D_MODEL_KEY, d_model),
@@ -318,11 +318,8 @@ pub(crate) fn parse_encoder_metadata<M: ScalarMetadataView>(
 pub(crate) fn parse_adaptor_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<MossTdAdaptorMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let merge_size = usize_key(ADAPTOR_MERGE_SIZE_KEY)?;
-    let input_dim = usize_key(ADAPTOR_INPUT_DIM_KEY)?;
+    let merge_size = usize_key(metadata, ADAPTOR_MERGE_SIZE_KEY)?;
+    let input_dim = usize_key(metadata, ADAPTOR_INPUT_DIM_KEY)?;
     validate_positive_usize(merge_size, ADAPTOR_MERGE_SIZE_KEY)?;
     validate_positive_usize(input_dim, ADAPTOR_INPUT_DIM_KEY)?;
     validate_bounded_usize(
@@ -344,23 +341,17 @@ pub(crate) fn parse_adaptor_metadata<M: ScalarMetadataView>(
 pub(crate) fn parse_decoder_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<MossTdDecoderMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let u32_key = |key: &'static str| -> Result<u32, MetadataContractError> {
-        u64_to_u32(required_u64_scalar(metadata, key)?, key)
-    };
-    let n_layers = usize_key(LLM_N_LAYERS_KEY)?;
-    let d_model = usize_key(LLM_D_MODEL_KEY)?;
-    let ffn_dim = usize_key(LLM_FFN_DIM_KEY)?;
-    let n_heads = usize_key(LLM_N_HEADS_KEY)?;
-    let n_kv_heads = usize_key(LLM_N_KV_HEADS_KEY)?;
-    let head_dim = usize_key(LLM_HEAD_DIM_KEY)?;
-    let vocab_size = usize_key(LLM_VOCAB_SIZE_KEY)?;
-    let max_positions = usize_key(LLM_MAX_POSITIONS_KEY)?;
-    let audio_start_token_id = u32_key(LLM_AUDIO_START_TOKEN_ID_KEY)?;
-    let audio_end_token_id = u32_key(LLM_AUDIO_END_TOKEN_ID_KEY)?;
-    let audio_pad_token_id = u32_key(LLM_AUDIO_PAD_TOKEN_ID_KEY)?;
+    let n_layers = usize_key(metadata, LLM_N_LAYERS_KEY)?;
+    let d_model = usize_key(metadata, LLM_D_MODEL_KEY)?;
+    let ffn_dim = usize_key(metadata, LLM_FFN_DIM_KEY)?;
+    let n_heads = usize_key(metadata, LLM_N_HEADS_KEY)?;
+    let n_kv_heads = usize_key(metadata, LLM_N_KV_HEADS_KEY)?;
+    let head_dim = usize_key(metadata, LLM_HEAD_DIM_KEY)?;
+    let vocab_size = usize_key(metadata, LLM_VOCAB_SIZE_KEY)?;
+    let max_positions = usize_key(metadata, LLM_MAX_POSITIONS_KEY)?;
+    let audio_start_token_id = u32_key(metadata, LLM_AUDIO_START_TOKEN_ID_KEY)?;
+    let audio_end_token_id = u32_key(metadata, LLM_AUDIO_END_TOKEN_ID_KEY)?;
+    let audio_pad_token_id = u32_key(metadata, LLM_AUDIO_PAD_TOKEN_ID_KEY)?;
 
     for (key, value) in [
         (LLM_N_LAYERS_KEY, n_layers),
@@ -374,7 +365,7 @@ pub(crate) fn parse_decoder_metadata<M: ScalarMetadataView>(
     ] {
         validate_positive_usize(value, key)?;
     }
-    use crate::models::qwen::{
+    use crate::nn::causal_lm::{
         QWEN_DECODER_MAX_D_MODEL, QWEN_DECODER_MAX_FFN_DIM, QWEN_DECODER_MAX_HEAD_DIM,
         QWEN_DECODER_MAX_LAYERS, QWEN_DECODER_MAX_N_HEADS, QWEN_DECODER_MAX_VOCAB_SIZE,
     };
@@ -489,8 +480,8 @@ pub(crate) fn parse_moss_td_execution_metadata<M: ScalarMetadataView>(
 /// geometry.
 pub(crate) fn moss_td_qwen_decoder_geometry(
     decoder: &MossTdDecoderMetadata,
-) -> crate::models::qwen::QwenDecoderContractGeometry {
-    crate::models::qwen::QwenDecoderContractGeometry {
+) -> crate::nn::causal_lm::QwenDecoderContractGeometry {
+    crate::nn::causal_lm::QwenDecoderContractGeometry {
         n_layers: decoder.n_layers,
         d_model: decoder.d_model,
         n_heads: decoder.n_heads,
@@ -505,9 +496,9 @@ pub(crate) fn moss_td_qwen_decoder_geometry(
 /// Qwen whole-decoder plan path.
 pub(crate) fn moss_td_qwen_family_layer_names(
     layer: usize,
-) -> crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+) -> crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
     let names = moss_llm_layer_tensor_names(layer);
-    crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+    crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
         attn_norm_name: names.attn_norm_weight,
         attn_q_name: names.attn_q_weight,
         attn_k_name: names.attn_k_weight,
@@ -528,9 +519,9 @@ pub(crate) fn moss_td_qwen_family_layer_names(
 /// Adapter-local Qwen3 profile for MOSS-Transcribe-Diarize: closed variant,
 /// layer names, and tied tail. It is immediately geometry-bound into one
 /// contract consumed by admission, planning, tail load, and host quote.
-pub(crate) fn moss_td_qwen_decoder_profile() -> crate::models::qwen::QwenFamilyDecoderProfile {
-    crate::models::qwen::QwenFamilyDecoderProfile::new(
-        crate::models::qwen::QwenDecoderVariant::Qwen3,
+pub(crate) fn moss_td_qwen_decoder_profile() -> crate::nn::causal_lm::QwenFamilyDecoderProfile {
+    crate::nn::causal_lm::QwenFamilyDecoderProfile::new(
+        crate::nn::causal_lm::QwenDecoderVariant::Qwen3,
         moss_td_qwen_family_layer_names,
         moss_td_qwen_decoder_tail_names(),
     )
@@ -543,8 +534,8 @@ pub(crate) fn moss_td_qwen_decoder_profile() -> crate::models::qwen::QwenFamilyD
 /// FireRed2-LLM.
 pub(crate) fn moss_td_qwen_decoder_contract(
     decoder: &MossTdDecoderMetadata,
-) -> Result<crate::models::qwen::QwenDecoderContract, MossTdRuntimeContractError> {
-    crate::models::qwen::QwenDecoderContract::bind(
+) -> Result<crate::nn::causal_lm::QwenDecoderContract, MossTdRuntimeContractError> {
+    crate::nn::causal_lm::QwenDecoderContract::bind(
         moss_td_qwen_decoder_geometry(decoder),
         moss_td_qwen_decoder_profile(),
     )
@@ -554,8 +545,8 @@ pub(crate) fn moss_td_qwen_decoder_contract(
 /// Static tail tensor names shared by admission descriptors and the contract-
 /// projected tail loader. `output_weight = None` encodes MOSS tied embeddings.
 pub(crate) fn moss_td_qwen_decoder_tail_names()
--> crate::models::qwen::QwenDecoderTailTensorNames<'static> {
-    crate::models::qwen::QwenDecoderTailTensorNames {
+-> crate::nn::causal_lm::QwenDecoderTailTensorNames<'static> {
+    crate::nn::causal_lm::QwenDecoderTailTensorNames {
         output_norm: LLM_OUTPUT_NORM_WEIGHT,
         // MOSS ties the logits head to the token embedding table.
         output_weight: None,

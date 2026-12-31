@@ -21,6 +21,8 @@
 // also unit-tested here so tag shaping stays covered independently of fixtures.
 #![allow(dead_code)]
 
+use crate::nn::sanm_support;
+
 pub(crate) mod encoder_graph;
 pub(crate) mod encoder_weights;
 pub(crate) mod executor;
@@ -35,11 +37,6 @@ pub use package_import::{
     convert_local_sensevoice_source_to_runtime_pack,
 };
 
-#[allow(unused_imports)]
-pub(crate) use frontend::{
-    SenseVoiceFbankFeatures, SenseVoiceFbankFrontend, SenseVoiceFrontendError,
-    SenseVoiceLfrFeatures, apply_cmvn, apply_lfr,
-};
 #[allow(unused_imports)]
 pub(crate) use language::{
     SenseVoicePrompt, SenseVoicePromptError, SenseVoiceTagShadow, build_sensevoice_prompt,

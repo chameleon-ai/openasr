@@ -10,7 +10,6 @@ use super::executor_component_registry::{
     BuiltinExecutorComponentRegistryError, BuiltinStatefulExecutorScope,
     materialize_builtin_executors_by_model_architecture,
 };
-use super::ggml_composed_executor::ComposedGgmlAsrExecutor;
 use super::ggml_family_adapter::GgmlExecutionCapability;
 
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -48,9 +47,14 @@ pub(crate) enum BuiltinGgmlExecutionDispatchError {
     },
 }
 
-pub(crate) fn build_builtin_ggml_execution_dispatch(
+type ViewExecutors = std::collections::BTreeMap<
+    &'static str,
+    Arc<dyn super::ggml_asr_executor::GgmlAsrViewExecutor>,
+>;
+
+fn validated_builtin_executors(
     stateful_executors: &BuiltinStatefulExecutorScope,
-) -> Result<GgmlAsrExecutionDispatch, BuiltinGgmlExecutionDispatchError> {
+) -> Result<(OpenAsrArchitectureRegistry, ViewExecutors), BuiltinGgmlExecutionDispatchError> {
     let registry = OpenAsrArchitectureRegistry::with_builtins();
     registry.validate_references().map_err(|error| {
         BuiltinGgmlExecutionDispatchError::ArchitectureRegistryInvalid { error }
@@ -64,23 +68,21 @@ pub(crate) fn build_builtin_ggml_execution_dispatch(
         },
     )?;
 
-    let mut dispatch = GgmlAsrExecutionDispatch::default();
-    let executors_by_model_architecture = materialize_builtin_executors_by_model_architecture(
-        stateful_executors,
-    )
-    .map_err(|source| BuiltinGgmlExecutionDispatchError::ExecutorMaterialization { source })?;
-    let mut native_graph_lowering_executors = Vec::new();
+    let executors = materialize_builtin_executors_by_model_architecture(stateful_executors)
+        .map_err(|source| BuiltinGgmlExecutionDispatchError::ExecutorMaterialization { source })?;
+    Ok((registry, executors))
+}
 
+pub(crate) fn build_builtin_ggml_execution_dispatch(
+    stateful_executors: &BuiltinStatefulExecutorScope,
+) -> Result<GgmlAsrExecutionDispatch, BuiltinGgmlExecutionDispatchError> {
+    let (registry, executors) = validated_builtin_executors(stateful_executors)?;
+    let mut dispatch = GgmlAsrExecutionDispatch::default();
     for descriptor in registry.descriptors() {
-        let Some(executor) =
-            executors_by_model_architecture.get(descriptor.identity.model_architecture)
-        else {
-            return Err(
-                BuiltinGgmlExecutionDispatchError::MissingMaterializedExecutor {
-                    model_architecture: descriptor.identity.model_architecture,
-                },
-            );
-        };
+        let model_architecture = descriptor.identity.model_architecture;
+        let executor = executors.get(model_architecture).ok_or(
+            BuiltinGgmlExecutionDispatchError::MissingMaterializedExecutor { model_architecture },
+        )?;
         match descriptor.execution_contract.execution_capability {
             GgmlExecutionCapability::DedicatedRuntimeExecutorV1 => {
                 dispatch = dispatch.with_view_executor_for_adapter(
@@ -88,21 +90,14 @@ pub(crate) fn build_builtin_ggml_execution_dispatch(
                     Arc::clone(executor),
                 );
             }
-            GgmlExecutionCapability::NativeGraphLoweringV1 => {
-                native_graph_lowering_executors
-                    .push((descriptor.identity.model_architecture, Arc::clone(executor)));
+            capability @ GgmlExecutionCapability::NativeGraphLoweringV1 => {
+                dispatch = dispatch.with_view_executor_for_architecture_capability(
+                    model_architecture,
+                    capability,
+                    Arc::clone(executor),
+                );
             }
         }
-    }
-
-    if !native_graph_lowering_executors.is_empty() {
-        dispatch = dispatch.with_view_executor_for_capability(
-            GgmlExecutionCapability::NativeGraphLoweringV1,
-            Arc::new(
-                ComposedGgmlAsrExecutor::default()
-                    .with_architecture_executors(native_graph_lowering_executors),
-            ),
-        );
     }
 
     Ok(dispatch)
@@ -111,30 +106,10 @@ pub(crate) fn build_builtin_ggml_execution_dispatch(
 pub(crate) fn build_builtin_ggml_streaming_execution_dispatch(
     stateful_executors: &BuiltinStatefulExecutorScope,
 ) -> Result<GgmlAsrExecutionDispatch, BuiltinGgmlExecutionDispatchError> {
-    let registry = OpenAsrArchitectureRegistry::with_builtins();
-    registry.validate_references().map_err(|error| {
-        BuiltinGgmlExecutionDispatchError::ArchitectureRegistryInvalid { error }
-    })?;
-    // Same in-memory gate as offline dispatch (force-link + registry wiring).
-    let _pack_imports = crate::models::pack_import_surface::linked_core_pack_import_symbols();
-    crate::models::family_integration_audit::validate_builtin_runtime_family_wiring().map_err(
-        |error| BuiltinGgmlExecutionDispatchError::FamilyWiringInvalid {
-            reason: error.to_string(),
-        },
-    )?;
-
-    // Streaming executors remain family-implemented, but partial-result
-    // granularity is derived from the architecture descriptor
-    // (single source) rather than hand-written a second time here.
+    // Offline executors only provide plans here. Streaming sessions route
+    // through the streaming maps with descriptor-owned partial granularity.
+    let (registry, planning_executors) = validated_builtin_executors(stateful_executors)?;
     let mut dispatch = GgmlAsrExecutionDispatch::default();
-    // Keep the same family-owned offline executor contracts alongside the
-    // streaming executors. They are planner providers only on this dispatch;
-    // `start_streaming_session` still routes exclusively through the
-    // streaming maps below.
-    let planning_executors = materialize_builtin_executors_by_model_architecture(
-        stateful_executors,
-    )
-    .map_err(|source| BuiltinGgmlExecutionDispatchError::ExecutorMaterialization { source })?;
     for architecture in registry.descriptors() {
         let model_architecture = architecture.identity.model_architecture;
         let Some(executor) = stateful_executors.streaming(model_architecture) else {
@@ -412,6 +387,46 @@ mod tests {
     }
 
     #[test]
+    fn builtin_native_graph_lowering_routes_only_the_registered_architecture() {
+        use crate::models::ggml_asr_executor::OfflineBatching;
+
+        let dispatch = build_test_offline_dispatch().expect("builtin dispatch");
+        let mut qwen =
+            crate::arch::builtin_adapter_descriptor(crate::QWEN3_ASR_GGML_ARCHITECTURE_ID);
+        assert_eq!(
+            qwen.execution_capability,
+            GgmlExecutionCapability::NativeGraphLoweringV1
+        );
+        assert_eq!(
+            dispatch.offline_batching(&qwen, None),
+            OfflineBatching::Pooled
+        );
+
+        qwen.model_architecture = "not-a-builtin-arch";
+        assert_eq!(
+            dispatch.offline_batching(&qwen, None),
+            OfflineBatching::Serial
+        );
+    }
+
+    #[test]
+    fn builtin_dispatch_rejects_a_pack_for_another_architecture_before_qwen_execution() {
+        let mut request =
+            unplanned_runtime_request_for_architecture(crate::arch::WHISPER_GGML_ARCHITECTURE_ID);
+        request.selected_family =
+            crate::arch::builtin_adapter_descriptor(crate::QWEN3_ASR_GGML_ARCHITECTURE_ID);
+        let dispatch = build_test_offline_dispatch().expect("builtin dispatch");
+
+        assert!(matches!(
+            dispatch.execute_view(&request),
+            Err(GgmlAsrExecutionError::VerifiedPackRouteMismatch {
+                model_family: crate::models::qwen::QWEN3_ASR_MODEL_FAMILY,
+                model_architecture: crate::QWEN3_ASR_GGML_ARCHITECTURE_ID,
+            })
+        ));
+    }
+
+    #[test]
     fn builtin_dispatch_rejects_unplanned_qwen_request_before_executor() {
         let dispatch = build_test_offline_dispatch().expect("builtin dispatch");
         let error = dispatch
@@ -422,7 +437,7 @@ mod tests {
         assert!(matches!(
             error,
             GgmlAsrExecutionError::DecoderStateContractMismatch {
-                executor_id: "openasr-ggml-composed-executor-v1",
+                executor_id: crate::arch::QWEN3_ASR_EXECUTOR_COMPONENT_ID,
                 adapter_id: crate::QWEN3_ASR_GGML_ADAPTER_ID,
             }
         ));

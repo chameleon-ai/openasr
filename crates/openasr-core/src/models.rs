@@ -1,5 +1,6 @@
 pub(crate) mod admitted_exclusive_object_pool;
 pub(crate) mod admitted_host_object_cache;
+mod aed_decoder_support;
 // Fork-only nemotron-transcribe executor still uses this pinned runtime actor
 // checkout pool; upstream consolidated other families onto sealed sessions.
 pub(crate) mod admitted_pinned_runtime_actor_pool;
@@ -27,10 +28,8 @@ mod firered_import;
 pub(crate) mod firered_llm;
 pub(crate) mod firered_punc;
 pub(crate) mod frame_sync_streaming_driver;
-pub(crate) mod frontend_component_registry;
 pub(crate) mod funasr_nano;
 pub mod ggml_asr_executor;
-pub(crate) mod ggml_composed_executor;
 pub mod ggml_family_adapter;
 pub(crate) mod ggml_graph_config;
 pub(crate) mod ggml_streaming_audio;
@@ -50,6 +49,8 @@ pub(crate) mod moss_transcribe_diarize;
 pub mod native_execution_services;
 pub(crate) mod nemotron_transcribe;
 pub mod oasr_metadata;
+#[cfg(test)]
+pub(crate) mod omnilingual_llm;
 pub(crate) mod pack_import_surface;
 pub mod pack_quant;
 pub mod pack_quant_audit;
@@ -69,9 +70,7 @@ pub mod request_execution_receipt;
 pub(crate) mod resident_owner;
 #[cfg(test)]
 mod resident_runtime_audit;
-pub(crate) mod runtime_asset_bootstrap;
 pub(crate) mod runtime_cache_coordinator;
-pub(crate) mod runtime_component_bootstrap;
 pub(crate) mod runtime_contract;
 pub(crate) mod runtime_memory;
 pub(crate) mod runtime_pack_contract;
@@ -79,16 +78,16 @@ pub(crate) mod runtime_preflight;
 pub(crate) mod runtime_prepared_registry;
 pub mod runtime_receipts;
 pub(crate) mod runtime_selection_metadata;
-pub(crate) mod runtime_tensor_contract_registry;
-pub(crate) mod runtime_weight_component_registry;
 pub(crate) mod s2t;
 pub(crate) mod safetensors_json;
+mod sealed_cpu_session;
 pub(crate) mod sensevoice;
 pub(crate) mod sentencepiece_word_timestamps;
 pub(crate) mod seq2seq_decoder_state;
 pub(crate) mod seq2seq_dtw_alignment;
 pub(crate) mod seq2seq_greedy_decode;
 mod seq2seq_serve_batch;
+pub(crate) mod seq2seq_step;
 pub(crate) mod seq2seq_word_timestamps;
 pub(crate) mod serve_batch_env;
 pub(crate) mod spm_decoder;

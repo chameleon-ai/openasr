@@ -6,9 +6,11 @@
 //! decoder) before it can be admitted.
 
 use crate::GgufTensorIndex;
+use crate::models::oasr_metadata::{
+    required_u32_scalar as u32_key, required_usize_scalar as usize_key,
+};
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_u64_scalar, u64_to_u32, u64_to_usize,
-    validate_bounded_usize, validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, validate_bounded_usize, validate_positive_usize,
 };
 use crate::models::tensor_binding::{
     TensorBindingDescriptor, TensorBindingDescriptorRequirement, TensorReadGuard, render_shape,
@@ -58,7 +60,7 @@ pub(crate) const FUNASR_NANO_MAX_N_HEADS: usize = 1_024;
 pub(crate) const FUNASR_NANO_MAX_ENC_HEAD_DIM: usize = 8_192;
 /// Decoder head_dim ceiling mirrors the shared Qwen decoder contract.
 pub(crate) const FUNASR_NANO_MAX_LLM_HEAD_DIM: usize =
-    crate::models::qwen::QWEN_DECODER_MAX_HEAD_DIM;
+    crate::nn::causal_lm::QWEN_DECODER_MAX_HEAD_DIM;
 pub(crate) const FUNASR_NANO_MAX_FFN_DIM: usize = 262_144;
 pub(crate) const FUNASR_NANO_MAX_FSMN_KERNEL: usize = 4_096;
 pub(crate) const FUNASR_NANO_MAX_FEATURE_DIM: usize = 4_096;
@@ -131,17 +133,14 @@ pub(crate) struct FunasrNanoDecoderMetadata {
 pub(crate) fn parse_funasr_nano_encoder_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FunasrNanoEncoderMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let n_layers = usize_key(ENC_N_LAYERS_KEY)?;
-    let tp_blocks = usize_key(ENC_TP_BLOCKS_KEY)?;
-    let d_model = usize_key(ENC_D_MODEL_KEY)?;
-    let n_heads = usize_key(ENC_N_HEADS_KEY)?;
-    let head_dim = usize_key(ENC_HEAD_DIM_KEY)?;
-    let ffn_dim = usize_key(ENC_FFN_DIM_KEY)?;
-    let fsmn_kernel = usize_key(ENC_FSMN_KERNEL_KEY)?;
-    let feature_dim = usize_key(ENC_FEATURE_DIM_KEY)?;
+    let n_layers = usize_key(metadata, ENC_N_LAYERS_KEY)?;
+    let tp_blocks = usize_key(metadata, ENC_TP_BLOCKS_KEY)?;
+    let d_model = usize_key(metadata, ENC_D_MODEL_KEY)?;
+    let n_heads = usize_key(metadata, ENC_N_HEADS_KEY)?;
+    let head_dim = usize_key(metadata, ENC_HEAD_DIM_KEY)?;
+    let ffn_dim = usize_key(metadata, ENC_FFN_DIM_KEY)?;
+    let fsmn_kernel = usize_key(metadata, ENC_FSMN_KERNEL_KEY)?;
+    let feature_dim = usize_key(metadata, ENC_FEATURE_DIM_KEY)?;
     for (key, value) in [
         (ENC_N_LAYERS_KEY, n_layers),
         (ENC_TP_BLOCKS_KEY, tp_blocks),
@@ -201,13 +200,10 @@ pub(crate) fn parse_funasr_nano_encoder_metadata<M: ScalarMetadataView>(
 pub(crate) fn parse_funasr_nano_adapter_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FunasrNanoAdapterMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let n_layers = usize_key(ADP_N_LAYERS_KEY)?;
-    let n_heads = usize_key(ADP_N_HEADS_KEY)?;
-    let encoder_dim = usize_key(ADP_ENCODER_DIM_KEY)?;
-    let llm_dim = usize_key(ADP_LLM_DIM_KEY)?;
+    let n_layers = usize_key(metadata, ADP_N_LAYERS_KEY)?;
+    let n_heads = usize_key(metadata, ADP_N_HEADS_KEY)?;
+    let encoder_dim = usize_key(metadata, ADP_ENCODER_DIM_KEY)?;
+    let llm_dim = usize_key(metadata, ADP_LLM_DIM_KEY)?;
     for (key, value) in [
         (ADP_N_LAYERS_KEY, n_layers),
         (ADP_N_HEADS_KEY, n_heads),
@@ -280,23 +276,17 @@ pub(crate) fn funasr_nano_adaptor_ffn_intermediate(llm_dim: usize) -> Option<usi
 pub(crate) fn parse_funasr_nano_decoder_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FunasrNanoDecoderMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let u32_key = |key: &'static str| -> Result<u32, MetadataContractError> {
-        u64_to_u32(required_u64_scalar(metadata, key)?, key)
-    };
-    let n_layers = usize_key(LLM_N_LAYERS_KEY)?;
-    let d_model = usize_key(LLM_D_MODEL_KEY)?;
-    let n_heads = usize_key(LLM_N_HEADS_KEY)?;
-    let n_kv_heads = usize_key(LLM_N_KV_HEADS_KEY)?;
-    let head_dim = usize_key(LLM_HEAD_DIM_KEY)?;
-    let ffn_dim = usize_key(LLM_FFN_DIM_KEY)?;
-    let vocab_size = usize_key(LLM_VOCAB_SIZE_KEY)?;
-    let max_positions = usize_key(LLM_MAX_POSITIONS_KEY)?;
-    let chatml_im_start_token_id = u32_key(LLM_CHATML_IM_START_TOKEN_ID_KEY)?;
-    let chatml_im_end_token_id = u32_key(LLM_CHATML_IM_END_TOKEN_ID_KEY)?;
-    let endoftext_token_id = u32_key(LLM_ENDOFTEXT_TOKEN_ID_KEY)?;
+    let n_layers = usize_key(metadata, LLM_N_LAYERS_KEY)?;
+    let d_model = usize_key(metadata, LLM_D_MODEL_KEY)?;
+    let n_heads = usize_key(metadata, LLM_N_HEADS_KEY)?;
+    let n_kv_heads = usize_key(metadata, LLM_N_KV_HEADS_KEY)?;
+    let head_dim = usize_key(metadata, LLM_HEAD_DIM_KEY)?;
+    let ffn_dim = usize_key(metadata, LLM_FFN_DIM_KEY)?;
+    let vocab_size = usize_key(metadata, LLM_VOCAB_SIZE_KEY)?;
+    let max_positions = usize_key(metadata, LLM_MAX_POSITIONS_KEY)?;
+    let chatml_im_start_token_id = u32_key(metadata, LLM_CHATML_IM_START_TOKEN_ID_KEY)?;
+    let chatml_im_end_token_id = u32_key(metadata, LLM_CHATML_IM_END_TOKEN_ID_KEY)?;
+    let endoftext_token_id = u32_key(metadata, LLM_ENDOFTEXT_TOKEN_ID_KEY)?;
 
     for (key, value) in [
         (LLM_N_LAYERS_KEY, n_layers),
@@ -759,8 +749,8 @@ pub(crate) fn funasr_nano_adapter_tensor_descriptors(
 /// Map funasr-nano decoder metadata onto the shared Qwen-shaped geometry.
 pub(crate) fn funasr_nano_qwen_decoder_geometry(
     decoder: &FunasrNanoDecoderMetadata,
-) -> crate::models::qwen::QwenDecoderContractGeometry {
-    crate::models::qwen::QwenDecoderContractGeometry {
+) -> crate::nn::causal_lm::QwenDecoderContractGeometry {
+    crate::nn::causal_lm::QwenDecoderContractGeometry {
         n_layers: decoder.n_layers,
         d_model: decoder.d_model,
         n_heads: decoder.n_heads,
@@ -774,10 +764,10 @@ pub(crate) fn funasr_nano_qwen_decoder_geometry(
 /// Layer name provider shared with the FunASR-Nano Qwen decoder profile.
 pub(crate) fn funasr_nano_qwen_family_layer_names(
     layer: usize,
-) -> crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+) -> crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
     use super::tensor_names::funasr_nano_llm_layer_tensor_names;
     let names = funasr_nano_llm_layer_tensor_names(layer);
-    crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+    crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
         attn_norm_name: names.attn_norm_weight,
         attn_q_name: names.attn_q_weight,
         attn_k_name: names.attn_k_weight,
@@ -798,9 +788,9 @@ pub(crate) fn funasr_nano_qwen_family_layer_names(
 /// Adapter-local Qwen3 profile for FunASR-Nano: closed variant, layer names,
 /// and tail. It is immediately geometry-bound into the contract consumed by
 /// admission, planning, tail load, host quote, and backend compilation.
-pub(crate) fn funasr_nano_qwen_decoder_profile() -> crate::models::qwen::QwenFamilyDecoderProfile {
-    crate::models::qwen::QwenFamilyDecoderProfile::new(
-        crate::models::qwen::QwenDecoderVariant::Qwen3,
+pub(crate) fn funasr_nano_qwen_decoder_profile() -> crate::nn::causal_lm::QwenFamilyDecoderProfile {
+    crate::nn::causal_lm::QwenFamilyDecoderProfile::new(
+        crate::nn::causal_lm::QwenDecoderVariant::Qwen3,
         funasr_nano_qwen_family_layer_names,
         funasr_nano_qwen_decoder_tail_names(),
     )
@@ -809,8 +799,8 @@ pub(crate) fn funasr_nano_qwen_decoder_profile() -> crate::models::qwen::QwenFam
 /// Bind pack geometry to the family profile into one contract value.
 pub(crate) fn funasr_nano_qwen_decoder_contract(
     decoder: &FunasrNanoDecoderMetadata,
-) -> Result<crate::models::qwen::QwenDecoderContract, FunasrNanoTensorContractError> {
-    crate::models::qwen::QwenDecoderContract::bind(
+) -> Result<crate::nn::causal_lm::QwenDecoderContract, FunasrNanoTensorContractError> {
+    crate::nn::causal_lm::QwenDecoderContract::bind(
         funasr_nano_qwen_decoder_geometry(decoder),
         funasr_nano_qwen_decoder_profile(),
     )
@@ -833,9 +823,9 @@ pub(crate) fn funasr_nano_decoder_tensor_descriptors(
 /// Static tail tensor names shared by admission descriptors and the contract-
 /// projected tail loader. Keep this the single spelling source for FunASR-Nano.
 pub(crate) fn funasr_nano_qwen_decoder_tail_names()
--> crate::models::qwen::QwenDecoderTailTensorNames<'static> {
+-> crate::nn::causal_lm::QwenDecoderTailTensorNames<'static> {
     use super::tensor_names::{LLM_OUTPUT_NORM_WEIGHT, LLM_OUTPUT_WEIGHT, LLM_TOKEN_EMBD_WEIGHT};
-    crate::models::qwen::QwenDecoderTailTensorNames {
+    crate::nn::causal_lm::QwenDecoderTailTensorNames {
         output_norm: LLM_OUTPUT_NORM_WEIGHT,
         output_weight: Some(LLM_OUTPUT_WEIGHT),
         token_embd: LLM_TOKEN_EMBD_WEIGHT,

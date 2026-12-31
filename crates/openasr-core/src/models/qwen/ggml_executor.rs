@@ -15,26 +15,13 @@ use super::decode_prompt::{Qwen3AsrDecodePromptError, build_qwen3_decode_prompt}
 use super::frontend::{
     Qwen3AsrMelFeatures, Qwen3AsrMelFrontendError, qwen3_mel_features_from_prepared_audio,
 };
-use super::graph_config::{
-    qwen_decoder_graph_config, qwen_encoder_graph_config, qwen_runtime_graph_config,
-};
+use super::graph_config::qwen_encoder_graph_config;
 use super::greedy_decode::{greedy_decode_message, run_qwen3_greedy_decode_loop};
-use super::kv_cache::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
-};
 use super::llm_prefill::build_qwen3_llm_prefill_input;
-use super::llm_transformer::{
-    Qwen3AsrLlmWholeDecoderGraphExecutor, QwenQkvExecutionMode,
-    qwen_host_kv_mode_for_resolved_runtime, qwen_llm_effective_native_gqa_capability,
-};
-use super::logits_head::{Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime};
 use super::lora::{qwen_adapter_cache_fingerprint, resolve_qwen_lora_adapter};
 #[cfg(test)]
 use super::prepared_runtime::Qwen3AsrPreparedRuntime;
 use super::prepared_runtime::Qwen3AsrPreparedRuntimeError;
-use super::prompt_embedding::{
-    Qwen3AsrPromptTokenInput, build_qwen3_prompt_embeddings_with_audio_positions,
-};
 use super::runtime_contract::Qwen3AsrExecutionMetadata;
 use crate::arch::block_stack::{OpenAsrBlockKind, OpenAsrOrchestrationShape};
 use crate::arch::hparams::{QWEN3_AUDIO_LAYERS_KEY, QWEN3_LLM_LAYERS_KEY};
@@ -84,6 +71,14 @@ use crate::models::seq2seq_greedy_decode::{
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::models::serve_batch_env::ServeBatchPolicy;
 use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwner};
+use crate::nn::causal_lm::{
+    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
+    Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmWholeDecoderGraphExecutor,
+    Qwen3AsrPromptTokenInput, QwenQkvExecutionMode,
+    build_qwen3_prompt_embeddings_with_audio_positions, qwen_decoder_graph_config,
+    qwen_host_kv_mode_for_resolved_runtime, qwen_llm_effective_native_gqa_capability,
+    qwen_runtime_graph_config,
+};
 use crate::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
     GgmlAsrPreparedAudioView, GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest,
@@ -114,17 +109,15 @@ type Qwen3AsrDecoderRuntimeCacheKey = (
     crate::ggml_runtime::GgmlDecodeReuseMode,
 );
 
-/// Immutable identity of one ordinary Qwen model owner. Request-sized KV is
-/// deliberately absent: it is created inside one actor call and dropped before
-/// checkout return, while the pack, physical lane, adapter, and output plan
-/// stay resident.
+/// Immutable weight identity. The exclusive decoder command selects its own
+/// output graph: switching between serial and batch must not upload the pack
+/// to another owner just because one request needs complete logits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Qwen3AsrRuntimeOwnerCacheKey {
     content: PackContentKey,
     lane: ExecutionLaneKey,
     native_gqa: GgmlNativeGqaCapability,
     qkv_execution_mode: QwenQkvExecutionMode,
-    output_plan: GgmlDecodeOutputPlan,
     reuse_mode: GgmlDecodeReuseMode,
 }
 
@@ -329,7 +322,6 @@ fn qwen_decode_owners(
 
 fn qwen_unified_runtime_owner_enabled(
     resolved_runtime: ResolvedFamilyRuntimeInput,
-    _native_gqa: GgmlNativeGqaCapability,
     native_logits_runtime: bool,
     backend_preference: Option<&RequestBackendPreference>,
     placement: Option<ExecutionPlacement>,
@@ -349,8 +341,7 @@ fn qwen_unified_runtime_owner_enabled(
     }
     let encoder = qwen_encoder_graph_config(backend);
     let decoder = qwen_decoder_graph_config(backend);
-    let logits = qwen_decoder_graph_config(backend);
-    [encoder, decoder, logits].into_iter().all(|config| {
+    [encoder, decoder].into_iter().all(|config| {
         config.backend == backend && config.backend.is_gpu_class() && !config.use_scheduler
     })
 }
@@ -402,7 +393,7 @@ pub(crate) fn qwen_serial_decoder_runtime(
             // mixed Q4_K packs retain both their host plan and split owners.
             runtime.backend() == GgmlCpuGraphBackend::Cpu
                 && !adapter_active
-                && super::audio_decoder::cpu_split_weights(true, tensor_types)
+                && crate::nn::causal_lm::audio_decoder::cpu_split_weights(true, tensor_types)
         }
         _ => false,
     };
@@ -428,7 +419,7 @@ fn qwen_cpu_split_candidate(
     tensor_types: impl Iterator<Item = i32>,
 ) -> bool {
     qwen_cpu_session(backend, model_id, adapter_active)
-        && super::audio_decoder::cpu_split_weights(resident, tensor_types)
+        && crate::nn::causal_lm::audio_decoder::cpu_split_weights(resident, tensor_types)
 }
 
 fn qwen_cpu_prefill_width(split_loaded: bool, default: usize) -> usize {
@@ -752,7 +743,6 @@ impl Qwen3AsrGgmlExecutor {
             lane: current_execution_lane_key(decoder_backend),
             native_gqa,
             qkv_execution_mode,
-            output_plan: resolved_runtime.output_plan(),
             reuse_mode: resolved_runtime.reuse_mode(),
         };
         let content_id = preflight.runtime_source.content_id();
@@ -950,7 +940,6 @@ impl Qwen3AsrGgmlExecutor {
         let unified_gpu = !adapter_active
             && qwen_unified_runtime_owner_enabled(
                 request.resolved_runtime,
-                native_gqa,
                 native_logits_runtime,
                 backend_preference.as_ref(),
                 placement,
@@ -1175,7 +1164,7 @@ impl Qwen3AsrGgmlExecutor {
         // decoder will actually seed a resident graph.
         let kv_cache_started_at = qwen_decode_profile_start();
         let host_mode = qwen_host_kv_mode_for_resolved_runtime(request.resolved_runtime);
-        let kv_cache_spec = super::llm_transformer::resolve_qwen_family_production_kv_cache_policy(
+        let kv_cache_spec = crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
             decoder_backend,
             metadata.llm_head_dim,
         )
@@ -1211,8 +1200,10 @@ impl Qwen3AsrGgmlExecutor {
             request.request_options.phrase_bias.is_some(),
         );
         let greedy_decode_started_at = qwen_decode_profile_start();
+        let runtime = request.resolved_runtime;
         let decode_result = decoder_actor
             .call_mut_fallible(move |state| {
+                state.whole_decoder.select_request_output(runtime);
                 let token_source_for_actor: &dyn crate::models::decode_policy_component_registry::BuiltinSeq2SeqDecodePolicyTokenSource = tokenizer_for_actor
                     .as_ref()
                     .map(|tokenizer| tokenizer as _)
@@ -2009,7 +2000,7 @@ impl Qwen3AsrPrefillOnlyGreedyStepExecutor<'_> {
             ensure_prefill_chunk_not_canceled(&self.control)?;
             let remaining = token_count - position_offset;
             let chunk_len = if require_even_chunks {
-                super::even_prefill_chunk_len(remaining, chunk_size)
+                crate::nn::causal_lm::even_prefill_chunk_len(remaining, chunk_size)
             } else {
                 remaining.min(chunk_size)
             };
@@ -2071,7 +2062,7 @@ impl Qwen3AsrPrefillOnlyGreedyStepExecutor<'_> {
     fn write_prefill_step_outputs_and_compute_last_logits(
         &mut self,
         token_count: usize,
-        step: super::llm_transformer::Qwen3AsrLlmWholeStepOutput,
+        step: crate::nn::causal_lm::Qwen3AsrLlmWholeStepOutput,
     ) -> Result<Vec<f32>, Seq2SeqGreedyDecodeError> {
         let final_hidden = self.write_prefill_chunk_outputs(0, token_count, step)?;
         self.cache_prompt_tokens = token_count;
@@ -2086,7 +2077,7 @@ impl Qwen3AsrPrefillOnlyGreedyStepExecutor<'_> {
         &mut self,
         position_offset: usize,
         token_count: usize,
-        step: super::llm_transformer::Qwen3AsrLlmWholeStepOutput,
+        step: crate::nn::causal_lm::Qwen3AsrLlmWholeStepOutput,
     ) -> Result<Vec<f32>, Seq2SeqGreedyDecodeError> {
         if step.layer_kv.len() != self.layer_kv_caches.len() {
             return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
@@ -2742,7 +2733,6 @@ mod tests {
             );
             let enabled = qwen_unified_runtime_owner_enabled(
                 resolved,
-                GgmlNativeGqaCapability::Validated,
                 true,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
@@ -2780,7 +2770,6 @@ mod tests {
             );
             assert!(!qwen_unified_runtime_owner_enabled(
                 resolved,
-                resolved.native_gqa_capability(),
                 true,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
@@ -2915,7 +2904,6 @@ mod tests {
             lane: lane.clone(),
             native_gqa: GgmlNativeGqaCapability::Validated,
             qkv_execution_mode: QwenQkvExecutionMode::FusedArena,
-            output_plan: GgmlDecodeOutputPlan::FullLogits,
             reuse_mode: GgmlDecodeReuseMode::FreshGraph,
         };
         let split = Qwen3AsrRuntimeOwnerCacheKey {
@@ -2923,33 +2911,9 @@ mod tests {
             lane,
             native_gqa: GgmlNativeGqaCapability::Validated,
             qkv_execution_mode: QwenQkvExecutionMode::SplitLoaded,
-            output_plan: GgmlDecodeOutputPlan::FullLogits,
             reuse_mode: GgmlDecodeReuseMode::FreshGraph,
         };
         assert_ne!(fused, split);
-    }
-
-    #[test]
-    fn output_plan_partitions_unified_runtime_cache_identity() {
-        let content = PackContentKey::new("sha256:qwen-output-plan-fixture");
-        let lane = current_execution_lane_key(GgmlCpuGraphBackend::Cpu);
-        let full_logits = Qwen3AsrRuntimeOwnerCacheKey {
-            content: content.clone(),
-            lane: lane.clone(),
-            native_gqa: GgmlNativeGqaCapability::Validated,
-            qkv_execution_mode: QwenQkvExecutionMode::FusedArena,
-            output_plan: GgmlDecodeOutputPlan::FullLogits,
-            reuse_mode: GgmlDecodeReuseMode::FreshGraph,
-        };
-        let compact = Qwen3AsrRuntimeOwnerCacheKey {
-            content,
-            lane,
-            native_gqa: GgmlNativeGqaCapability::Validated,
-            qkv_execution_mode: QwenQkvExecutionMode::FusedArena,
-            output_plan: GgmlDecodeOutputPlan::NativeFirstMaxToken,
-            reuse_mode: GgmlDecodeReuseMode::FreshGraph,
-        };
-        assert_ne!(full_logits, compact);
     }
 
     #[test]
@@ -3085,7 +3049,7 @@ mod tests {
         assert_eq!(plan.reuse_mode(), GgmlDecodeReuseMode::ReusableGraph);
         assert_eq!(
             qwen_host_kv_mode_for_resolved_runtime(plan),
-            super::super::kv_cache::Qwen3AsrHostKvMode::ResidentOnly
+            crate::nn::causal_lm::Qwen3AsrHostKvMode::ResidentOnly
         );
         assert_eq!(plan.output_plan(), GgmlDecodeOutputPlan::FullLogits);
         let nano = crate::arch::FUNASR_NANO_GGML_ADAPTER_ID;
@@ -3257,6 +3221,64 @@ mod tests {
     }
 
     #[test]
+    fn qwen_prepared_runtime_materializes_frontend_with_optional_tokenizer() {
+        use super::super::prepared_runtime::build_qwen_prepared_runtime;
+        use crate::models::prepared_runtime_cache::{
+            HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext,
+        };
+        let temp = tempfile::tempdir().expect("tempdir");
+        for with_tokenizer in [false, true] {
+            let path = temp.path().join(format!("qwen-{with_tokenizer}.gguf"));
+            let mut spec = qwen_tensor_ready_fixture_spec();
+            if with_tokenizer {
+                spec = spec
+                    .with_metadata("tokenizer.ggml.model", "gpt2")
+                    .with_string_array_metadata(
+                        "tokenizer.ggml.tokens",
+                        (0..32).map(|id| format!("token{id}")),
+                    )
+                    .with_string_array_metadata("tokenizer.ggml.merges", ["h e"]);
+            }
+            write_tiny_gguf_runtime_source(&path, &spec).expect("write qwen fixture");
+            let preflight =
+                crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&path)
+                    .expect("qwen preflight");
+            let backend = GgmlCpuGraphBackend::Cpu;
+            let runtime =
+                build_qwen_prepared_runtime(&preflight, backend).expect("prepared runtime");
+            assert_eq!(runtime.tokenizer.is_some(), with_tokenizer);
+            if let Some(tokenizer) = &runtime.tokenizer {
+                assert_eq!(tokenizer.audio_prompt_token_triplet(), (2, 3, 4));
+            }
+            assert_eq!(runtime.mel_frontend_plan.n_mels, 8);
+            assert_eq!(runtime.mel_frontend_plan.n_fft, 400);
+            assert_eq!(runtime.decoder_plan.layer_count(), 2);
+
+            let context = PreparedRuntimeQuoteContext {
+                model_architecture: QWEN3_ASR_GGML_ARCHITECTURE_ID,
+                metadata: preflight.metadata(),
+                tensor_index: preflight.tensor_index(),
+                backend,
+            };
+            let content_id = preflight.runtime_source().content_id();
+            let quote = BuiltinPreparedRuntime::system_memory_quote(context, content_id)
+                .expect("shared prepared-runtime quote");
+            assert_eq!(
+                quote,
+                Qwen3AsrPreparedRuntime::system_memory_quote(context, content_id)
+                    .expect("qwen quote")
+            );
+            let retained = runtime
+                .retained_system_memory_bytes()
+                .expect("actual retained bytes");
+            assert!(
+                retained > 0 && retained <= quote.retained_bytes,
+                "{retained} vs {quote:?}"
+            );
+        }
+    }
+
+    #[test]
     fn qwen_executor_reuses_runtime_assets_across_repeated_runs() {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime_path = temp.path().join("qwen3-asr-0.6b-q4_k.gguf");
@@ -3303,6 +3325,63 @@ mod tests {
                     }
                 }
             }
+        });
+    }
+
+    #[test]
+    fn builtin_qwen_offline_dispatch_reuses_and_evicts_prepared_runtime() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime_path = temp.path().join("qwen3-asr-0.6b-q4_k.gguf");
+        let fixture_spec = qwen_tensor_ready_fixture_spec();
+        write_tiny_gguf_runtime_source(&runtime_path, &fixture_spec).expect("write gguf fixture");
+
+        let mut request = qwen_request(runtime_path);
+        plan_qwen_request_decoder_state(&mut request);
+        let services = &request.execution_services;
+        let dispatch = services.offline_dispatch();
+        let preflight = request.runtime_source_preflight();
+        let input = crate::models::ggml_asr_executor::GgmlAsrDecoderStatePlanningInput::for_offline_view_request(
+            preflight,
+            &request.prepared_audio,
+            &request.request_options,
+            request.resolved_runtime.backend(),
+        )
+        .expect("offline planning input");
+        let assert_planning = |warm: bool| {
+            let builds = &super::super::capacity::PLANNING_TOKENIZER_BUILDS;
+            let before = builds.get();
+            assert_eq!(
+                dispatch
+                    .plan_offline_decoder_state(&request.selected_family, &input)
+                    .unwrap(),
+                request.decoder_state,
+            );
+            assert_eq!(builds.get() - before, usize::from(!warm));
+        };
+        let execute = || match dispatch.execute_view(&request) {
+            Ok(_) => {}
+            Err(GgmlAsrExecutionError::ExecutorFailed { reason, .. })
+                if reason.contains("reached max_generated_tokens") => {}
+            Err(error) => {
+                panic!("qwen cached runtime path should reach decode boundary, got {error:?}")
+            }
+        };
+
+        with_forced_cpu_backend_for_test(|| {
+            assert_planning(false);
+            execute();
+            assert_planning(true);
+            services.evict_prepared_runtime_content_id("unrelated-content");
+            assert_planning(true);
+            execute();
+            services.evict_prepared_runtime_content_id(preflight.runtime_source().content_id());
+            assert_planning(false);
+            execute();
+            assert_planning(true);
+            // Only unload this dispatch, so the streaming map cannot mask a
+            // missing unload call to the shared Qwen executor.
+            dispatch.unload_all();
+            assert_planning(false);
         });
     }
 
@@ -3408,6 +3487,193 @@ mod tests {
                 assert!(reason.contains("request option 'prompt'"), "{reason}");
             }
             other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires one CUDA GPU and OPENASR_QWEN_CUDA_OWNER_PACK (Qwen3-ASR 1.7B FP16)"]
+    fn qwen_cuda_streaming_and_serve_batch_keep_one_weight_copy_under_8_6_gib() {
+        use crate::device::execution_memory::{DeviceMemoryBrokerSet, DeviceMemoryPolicy};
+        use crate::device::execution_policy::DefaultExecutionPolicyResolver;
+        use crate::runtime_receipts::{
+            RuntimeReceiptEvent, RuntimeReceiptMetric, RuntimeResourceDescriptor,
+            RuntimeResourceState, SafeMemoryDomainKind,
+        };
+        use crate::{
+            ExecutionProvider, ExecutionTarget, NativeAsrHardwareTarget, NativeBackend,
+            NativeExecutionReceiptCollector, NativeExecutionServices, RequestExecutionContext,
+            StreamingConfig, StreamingSession, TranscriptionBackend, TranscriptionRequest,
+        };
+
+        const CAP: u64 = 86 * (1 << 30) / 10;
+        const MODEL: &str = "qwen3-asr-1.7b";
+        let pack = PathBuf::from(std::env::var_os("OPENASR_QWEN_CUDA_OWNER_PACK").unwrap());
+        assert_eq!(
+            crate::read_gguf_metadata(&pack)
+                .unwrap()
+                .get_string("openasr.model.id"),
+            Some(MODEL)
+        );
+        let index = crate::read_gguf_tensor_index(&pack).unwrap();
+        assert!(index.tensors().iter().all(|tensor| matches!(
+            tensor.ggml_type,
+            crate::ggml_runtime::GGML_TYPE_F16 | crate::ggml_runtime::GGML_TYPE_F32
+        )));
+        let payload: u64 = index.tensors().iter().map(|tensor| tensor.size_bytes).sum();
+        assert!(
+            payload < CAP && 2 * payload > CAP,
+            "FP16 payload: {payload}"
+        );
+
+        let devices = crate::ggml_available_devices();
+        let cuda: Vec<_> = crate::physical_gpu_identities_from_ggml(&devices)
+            .into_iter()
+            .filter(|device| device.provider == ExecutionProvider::Cuda)
+            .collect();
+        let [cuda] = cuda.as_slice() else {
+            panic!("expose exactly one CUDA GPU");
+        };
+        // Enforce a ceiling on the real broker's CUDA admission, not a mock
+        // free-memory snapshot. Round down because this policy uses basis points.
+        let total = cuda.memory.unwrap().total_bytes as u64;
+        let basis_points = (u128::from(CAP) * 10_000 / u128::from(total)).min(10_000) as u16;
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+            maximum_owned_basis_points: basis_points,
+            ..DeviceMemoryPolicy::default()
+        }));
+        let services = Arc::new(
+            NativeExecutionServices::new_with_broker(
+                Arc::new(DefaultExecutionPolicyResolver),
+                broker,
+            )
+            .unwrap(),
+        );
+        let receipts = services.runtime_receipts();
+        let buffer = receipts
+            .owner_descriptor("native-memory-owner", None, Some("context-buffer"), None)
+            .unwrap();
+        let queue = receipts
+            .owner_descriptor("serve-batch.qwen.serialized-actor", None, None, None)
+            .unwrap();
+        let pack_sized = |descriptor: &RuntimeResourceDescriptor, metric| {
+            matches!(metric, RuntimeReceiptMetric::Known(bytes) if bytes >= payload)
+                && descriptor.native.as_ref().is_some_and(|native| {
+                    native.provider == Some(ExecutionProvider::Cuda)
+                        && native.domain_kind == Some(SafeMemoryDomainKind::DedicatedDevice)
+                })
+        };
+        let wav = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/jfk.wav");
+        let samples =
+            Arc::new(crate::load_native_wav_16khz_mono_f32_v0(&wav, "qwen", "owner").unwrap());
+        let mut stream = StreamingSession::new(
+            Arc::clone(&services),
+            &pack,
+            StreamingConfig {
+                vad: None,
+                partial_results: false,
+                hardware_target: NativeAsrHardwareTarget::NvidiaCuda,
+                inference_threads: Some(4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for chunk in samples.chunks(3200) {
+            stream.feed(chunk).unwrap();
+        }
+        let reference = stream.finish().unwrap();
+        assert!(!reference.text.trim().is_empty() && reference.truncated_decodes.is_empty());
+
+        let backend = NativeBackend::new(Arc::clone(&services));
+        let request = TranscriptionRequest::new(wav, MODEL)
+            .with_model_pack_path(Some(pack))
+            .with_execution_target(Some(ExecutionTarget::Device(cuda.public_id.clone())))
+            .with_inference_threads(Some(4))
+            .with_punctuation(false)
+            .with_prepared_samples(Some(samples));
+        let mut first_copy = None;
+        // Stage zero checks the already-finished stream; the serial/batch/serial
+        // requests below force compact -> full logits -> compact on the same owner.
+        for stage in 0..4 {
+            if stage != 0 {
+                let batch = (stage == 2).then_some(2);
+                let receipt = NativeExecutionReceiptCollector::new();
+                let context = RequestExecutionContext::uncancellable("Qwen CUDA owner regression")
+                    .with_native_execution_receipt(receipt.clone());
+                let result = backend
+                    .transcribe(
+                        request
+                            .clone()
+                            .with_execution_context(Arc::new(context))
+                            .with_serve_batch_max_native_sessions(batch),
+                    )
+                    .unwrap();
+                assert_eq!(result.text, reference.text);
+                assert!(result.truncated_decodes.is_empty());
+                let facts = receipt.snapshot().facts.unwrap();
+                assert_eq!(facts.actual_provider, Some(ExecutionProvider::Cuda));
+                assert_eq!(
+                    facts.actual_stable_device_id.as_deref(),
+                    Some(cuda.ggml_name.as_str())
+                );
+                assert_eq!(facts.scheduler_enabled, Some(false));
+                assert_eq!(facts.placement, ExecutionPlacement::FullDevice);
+                let expected = if batch.is_some() {
+                    GgmlDecodeOutputPlan::FullLogits
+                } else {
+                    GgmlDecodeOutputPlan::NativeFirstMaxToken
+                };
+                assert_eq!(facts.resolved_runtime.output_plan(), expected);
+            }
+            let snapshot = receipts.snapshot();
+            assert!(
+                snapshot.completeness.complete,
+                "{:?}",
+                snapshot.completeness
+            );
+            let mut weight = snapshot.live_owners.iter().filter_map(|owner| {
+                (owner.descriptor.component == buffer.component
+                    && owner.descriptor.source == buffer.source)
+                    .then_some(owner)?
+                    .resources
+                    .values()
+                    .find(|resource| {
+                        resource.state == RuntimeResourceState::Committed
+                            && pack_sized(&resource.descriptor, resource.descriptor.retained)
+                    })
+                    .map(|resource| (owner.id, resource.id))
+            });
+            let copy = weight.next().expect("one live, admitted CUDA pack buffer");
+            assert_eq!(weight.next(), None, "duplicated CUDA pack buffer");
+            assert_eq!(
+                *first_copy.get_or_insert(copy),
+                copy,
+                "replaced CUDA pack buffer"
+            );
+            assert_eq!(
+                snapshot
+                    .live_owners
+                    .iter()
+                    .filter(|owner| owner.descriptor.component == queue.component)
+                    .count(),
+                usize::from(stage >= 2)
+            );
+            assert_eq!(
+                snapshot
+                    .events
+                    .iter()
+                    .filter(|event| matches!(event,
+                        RuntimeReceiptEvent::ResourceAcquired { descriptor, .. }
+                            if pack_sized(descriptor, descriptor.peak)
+                    ))
+                    .count(),
+                usize::from(stage == 0),
+                "a pack-sized CUDA reservation was repeated"
+            );
+            let committed = services.memory_broker().committed_dedicated_bytes();
+            assert!(
+                (payload..=CAP).contains(&committed),
+                "committed CUDA bytes: {committed}"
+            );
         }
     }
 

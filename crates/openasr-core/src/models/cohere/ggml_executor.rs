@@ -18,10 +18,6 @@ use super::decoder_graph::{
 };
 use super::dtw_word_timestamps::{audio_onset_seconds, cohere_dtw_word_audio_rms_frames};
 use super::encoder_graph::{CohereTranscribeEncoderError, CohereTranscribeEncoderGraphRuntime};
-use super::frontend::{
-    CohereTranscribeFrontendError, CohereTranscribeMelFeatures,
-    cohere_transcribe_features_from_prepared_audio,
-};
 use super::graph_config::{cohere_decoder_graph_config, cohere_encoder_graph_config};
 use super::prepared_runtime::{CoherePreparedRuntime, CoherePreparedRuntimeError};
 use crate::COHERE_TRANSCRIBE_GGML_ADAPTER_ID;
@@ -35,6 +31,9 @@ use crate::arch::shape_orchestrator::{
 };
 use crate::arch::{
     COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID, OpenAsrArchitectureRegistry, OpenAsrBlockStackStrategy,
+};
+use crate::audio::nemo_filterbank::{
+    NemoFilterbankError, NemoMelFeatures, features_from_prepared_audio,
 };
 use crate::ggml_runtime::{
     GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0, GgmlCpuGraphBackend, GgmlDecodeOutputPlan,
@@ -67,6 +66,7 @@ use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
 };
+use crate::nn::cohere_bpe::CohereTranscribeTokenizer;
 
 const COHERE_EXECUTOR_ID: &str = crate::arch::COHERE_TRANSCRIBE_EXECUTOR_COMPONENT_ID;
 const COHERE_STREAMING_EXECUTOR_ID: &str = "cohere-transcribe-ggml-snapshot-streaming-executor-v1";
@@ -468,11 +468,9 @@ impl CohereTranscribeGgmlExecutor {
             })?;
         emit_cohere_debug_timing_if_enabled("prepared_runtime", prepared_runtime_start, None);
         let frontend_start = debug_timing_start();
-        let features = cohere_transcribe_features_from_prepared_audio(
-            &request.prepared_audio,
-            &prepared_runtime.frontend_plan,
-        )
-        .map_err(map_frontend_error)?;
+        let features =
+            features_from_prepared_audio(&request.prepared_audio, &prepared_runtime.frontend_plan)
+                .map_err(map_frontend_error)?;
         emit_cohere_debug_timing_if_enabled(
             "frontend",
             frontend_start,
@@ -503,7 +501,7 @@ impl CohereTranscribeGgmlExecutor {
         request: &GgmlAsrExecutionViewRequest,
         prepared_runtime: &CoherePreparedRuntime,
         prepared_runtime_owner: model_load::Owner,
-        features: CohereTranscribeMelFeatures,
+        features: NemoMelFeatures,
         decoder_state: Seq2SeqDecoderState,
         skip_serve_batch: bool,
         allow_unified_runtime: bool,
@@ -1137,7 +1135,7 @@ impl CohereTranscribeGgmlExecutor {
     fn encode_with_owned_cohere_encoder_runtime(
         &self,
         preflight: &GgufRuntimeSourcePreflight,
-        features: CohereTranscribeMelFeatures,
+        features: NemoMelFeatures,
         backend: GgmlCpuGraphBackend,
         lane: ExecutionLaneKey,
         prepared_owner: model_load::Owner,
@@ -1166,7 +1164,7 @@ impl CohereTranscribeGgmlExecutor {
     fn encode_with_unified_runtime(
         &self,
         actor: &CohereUnifiedRuntimeActor,
-        features: CohereTranscribeMelFeatures,
+        features: NemoMelFeatures,
     ) -> Result<super::encoder_graph::CohereTranscribeEncoderOutput, CohereTranscribeEncoderError>
     {
         actor
@@ -1259,7 +1257,7 @@ impl CohereTranscribeGgmlExecutor {
     fn decode_with_owned_cohere_decoder_runtime(
         &self,
         pack_content_id: &str,
-        tokenizer: &super::tokenizer::CohereTranscribeTokenizer,
+        tokenizer: &CohereTranscribeTokenizer,
         metadata: super::runtime_contract::CohereTranscribeExecutionMetadata,
         initial_prompt_tokens: &[u32],
         eos_token_id: u32,
@@ -1329,7 +1327,7 @@ impl CohereTranscribeGgmlExecutor {
     fn decode_with_unified_runtime(
         &self,
         actor: &CohereUnifiedRuntimeActor,
-        tokenizer: &super::tokenizer::CohereTranscribeTokenizer,
+        tokenizer: &CohereTranscribeTokenizer,
         metadata: super::runtime_contract::CohereTranscribeExecutionMetadata,
         initial_prompt_tokens: &[u32],
         eos_token_id: u32,
@@ -1532,7 +1530,7 @@ fn map_prepared_runtime_registry_error(
     }
 }
 
-fn map_frontend_error(error: CohereTranscribeFrontendError) -> CohereTranscribeGgmlExecutorError {
+fn map_frontend_error(error: NemoFilterbankError) -> CohereTranscribeGgmlExecutorError {
     CohereTranscribeGgmlExecutorError::FrontendFailed {
         reason: error.to_string(),
     }
@@ -1551,7 +1549,7 @@ fn map_decoder_error(error: CohereDecoderGraphError) -> CohereTranscribeGgmlExec
 }
 
 fn emit_cohere_debug_tokens_if_enabled(
-    tokenizer: &super::tokenizer::CohereTranscribeTokenizer,
+    tokenizer: &CohereTranscribeTokenizer,
     prompt_tokens: &[u32],
     generated_tokens: &[u32],
     decoded_text: &str,
@@ -1590,7 +1588,7 @@ fn emit_cohere_debug_tokens_if_enabled(
     eprintln!("openasr cohere decoded text: {decoded_text}");
 }
 
-fn emit_cohere_debug_feature_preview_if_enabled(features: &CohereTranscribeMelFeatures) {
+fn emit_cohere_debug_feature_preview_if_enabled(features: &NemoMelFeatures) {
     if std::env::var_os("OPENASR_COHERE_DEBUG_TOKENS").is_none()
         || features.n_frames == 0
         || features.n_mels == 0

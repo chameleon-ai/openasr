@@ -435,11 +435,9 @@ impl MossEncoderRuntime {
     }
 
     /// Run one 30s-chunk encoder+adaptor forward pass: `mel` is
-    /// `[n_mels, mel_frames]`
-    /// row-major (mel-major, frame-minor -- matches
-    /// `whisper::whisper_log_mel_spectrogram_16khz_mono_v0`'s own output
-    /// layout, so it uploads with zero reshaping). Always produces exactly
-    /// `max_source_positions` output frames (a full un-trimmed 30s chunk);
+    /// `[n_mels, mel_frames]` row-major (mel-major, frame-minor), matching the
+    /// shared Whisper log-mel frontend's output without reshaping. Always
+    /// produces exactly `max_source_positions` frames (a full untrimmed 30s chunk);
     /// the caller trims to the chunk's own valid length (see `executor.rs`).
     ///
     /// Accelerated lanes view and time-merge the valid encoder prefix on the
@@ -720,8 +718,7 @@ impl MossEncoderRuntime {
 /// identical graph but taps every layer's final output (post-`transformer_layer`,
 /// pre-final-norm) plus the subsample stem's output and the post-final-norm
 /// `encoder_out`, so a caller can run this once per backend and diff layer by
-/// layer to find the first one that decorrelates. Mirrors firered-aed's
-/// `encode_with_layer_taps` (`models/firered_aed/encoder_graph.rs`).
+/// layer to find the first one that decorrelates.
 #[cfg(test)]
 pub(crate) fn encode_with_layer_taps(
     runner: &mut GgmlCpuGraphRunner,
@@ -868,9 +865,7 @@ pub(crate) fn encode_with_layer_taps(
     let mut all_outputs = vec![subsample_out];
     all_outputs.extend(layer_outputs.iter().copied());
     all_outputs.push(encoder_out);
-    // Every tap must be marked `ggml_set_output` -- see firered-aed's
-    // `encode_with_layer_taps` module doc for why (gallocr buffer-reuse
-    // otherwise silently recycles a tap's buffer for a later tensor).
+    // Mark each tap as an output so gallocr cannot reuse its buffer for a later tensor.
     for &tensor in &all_outputs {
         graph
             .set_output(tensor)
@@ -1228,9 +1223,7 @@ mod parity_tests {
     //! through an env var rather than a fixed path. These weight-bearing tests
     //! remain outside weight-free CI.
     //!
-    //! Methodology mirrors firered-aed's CPU-vs-PyTorch bisection
-    //! (`models/firered_aed/encoder_graph.rs`'s `parity_tests` module doc):
-    //! run the identical graph through [`encode_with_layer_taps`] once per
+    //! Run the identical graph through [`encode_with_layer_taps`] once per
     //! backend on the same input, then compare every tap with a
     //! mean-per-frame cosine similarity (mirrors
     //! `xasr_zipformer::encoder_graph`'s `xasr_mean_frame_cosine_similarity` --
@@ -1241,8 +1234,8 @@ mod parity_tests {
     use crate::ggml_runtime::{
         GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgufTensorDataReader, read_gguf_metadata,
     };
+    use crate::models::audio_frontend::whisper_log_mel::whisper_log_mel_spectrogram_16khz_mono_v0;
     use crate::models::moss_transcribe_diarize::runtime_contract::parse_encoder_metadata;
-    use crate::models::whisper::whisper_log_mel_spectrogram_16khz_mono_v0;
 
     const REAL_PACK_ENV: &str = "OPENASR_MOSS_TD_ENCODER_REAL_PACK";
     /// Optional override for the harness input wav (defaults to

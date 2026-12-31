@@ -9,6 +9,9 @@ use std::sync::Arc;
 use crate::api::backend::WordTimestamp;
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufMetadata};
+use crate::models::fastconformer::parakeet::Parakeet;
+use crate::models::fastconformer::parakeet_frontend::ParakeetFrontend;
+use crate::models::fastconformer::parakeet_tokenizer::ParakeetTokenizer;
 use crate::models::ggml_asr_executor::{
     GgmlAsrExecutionError, GgmlAsrExecutionViewRequest, GgmlAsrStreamingExecutor,
     GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor,
@@ -21,10 +24,9 @@ use crate::models::native_execution_services::session::{
     SessionPool, SessionPoolLimits, SessionRequest, Stage, acquire_sealed_pack_weight_residency,
 };
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
-use crate::models::parakeet_ctc::frontend::ParakeetFrontend;
 use crate::models::parakeet_runtime_memory::{
-    FastConformerMemoryTopology, FastConformerSystemMemoryPlan, checked_sum, element_bytes,
-    named_tensor_quote_bytes, plan_fastconformer_system_memory, tokenizer_quote_bytes,
+    FastConformerSystemMemoryPlan, checked_sum, element_bytes, named_tensor_quote_bytes,
+    plan_fastconformer_system_memory, tokenizer_quote_bytes,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
@@ -39,7 +41,7 @@ use crate::models::system_memory_owner::{
 use crate::{NativeAsrSession, PARAKEET_TDT_GGML_ADAPTER_ID};
 
 use super::device_decoder_graph::planned_retained_system_memory_bytes as device_decoder_quote_bytes;
-use super::encoder_graph::{ParakeetTdtEncoderGraph, ParakeetTdtMelFeatures};
+use super::encoder_graph::ParakeetTdtEncoderGraph;
 use super::encoder_weights::{
     ParakeetTdtLstmLayerWeights, load_parakeet_tdt_encoder_weights,
     load_parakeet_tdt_joint_weights, load_parakeet_tdt_predictor_weights,
@@ -52,7 +54,6 @@ use super::predictor::ParakeetTdtPredictor;
 use super::runtime_contract::{
     ParakeetTdtExecutionMetadata, parse_parakeet_tdt_execution_metadata,
 };
-use super::tokenizer::ParakeetTdtTokenizer;
 
 type ParakeetTdtRuntimeCacheKey = (PackContentKey, ExecutionLaneKey, TdtHeadPlan);
 type ParakeetTdtRuntimePool = SessionPool<ParakeetTdtRuntimeCacheKey, ParakeetTdtPreparedRuntime>;
@@ -74,7 +75,7 @@ struct ParakeetTdtPreparedRuntime {
 
 struct TdtResources {
     metadata: ParakeetTdtExecutionMetadata,
-    tokenizer: ParakeetTdtTokenizer,
+    tokenizer: ParakeetTokenizer,
     decoder: ParakeetTdtDecoderRuntime,
 }
 
@@ -118,7 +119,7 @@ fn checkout_parakeet_tdt_prepared_runtime(
         resolved_backend,
     );
     let backend = config.backend;
-    let head = TdtHeadPlan::for_request(config)?;
+    let head = TdtHeadPlan::for_request(config, preflight.runtime_source.content_id())?;
     let key = (
         PackContentKey::for_runtime_source(&preflight.runtime_source),
         current_execution_lane_key(backend),
@@ -148,7 +149,8 @@ fn checkout_parakeet_tdt_prepared_runtime(
         },
         |(preflight, reader, metadata, quote, plan, config, head)| {
             match SystemMemoryOwner::try_allocate_transaction(quote, || {
-                let tokenizer = ParakeetTdtTokenizer::from_metadata(&preflight.metadata)?;
+                let tokenizer =
+                    ParakeetTokenizer::from_metadata(&preflight.metadata, Parakeet::Tdt)?;
                 let tokenizer_bytes = tokenizer.retained_system_memory_bytes()?;
 
                 let encoder_weights = load_parakeet_tdt_encoder_weights(&reader, &metadata)
@@ -242,13 +244,7 @@ fn encoder_memory_plan(
 ) -> Result<FastConformerSystemMemoryPlan, SystemMemoryOwnerError> {
     plan_fastconformer_system_memory(
         tensor_index,
-        FastConformerMemoryTopology {
-            n_layers: metadata.n_layers,
-            hidden_size: metadata.hidden_size,
-            checkpoint_has_projection_biases: false,
-            bound_tail_weight: "enc.proj.weight",
-            retained_tail_bias: "enc.proj.bias",
-        },
+        Parakeet::Tdt.topology(metadata.n_layers, metadata.hidden_size),
     )
 }
 
@@ -358,13 +354,8 @@ impl TdtResources {
         let features = frontend
             .features_from_samples(samples)
             .map_err(|e| e.to_string())?;
-        let output = graph
-            .encode(&ParakeetTdtMelFeatures {
-                data: features.data,
-                n_frames: features.n_frames,
-                n_mels: features.n_mels,
-            })
-            .map_err(|e| e.to_string())?;
+        let output = graph.encode(&features).map_err(|e| e.to_string())?;
+        drop(features); // Release the mel buffer before predictor/joint execution.
         if output.joint_hidden != self.metadata.joint_hidden {
             return Err(format!(
                 "parakeet-tdt encoder emitted joint width {}, metadata declares {}",
@@ -445,7 +436,7 @@ fn qualified_cpu_pack(content_id: &str) -> bool {
     matches!(
         content_id,
         "sha256:fde514b45dbeabd17b24bd3cdcba8b65b4bbc1be4b04efe085cb43d7eebe32a9"
-            | "sha256:4416134e5f4d42690ecfe6b2be8c30fcb3186eb5491434195355a1597f497454"
+            | super::graph_config::V3_Q8_0
     )
 }
 
@@ -528,7 +519,8 @@ impl ParakeetTdtGgmlExecutor {
                     acquire_sealed_pack_weight_residency(source, "parakeet_tdt_weight_residency")?;
                 let metadata = parse_parakeet_tdt_execution_metadata(&preflight.metadata)
                     .map_err(|error| error.to_string())?;
-                let tokenizer = ParakeetTdtTokenizer::from_metadata(&preflight.metadata)?;
+                let tokenizer =
+                    ParakeetTokenizer::from_metadata(&preflight.metadata, Parakeet::Tdt)?;
                 Ok(LoadedModel {
                     preflight: preflight.clone(),
                     weights: CpuWeights {
@@ -820,6 +812,10 @@ mod tests {
             let entry = quants.iter().find(|q| q["quant"] == quant).unwrap();
             let sha = entry["sha256"].as_str().unwrap();
             assert_eq!(
+                format!("sha256:{sha}") == super::super::graph_config::V3_Q8_0,
+                quant == "q8_0"
+            );
+            assert_eq!(
                 qualified_cpu_pack(&format!("sha256:{sha}")),
                 expected,
                 "{quant}"
@@ -1053,9 +1049,20 @@ mod tests {
                 .map(|step| step.token_id)
                 .collect::<Vec<_>>()
         };
+        let cpu_steps = traced(GgmlCpuGraphBackend::Cpu, &cpu_candidate);
+        let placement = crate::GgmlExecutionTelemetryCollector::new();
+        let _placement_guard = placement.install();
+        let metal_steps = traced(GgmlCpuGraphBackend::Metal, &candidate);
+        assert_eq!(cpu_steps, metal_steps);
+        let metadata =
+            parse_parakeet_tdt_execution_metadata(&verified.preflight().metadata).unwrap();
+        assert!(metal_steps.contains(&metadata.blank_token_id));
+        let observed = placement.snapshot();
+        assert_eq!(observed.scheduler_graph_computes, 0);
         assert_eq!(
-            traced(GgmlCpuGraphBackend::Cpu, &cpu_candidate),
-            traced(GgmlCpuGraphBackend::Metal, &candidate)
+            observed.direct_graph_computes,
+            1 + metal_steps.len() as u64,
+            "one encoder submission plus one joint submission per selection, including blanks"
         );
     }
 }

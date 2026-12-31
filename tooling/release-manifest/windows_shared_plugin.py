@@ -13,7 +13,8 @@ HERE = Path(__file__).resolve()
 ROOT = HERE.parents[2]
 MATRIX = HERE.with_name("release_binaries_matrix.json")
 GGML = ROOT / "crates/openasr-core/third_party/openasr-ggml"
-SCREENED_GGML = "1b7fc2e968acd728a254926a97e673ce375e0942"
+# Pin the reviewed build surface, not the revision of unrelated local kernels.
+SCREENED_SURFACE = "443876d30ff1c527a970374338d1b9c7de90485f57bef9f180a82a1645312a55"
 # A new operator needs review before it can share generic device code.
 HIP_SOURCES = "dcfcff677805d33666e08e2d6cdb373d7ea4a382520ccb4963a01d34c4865211"
 GENERIC = ["gfx10-3-generic", "gfx11-generic", "gfx12-generic"]
@@ -181,7 +182,9 @@ def verify_pack(pack, provider, arches):
     data = json.loads((pack / "openasr-backend-build-v1.json").read_bytes())
     expected = build_targets(provider, arches)
     if (
-        data["target"] != "x86_64-pc-windows-msvc"
+        data.get("host_abi", {}).get("schema_version") != 4
+        or data["host_abi"].get("ggml_host_surface_sha256") != SCREENED_SURFACE
+        or data["target"] != "x86_64-pc-windows-msvc"
         or data["topology"] != "neutral-backend-dl"
         or not data["providers"][provider]
         or data["backend_targets"][provider] != expected
@@ -198,11 +201,8 @@ def verify_pack(pack, provider, arches):
 def build(provider, arches, out):
     if sys.platform != "win32" or " " in str(out) or ";" in str(out):
         raise ValueError("use a fresh Windows build path without spaces or semicolons")
-    rev = subprocess.check_output(
-        ["git", "-C", str(GGML), "rev-parse", "HEAD"], text=True
-    )
-    if rev.strip() != SCREENED_GGML:
-        raise ValueError("review the shared targets for this ggml revision")
+    if not (GGML / ".git").exists():
+        raise ValueError("use a clean ggml checkout")
     if subprocess.check_output(
         ["git", "-C", str(GGML), "status", "--porcelain", "--ignored", "--", "src"]
     ):
@@ -223,6 +223,7 @@ def build(provider, arches, out):
     env.update(
         CARGO_TARGET_DIR=str(out),
         OPENASR_GGML_NATIVE="0",
+        OPENASR_EXPECTED_GGML_HOST_SURFACE_SHA256=SCREENED_SURFACE,
         OPENASR_BACKEND_TOOLCHAIN_CONTRACT="msvc-v143",
     )
     env[f"OPENASR_{provider.upper()}_GPU_TARGETS"] = ";".join(arches)

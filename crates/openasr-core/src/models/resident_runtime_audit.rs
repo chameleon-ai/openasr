@@ -15,7 +15,7 @@
 //! - **K1 (keep quantized):** [`k1_host_f32_loader_sites_match_inventory`] locks
 //!   the set of source files that materialize a tensor to a host `Vec<f32>`
 //!   (via the reader's `host_tensor_f32_copy*` helpers) against the committed
-//!   inventory `docs/model-audits/host_f32_loader_sites.txt`. A new host-f32
+//!   inventory `crates/openasr-core/tests/fixtures/host_f32_loader_sites.txt`. A new host-f32
 //!   loader site turns CI red until it is added to the inventory -- which is the
 //!   point of human review: the reviewer certifies it loads only tensors that
 //!   legitimately stay f32/f16 (norms, biases, conv kernels, get_rows
@@ -67,7 +67,7 @@ use crate::models::family_source_gates::ProductionSyntax;
 /// The committed K1 inventory (see the file's own header for the contract).
 const HOST_F32_LOADER_SITES_INVENTORY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/model-audits/host_f32_loader_sites.txt"
+    "/../../crates/openasr-core/tests/fixtures/host_f32_loader_sites.txt"
 ));
 
 /// Reader helpers that materialize a tensor into a host `Vec<f32>`. Any source
@@ -246,7 +246,7 @@ const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
     (
         ResidentSurface::Auxiliary,
         "models/seq2seq_serve_batch.rs",
-        "ServeBatchOwner",
+        "ServeBatchWorker",
         ResidentSiteStatus::Active,
     ),
 ];
@@ -327,7 +327,9 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "models/qwen/forced_aligner_runtime.rs",
         "try_allocate_transaction",
     ),
-    ("models/qwen/kv_cache.rs", "try_allocate"),
+    ("nn/causal_lm/kv.rs", "try_allocate"),
+    // Test-only prefix forks also own a lease while the source remains live.
+    ("nn/causal_lm/kv/test_support.rs", "try_allocate"),
     ("models/sensevoice/executor.rs", "try_allocate_transaction"),
     ("models/s2t/executor.rs", "try_allocate_transaction"),
     ("models/system_memory_owner.rs", "try_allocate"),
@@ -676,7 +678,7 @@ fn k1_host_f32_loader_sites_match_inventory() {
     assert!(
         unlisted.is_empty(),
         "K1 keep-quantized gate: these source files materialize a tensor to host \
-         f32 but are NOT in docs/model-audits/host_f32_loader_sites.txt. Add each \
+         f32 but are NOT in crates/openasr-core/tests/fixtures/host_f32_loader_sites.txt. Add each \
          after certifying it loads only sanctioned f32/f16 tensors (norms, biases, \
          conv kernels, get_rows embeddings, positional tables) -- NEVER a rank-2 \
          mul_mat weight (bind those natively; see MODEL_ONBOARDING.md): {unlisted:?}"
@@ -684,7 +686,7 @@ fn k1_host_f32_loader_sites_match_inventory() {
     assert!(
         stale.is_empty(),
         "K1 keep-quantized gate: these inventory entries no longer call a host-f32 \
-         loader; remove the stale lines from docs/model-audits/host_f32_loader_sites.txt: \
+         loader; remove the stale lines from crates/openasr-core/tests/fixtures/host_f32_loader_sites.txt: \
          {stale:?}"
     );
 }

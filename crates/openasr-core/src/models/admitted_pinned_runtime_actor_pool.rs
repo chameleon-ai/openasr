@@ -1635,7 +1635,7 @@ mod tests {
                             move |()| {
                                 count.fetch_add(1, Ordering::SeqCst);
                                 let config =
-                                    crate::models::qwen::qwen_decoder_graph_config(backend);
+                                    crate::nn::causal_lm::qwen_decoder_graph_config(backend);
                                 assert_eq!(config.n_threads, Some(8));
                                 let runner =
                                     crate::ggml_runtime::GgmlCpuGraphRunner::new(config).unwrap();

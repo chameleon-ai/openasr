@@ -1,21 +1,8 @@
 //! firered-llm execution metadata parsed from the `.oasr` GGUF header.
 //!
-//! The encoder branch reuses `firered_aed`'s own key namespace
-//! (`firered.encoder.*` / `firered.audio.*` -- see `package_import`'s module
-//! doc), but `firered_aed::runtime_contract::parse_firered_aed_execution_metadata`
-//! cannot be reused as-is: it also requires `firered.decoder.*` /
-//! `firered.vocab_size` / `firered.{sos,eos,pad}_token_id` keys that only
-//! exist for the AED decoder branch, which this family has none of (LLM
-//! decode is Qwen2, not the AED Transformer decoder). This module parses just
-//! the encoder-relevant subset directly with the SAME key constants
-//! (`firered_aed::runtime_contract`'s `pub(crate)` `FIRERED_ENCODER_*_KEY`
-//! constants), then bridges into `firered_aed::encoder_graph`'s
-//! `FireRedAedExecutionMetadata` shape with inert placeholder values for the
-//! fields `FireRedEncoderGraphRuntime` never reads for an encoder-only run
-//! (`decoder_n_layers`/`decoder_ffn_dim`/`decoder_pe_len`/`vocab_size`/
-//! `sos_token_id`/`eos_token_id`/`pad_token_id` -- verified by reading
-//! `encoder_graph.rs`, which only ever touches `metadata.encoder_*` /
-//! `d_model` / `n_heads` / `head_dim` / `feature_dim` / `subsample_*`).
+//! The encoder branch uses the shared `firered.encoder.*` keys and
+//! [`FireRedEncoderMetadata`]. The adapter and Qwen2 decoder have separate,
+//! family-specific metadata; FireRed AED decoder keys are not required.
 //!
 //! Admission depth: `validate_runtime_pack_contract` checks the three metadata
 //! segments AND the complete runtime tensor set against the parsed geometry
@@ -29,20 +16,22 @@
 use thiserror::Error;
 
 use crate::GgufTensorIndex;
-use crate::models::firered_aed::runtime_contract::{
-    FIRERED_ENCODER_CONV_KERNEL_KEY, FIRERED_ENCODER_D_MODEL_KEY, FIRERED_ENCODER_FEATURE_DIM_KEY,
-    FIRERED_ENCODER_FFN_DIM_KEY, FIRERED_ENCODER_HEAD_DIM_KEY, FIRERED_ENCODER_N_HEADS_KEY,
-    FIRERED_ENCODER_N_LAYERS_KEY, FIRERED_ENCODER_PE_LEN_KEY,
-    FIRERED_ENCODER_SUBSAMPLE_CHANNELS_KEY, FIRERED_ENCODER_SUBSAMPLE_OUT_DIM_KEY,
-    FireRedAedExecutionMetadata,
+use crate::models::oasr_metadata::{
+    required_u32_scalar as u32_key, required_usize_scalar as usize_key,
 };
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_u64_scalar, u64_to_usize,
-    validate_bounded_usize, validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, validate_bounded_usize, validate_positive_usize,
 };
 use crate::models::tensor_binding::{
     TensorBindingDescriptor, TensorBindingDescriptorRequirement, render_shape,
     validate_tensor_binding_descriptors,
+};
+use crate::nn::firered_encoder_support::{
+    FIRERED_ENCODER_CONV_KERNEL_KEY, FIRERED_ENCODER_D_MODEL_KEY, FIRERED_ENCODER_FEATURE_DIM_KEY,
+    FIRERED_ENCODER_FFN_DIM_KEY, FIRERED_ENCODER_HEAD_DIM_KEY, FIRERED_ENCODER_N_HEADS_KEY,
+    FIRERED_ENCODER_N_LAYERS_KEY, FIRERED_ENCODER_PE_LEN_KEY,
+    FIRERED_ENCODER_SUBSAMPLE_CHANNELS_KEY, FIRERED_ENCODER_SUBSAMPLE_OUT_DIM_KEY,
+    FireRedEncoderMetadata,
 };
 
 use super::tensor_names::{
@@ -95,7 +84,7 @@ pub(crate) const FIRERED_LLM_SPEECH_TOKEN_ID_KEY: &str = "firered_llm.llm.speech
 /// Qwen2-7B-Instruct architecture (`config.json`'s `rope_theta` /
 /// `rms_norm_eps`, verified in `scratchpad/fr2/T1-findings.md`), not derived
 /// from the checkpoint -- the same "family constant, not a metadata key"
-/// convention `qwen::llm_transformer`'s `DEFAULT_RMS_NORM_EPSILON` /
+/// convention `nn::causal_lm`'s `DEFAULT_RMS_NORM_EPSILON` /
 /// `rope_theta: 1_000_000.0` already use for qwen3-asr.
 pub(crate) const FIRERED_LLM_ROPE_THETA: f32 = 1_000_000.0;
 pub(crate) const FIRERED_LLM_RMS_NORM_EPSILON: f32 = 1e-6;
@@ -122,29 +111,21 @@ pub(crate) struct FireRedLlmDecoderMetadata {
     pub speech_token_id: u32,
 }
 
-/// Parse the `firered.encoder.*` / `firered.audio.*` subset into the exact
-/// shape `firered_aed::encoder_graph::FireRedEncoderGraphRuntime::new` wants,
-/// so the encoder graph/weights code (architecturally identical, see this
-/// module's doc comment) can be reused byte-for-byte against a firered-llm
-/// pack's OWN `enc.*` tensors (never the published `firered-aed-l-v2` pack --
-/// the two families' encoder weights are independently trained, see
-/// `package_import`'s module doc).
+/// Parse the shared FireRed encoder geometry for this pack's own `enc.*`
+/// tensors. FireRed LLM and AED share a graph, not trained encoder weights.
 pub(crate) fn parse_firered_llm_encoder_metadata<M: ScalarMetadataView>(
     metadata: &M,
-) -> Result<FireRedAedExecutionMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let encoder_n_layers = usize_key(FIRERED_ENCODER_N_LAYERS_KEY)?;
-    let d_model = usize_key(FIRERED_ENCODER_D_MODEL_KEY)?;
-    let n_heads = usize_key(FIRERED_ENCODER_N_HEADS_KEY)?;
-    let head_dim = usize_key(FIRERED_ENCODER_HEAD_DIM_KEY)?;
-    let encoder_ffn_dim = usize_key(FIRERED_ENCODER_FFN_DIM_KEY)?;
-    let conv_kernel = usize_key(FIRERED_ENCODER_CONV_KERNEL_KEY)?;
-    let subsample_channels = usize_key(FIRERED_ENCODER_SUBSAMPLE_CHANNELS_KEY)?;
-    let subsample_out_dim = usize_key(FIRERED_ENCODER_SUBSAMPLE_OUT_DIM_KEY)?;
-    let feature_dim = usize_key(FIRERED_ENCODER_FEATURE_DIM_KEY)?;
-    let encoder_pe_len = usize_key(FIRERED_ENCODER_PE_LEN_KEY)?;
+) -> Result<FireRedEncoderMetadata, MetadataContractError> {
+    let encoder_n_layers = usize_key(metadata, FIRERED_ENCODER_N_LAYERS_KEY)?;
+    let d_model = usize_key(metadata, FIRERED_ENCODER_D_MODEL_KEY)?;
+    let n_heads = usize_key(metadata, FIRERED_ENCODER_N_HEADS_KEY)?;
+    let head_dim = usize_key(metadata, FIRERED_ENCODER_HEAD_DIM_KEY)?;
+    let encoder_ffn_dim = usize_key(metadata, FIRERED_ENCODER_FFN_DIM_KEY)?;
+    let conv_kernel = usize_key(metadata, FIRERED_ENCODER_CONV_KERNEL_KEY)?;
+    let subsample_channels = usize_key(metadata, FIRERED_ENCODER_SUBSAMPLE_CHANNELS_KEY)?;
+    let subsample_out_dim = usize_key(metadata, FIRERED_ENCODER_SUBSAMPLE_OUT_DIM_KEY)?;
+    let feature_dim = usize_key(metadata, FIRERED_ENCODER_FEATURE_DIM_KEY)?;
+    let encoder_pe_len = usize_key(metadata, FIRERED_ENCODER_PE_LEN_KEY)?;
 
     for (key, value) in [
         (FIRERED_ENCODER_N_LAYERS_KEY, encoder_n_layers),
@@ -281,7 +262,7 @@ pub(crate) fn parse_firered_llm_encoder_metadata<M: ScalarMetadataView>(
         });
     }
 
-    Ok(FireRedAedExecutionMetadata {
+    Ok(FireRedEncoderMetadata {
         encoder_n_layers,
         d_model,
         n_heads,
@@ -292,30 +273,14 @@ pub(crate) fn parse_firered_llm_encoder_metadata<M: ScalarMetadataView>(
         subsample_out_dim,
         feature_dim,
         encoder_pe_len,
-        // Inert placeholders: this family has no AED Transformer decoder, and
-        // `FireRedEncoderGraphRuntime` never reads these fields for an
-        // encoder-only run (verified against `encoder_graph.rs`). Kept
-        // internally consistent (positive, in-range) rather than zeroed, so a
-        // future accidental read fails on a wrong-looking value instead of a
-        // suspicious-looking zero.
-        decoder_n_layers: 1,
-        decoder_ffn_dim: 1,
-        decoder_pe_len: 1,
-        vocab_size: 1,
-        sos_token_id: 0,
-        eos_token_id: 0,
-        pad_token_id: 0,
     })
 }
 
 pub(crate) fn parse_firered_llm_adapter_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FireRedLlmAdapterMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let downsample_rate = usize_key(FIRERED_LLM_ADAPTER_DOWNSAMPLE_RATE_KEY)?;
-    let llm_dim = usize_key(FIRERED_LLM_ADAPTER_LLM_DIM_KEY)?;
+    let downsample_rate = usize_key(metadata, FIRERED_LLM_ADAPTER_DOWNSAMPLE_RATE_KEY)?;
+    let llm_dim = usize_key(metadata, FIRERED_LLM_ADAPTER_LLM_DIM_KEY)?;
     validate_positive_usize(downsample_rate, FIRERED_LLM_ADAPTER_DOWNSAMPLE_RATE_KEY)?;
     validate_positive_usize(llm_dim, FIRERED_LLM_ADAPTER_LLM_DIM_KEY)?;
     validate_bounded_usize(
@@ -337,24 +302,18 @@ pub(crate) fn parse_firered_llm_adapter_metadata<M: ScalarMetadataView>(
 pub(crate) fn parse_firered_llm_decoder_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FireRedLlmDecoderMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let u32_key = |key: &'static str| -> Result<u32, MetadataContractError> {
-        crate::models::runtime_contract::u64_to_u32(required_u64_scalar(metadata, key)?, key)
-    };
-    let n_layers = usize_key(FIRERED_LLM_LLM_N_LAYERS_KEY)?;
-    let d_model = usize_key(FIRERED_LLM_LLM_D_MODEL_KEY)?;
-    let n_heads = usize_key(FIRERED_LLM_LLM_N_HEADS_KEY)?;
-    let n_kv_heads = usize_key(FIRERED_LLM_LLM_N_KV_HEADS_KEY)?;
-    let head_dim = usize_key(FIRERED_LLM_LLM_HEAD_DIM_KEY)?;
-    let ffn_dim = usize_key(FIRERED_LLM_LLM_FFN_DIM_KEY)?;
-    let vocab_size = usize_key(FIRERED_LLM_LLM_VOCAB_SIZE_KEY)?;
-    let max_positions = usize_key(FIRERED_LLM_LLM_MAX_POSITIONS_KEY)?;
-    let chatml_im_start_token_id = u32_key(FIRERED_LLM_CHATML_IM_START_TOKEN_ID_KEY)?;
-    let chatml_im_end_token_id = u32_key(FIRERED_LLM_CHATML_IM_END_TOKEN_ID_KEY)?;
-    let endoftext_token_id = u32_key(FIRERED_LLM_ENDOFTEXT_TOKEN_ID_KEY)?;
-    let speech_token_id = u32_key(FIRERED_LLM_SPEECH_TOKEN_ID_KEY)?;
+    let n_layers = usize_key(metadata, FIRERED_LLM_LLM_N_LAYERS_KEY)?;
+    let d_model = usize_key(metadata, FIRERED_LLM_LLM_D_MODEL_KEY)?;
+    let n_heads = usize_key(metadata, FIRERED_LLM_LLM_N_HEADS_KEY)?;
+    let n_kv_heads = usize_key(metadata, FIRERED_LLM_LLM_N_KV_HEADS_KEY)?;
+    let head_dim = usize_key(metadata, FIRERED_LLM_LLM_HEAD_DIM_KEY)?;
+    let ffn_dim = usize_key(metadata, FIRERED_LLM_LLM_FFN_DIM_KEY)?;
+    let vocab_size = usize_key(metadata, FIRERED_LLM_LLM_VOCAB_SIZE_KEY)?;
+    let max_positions = usize_key(metadata, FIRERED_LLM_LLM_MAX_POSITIONS_KEY)?;
+    let chatml_im_start_token_id = u32_key(metadata, FIRERED_LLM_CHATML_IM_START_TOKEN_ID_KEY)?;
+    let chatml_im_end_token_id = u32_key(metadata, FIRERED_LLM_CHATML_IM_END_TOKEN_ID_KEY)?;
+    let endoftext_token_id = u32_key(metadata, FIRERED_LLM_ENDOFTEXT_TOKEN_ID_KEY)?;
+    let speech_token_id = u32_key(metadata, FIRERED_LLM_SPEECH_TOKEN_ID_KEY)?;
 
     for (key, value) in [
         (FIRERED_LLM_LLM_N_LAYERS_KEY, n_layers),
@@ -368,7 +327,7 @@ pub(crate) fn parse_firered_llm_decoder_metadata<M: ScalarMetadataView>(
     ] {
         validate_positive_usize(value, key)?;
     }
-    use crate::models::qwen::{
+    use crate::nn::causal_lm::{
         QWEN_DECODER_MAX_D_MODEL, QWEN_DECODER_MAX_FFN_DIM, QWEN_DECODER_MAX_HEAD_DIM,
         QWEN_DECODER_MAX_LAYERS, QWEN_DECODER_MAX_N_HEADS, QWEN_DECODER_MAX_VOCAB_SIZE,
     };
@@ -481,8 +440,8 @@ pub(crate) enum FireRedLlmRuntimeTensorContractError {
 /// Map firered-llm decoder metadata onto the shared Qwen-shaped geometry.
 pub(crate) fn firered_llm_qwen_decoder_geometry(
     decoder: &FireRedLlmDecoderMetadata,
-) -> crate::models::qwen::QwenDecoderContractGeometry {
-    crate::models::qwen::QwenDecoderContractGeometry {
+) -> crate::nn::causal_lm::QwenDecoderContractGeometry {
+    crate::nn::causal_lm::QwenDecoderContractGeometry {
         n_layers: decoder.n_layers,
         d_model: decoder.d_model,
         n_heads: decoder.n_heads,
@@ -499,9 +458,9 @@ pub(crate) fn firered_llm_qwen_decoder_geometry(
 /// shared contract field is `attn_output_name`.
 pub(crate) fn firered_llm_qwen_family_layer_names(
     layer: usize,
-) -> crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+) -> crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
     let names = qwen2_llm_layer_tensor_names(layer);
-    crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+    crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
         attn_norm_name: names.attn_norm_weight,
         attn_q_name: names.attn_q_weight,
         attn_k_name: names.attn_k_weight,
@@ -522,9 +481,9 @@ pub(crate) fn firered_llm_qwen_family_layer_names(
 /// Adapter-local Qwen2 profile for FireRedASR2-LLM: closed variant, layer
 /// names, and tail. It is immediately geometry-bound into the contract
 /// consumed by admission, planning, tail load, host quote, and compilation.
-pub(crate) fn firered_llm_qwen_decoder_profile() -> crate::models::qwen::QwenFamilyDecoderProfile {
-    crate::models::qwen::QwenFamilyDecoderProfile::new(
-        crate::models::qwen::QwenDecoderVariant::Qwen2,
+pub(crate) fn firered_llm_qwen_decoder_profile() -> crate::nn::causal_lm::QwenFamilyDecoderProfile {
+    crate::nn::causal_lm::QwenFamilyDecoderProfile::new(
+        crate::nn::causal_lm::QwenDecoderVariant::Qwen2,
         firered_llm_qwen_family_layer_names,
         firered_llm_qwen_decoder_tail_names(),
     )
@@ -536,8 +495,8 @@ pub(crate) fn firered_llm_qwen_decoder_profile() -> crate::models::qwen::QwenFam
 /// 3 = 12) cannot drift from FunASR-Nano / MOSS / MiMo.
 pub(crate) fn firered_llm_qwen_decoder_contract(
     decoder: &FireRedLlmDecoderMetadata,
-) -> Result<crate::models::qwen::QwenDecoderContract, FireRedLlmRuntimeTensorContractError> {
-    crate::models::qwen::QwenDecoderContract::bind(
+) -> Result<crate::nn::causal_lm::QwenDecoderContract, FireRedLlmRuntimeTensorContractError> {
+    crate::nn::causal_lm::QwenDecoderContract::bind(
         firered_llm_qwen_decoder_geometry(decoder),
         firered_llm_qwen_decoder_profile(),
     )
@@ -555,8 +514,8 @@ pub(crate) fn firered_llm_decoder_tensor_descriptors(
 /// Static tail tensor names shared by admission descriptors and the contract-
 /// projected tail loader. Keep this the single spelling source for FireRed2-LLM.
 pub(crate) fn firered_llm_qwen_decoder_tail_names()
--> crate::models::qwen::QwenDecoderTailTensorNames<'static> {
-    crate::models::qwen::QwenDecoderTailTensorNames {
+-> crate::nn::causal_lm::QwenDecoderTailTensorNames<'static> {
+    crate::nn::causal_lm::QwenDecoderTailTensorNames {
         output_norm: LLM_OUTPUT_NORM_WEIGHT,
         output_weight: Some(LLM_OUTPUT_WEIGHT),
         token_embd: LLM_TOKEN_EMBD_WEIGHT,
@@ -565,14 +524,14 @@ pub(crate) fn firered_llm_qwen_decoder_tail_names()
 
 /// The complete runtime-bound tensor set for one firered-llm pack, expressed
 /// against the three parsed metadata segments: fbank/CMVN frontend vectors,
-/// the `enc.*` Conformer branch (reused from `firered_aed`'s encoder graph),
+/// the shared FireRed `enc.*` Conformer branch,
 /// the `adapter.*` frame-stacking projector, and the `llm.*` Qwen2 decoder.
 /// Every tensor the executor/encoder/adapter/decoder graphs bind appears
 /// exactly once; the importer is the only writer, so this descriptor list and
 /// `package_import`'s tensor map are the two fail-closed ends of the same
 /// contract.
 pub(crate) fn firered_llm_runtime_tensor_binding_descriptors(
-    encoder: &FireRedAedExecutionMetadata,
+    encoder: &FireRedEncoderMetadata,
     adapter: &FireRedLlmAdapterMetadata,
     decoder: &FireRedLlmDecoderMetadata,
 ) -> Result<Vec<TensorBindingDescriptor>, FireRedLlmRuntimeTensorContractError> {
@@ -582,8 +541,7 @@ pub(crate) fn firered_llm_runtime_tensor_binding_descriptors(
     let subsample_channels = encoder.subsample_channels;
     let subsample_out_dim = encoder.subsample_out_dim;
     // FireRed AED/LLM encoder conv-module GLU: pw1 expands d_model -> 4*d_model,
-    // depthwise/ln stay on 2*d_model after the GLU split (same geometry as
-    // `firered_aed::runtime_contract` / `encoder_graph`).
+    // depthwise/ln stay on 2*d_model after the GLU split.
     let double_d_model = d_model
         .checked_mul(2)
         .ok_or_else(|| geometry_overflow("2 x encoder d_model"))?;
@@ -821,7 +779,7 @@ pub(crate) fn firered_llm_runtime_tensor_binding_descriptors(
 
 pub(crate) fn validate_firered_llm_runtime_tensors_with_index(
     index: &GgufTensorIndex,
-    encoder: &FireRedAedExecutionMetadata,
+    encoder: &FireRedEncoderMetadata,
     adapter: &FireRedLlmAdapterMetadata,
     decoder: &FireRedLlmDecoderMetadata,
 ) -> Result<(), FireRedLlmRuntimeTensorContractError> {

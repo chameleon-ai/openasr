@@ -55,6 +55,41 @@ impl WhisperMaterializedTensor {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NormPlan<T> {
+    pub weight: T,
+    pub bias: T,
+}
+
+pub(super) fn vector_shape_matches(dims: &[u64], hidden: usize) -> bool {
+    matches!(dims, [last] | [_, last] if *last == hidden as u64)
+}
+
+impl<T: Clone> NormPlan<T> {
+    pub(super) fn parse<E>(
+        weight: Option<&T>,
+        bias: Option<&T>,
+        hidden: usize,
+        dims: impl Fn(&T) -> &[u64],
+        missing: impl FnOnce() -> E,
+        invalid: impl FnOnce(&T, String) -> E,
+    ) -> Result<Self, E> {
+        let (weight, bias) = weight.zip(bias).ok_or_else(missing)?;
+        for tensor in [weight, bias] {
+            if !vector_shape_matches(dims(tensor), hidden) {
+                return Err(invalid(
+                    tensor,
+                    format!("expected rank-1 [hidden] or rank-2 [*, hidden={hidden}]"),
+                ));
+            }
+        }
+        Ok(Self {
+            weight: weight.clone(),
+            bias: bias.clone(),
+        })
+    }
+}
+
 // Each side maps these facts to its existing executor error and diagnostic.
 #[derive(Debug)]
 pub(super) enum WeightLoadError {
