@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-19T15:40:08+00:00",
+  "generated_at": "2026-12-31T20:55:13+00:00",
   "catalog_url": "https://catalog.openasr.org/v1/catalog.json",
   "models": [
     {
@@ -1062,9 +1062,9 @@
       "license_url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0/blob/48365bd792a8542f8a833ee468c261106a9dc80d/README.md",
       "license_class": "permissive",
       "hf_repo": "chameleon-ai/cohere-transcribe-2.0",
-      "hf_revision": "8b72a570fbc03117e06a6b33ebf936b046627d66",
+      "hf_revision": "30be306b20f1f18a81e4e996657f1b2fda3bfd92",
       "public": true,
-      "min_cli_version": "0.2.1",
+      "min_cli_version": "0.3.1",
       "recommended_quant": "q8_0",
       "pull_recommended": "cohere-transcribe-2.0:q8",
       "prose": {
@@ -1085,14 +1085,14 @@
           "suffix": "fp16",
           "pull": "cohere-transcribe-2.0:fp16",
           "filename": "cohere-transcribe-2.0-fp16.oasr",
-          "url": "https://huggingface.co/chameleon-ai/cohere-transcribe-2.0/resolve/8b72a570fbc03117e06a6b33ebf936b046627d66/cohere-transcribe-2.0-fp16.oasr",
-          "sha256": "35a3ac53bec2da85098ddae21690a57f54d5338cab9162bbc663cf1854a0f9cf",
-          "size_bytes": 4255182432,
+          "url": "https://huggingface.co/chameleon-ai/cohere-transcribe-2.0/resolve/30be306b20f1f18a81e4e996657f1b2fda3bfd92/cohere-transcribe-2.0-fp16.oasr",
+          "sha256": "4718796c598ef9dc93569b53cc8cef7ef37e2d5c6aa532200fd9f40948dae4a2",
+          "size_bytes": 4340725120,
           "recommended": false,
           "perf": {
-            "rtf_cpu": 0.18333073481818185,
-            "rtf_metal": 0.05753747354545455,
-            "peak_rss_bytes": 4447830016,
+            "rtf_cpu": 0.12578358327272726,
+            "rtf_metal": null,
+            "peak_rss_bytes": 4550361088,
             "jfk_wer_vs_fp16": 0.0
           }
         },
@@ -1101,14 +1101,14 @@
           "suffix": "q8",
           "pull": "cohere-transcribe-2.0:q8",
           "filename": "cohere-transcribe-2.0-q8_0.oasr",
-          "url": "https://huggingface.co/chameleon-ai/cohere-transcribe-2.0/resolve/8b72a570fbc03117e06a6b33ebf936b046627d66/cohere-transcribe-2.0-q8_0.oasr",
-          "sha256": "91b9bf389b51363e135440d11e8f738644c5ef798c779271a4687a36ff025828",
-          "size_bytes": 2485464672,
+          "url": "https://huggingface.co/chameleon-ai/cohere-transcribe-2.0/resolve/30be306b20f1f18a81e4e996657f1b2fda3bfd92/cohere-transcribe-2.0-q8_0.oasr",
+          "sha256": "b92ba385dce9b77d7d4c93585cebbf4329c4ee6814eafbff764a07229de360f3",
+          "size_bytes": 2571007360,
           "recommended": true,
           "perf": {
-            "rtf_cpu": 0.16645113254545454,
-            "rtf_metal": 0.053390098454545454,
-            "peak_rss_bytes": 2650292224,
+            "rtf_cpu": 0.11090228336363638,
+            "rtf_metal": null,
+            "peak_rss_bytes": 2780778496,
             "jfk_wer_vs_fp16": 0.0
           }
         },
@@ -1117,14 +1117,14 @@
           "suffix": "q4",
           "pull": "cohere-transcribe-2.0:q4",
           "filename": "cohere-transcribe-2.0-q4_k.oasr",
-          "url": "https://huggingface.co/chameleon-ai/cohere-transcribe-2.0/resolve/8b72a570fbc03117e06a6b33ebf936b046627d66/cohere-transcribe-2.0-q4_k.oasr",
-          "sha256": "2993966364a1c63b9fb8f45639ebe5ef0c349b2b96f817da6f3557f6669dfdc1",
-          "size_bytes": 1202465664,
+          "url": "https://huggingface.co/chameleon-ai/cohere-transcribe-2.0/resolve/30be306b20f1f18a81e4e996657f1b2fda3bfd92/cohere-transcribe-2.0-q4_k.oasr",
+          "sha256": "7909b9d7b1c842079e7a39c9e3d5ea42e99709a12bf564ad758379b9cc884c5d",
+          "size_bytes": 1288009152,
           "recommended": false,
           "perf": {
-            "rtf_cpu": 0.1686643068181818,
-            "rtf_metal": 0.05534318563636364,
-            "peak_rss_bytes": 1395376128,
+            "rtf_cpu": 0.07361504445454546,
+            "rtf_metal": null,
+            "peak_rss_bytes": 1504972800,
             "jfk_wer_vs_fp16": 0.0
           }
         }
@@ -1134,7 +1134,7 @@
       "speaker_source": "external",
       "word_timestamp_source": "forced_aligner",
       "upstream_release_date": "2026-12-04",
-      "min_core_version": "0.2.1"
+      "min_core_version": "0.3.1"
     },
     {
       "id": "cohere-transcribe-2.0-nano",

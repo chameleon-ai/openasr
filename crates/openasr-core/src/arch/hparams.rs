@@ -123,6 +123,14 @@ required_hparams! {
     COHERE_V2_AUDIO_N_FFT_KEY = "cohere_v2.audio.n_fft",
     COHERE_V2_AUDIO_HOP_LENGTH_KEY = "cohere_v2.audio.hop_length",
     COHERE_V2_AUDIO_WIN_LENGTH_KEY = "cohere_v2.audio.win_length",
+    COHERE_V2_ALIGNMENT_WORD_TIMESTAMP_LAYER_KEY = "cohere_v2.alignment.word_timestamp_layer",
+    COHERE_V2_ALIGNMENT_VOCAB_SIZE_KEY = "cohere_v2.alignment.vocab_size",
+    COHERE_V2_ALIGNMENT_WORD_BOUNDARY_LAYER_KEY = "cohere_v2.alignment.word_boundary_layer",
+    COHERE_V2_ALIGNMENT_HIDDEN_SIZE_KEY = "cohere_v2.alignment.hidden_size",
+    COHERE_V2_ALIGNMENT_KERNEL_SIZE_KEY = "cohere_v2.alignment.kernel_size",
+    COHERE_V2_ALIGNMENT_BOUNDARY_DILATIONS_KEY = "cohere_v2.alignment.word_boundary_dilations",
+    COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY = "cohere_v2.alignment_tokenizer.tokens",
+    COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY = "cohere_v2.alignment_tokenizer.merges",
 }
 
 // ── parakeet-ctc (FastConformer-CTC) hparam schema (goal-1) ──────────────────

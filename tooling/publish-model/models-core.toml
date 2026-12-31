@@ -105,8 +105,8 @@ recommended_quant = "q8_0"
 upstream_release_date = "2026-12-04"
 # Cohere Transcribe 2 is a new runtime family. Older clients must refuse the
 # catalog entry before pulling a pack they cannot dispatch.
-min_core_version = "0.2.1"
-min_cli_version = "0.2.1"
+min_core_version = "0.3.1"
+min_cli_version = "0.3.1"
 
 ["cohere-transcribe-2.0-nano"]
 family = "cohere-transcribe-v2"

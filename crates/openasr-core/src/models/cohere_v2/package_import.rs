@@ -19,7 +19,7 @@ use crate::models::local_source_import::{
 };
 use crate::models::oasr_metadata::{
     OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MODEL_KEY,
-    TOKENIZER_GGML_TOKENS_KEY,
+    TOKENIZER_GGML_TOKENS_KEY, insert_metadata_u32_array,
 };
 use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
@@ -28,6 +28,7 @@ pub type CohereV2RuntimeQuantizationMode = PackQuant;
 const CONFIG: &str = "config.json";
 const PROCESSOR: &str = "processor_config.json";
 const TOKENIZER: &str = "tokenizer.json";
+const ALIGNMENT_TOKENIZER: &str = "alignment_tokenizer/tokenizer.json";
 const WEIGHTS: &str = "model.safetensors";
 const FUSED_PROJECTIONS_LAYOUT_VERSION: u32 = 2;
 const COMPACT_CONFORMER_POINTWISE_LAYOUT_VERSION: u32 = 1;
@@ -62,6 +63,16 @@ struct Config {
     tie_word_embeddings: bool,
     encoder_config: Encoder,
     decoder_config: Decoder,
+    alignment_head_config: AlignmentHeadConfig,
+}
+#[derive(Deserialize)]
+struct AlignmentHeadConfig {
+    word_timestamp_layer: usize,
+    vocab_size: usize,
+    word_boundary_layer: usize,
+    hidden_size: usize,
+    kernel_size: usize,
+    word_boundary_dilations: Vec<usize>,
 }
 #[derive(Deserialize)]
 struct Encoder {
@@ -124,6 +135,15 @@ struct Tokenizer {
 struct TokenizerModel {
     vocab: BTreeMap<String, usize>,
 }
+#[derive(Deserialize)]
+struct AlignmentTokenizer {
+    model: AlignmentTokenizerModel,
+}
+#[derive(Deserialize)]
+struct AlignmentTokenizerModel {
+    vocab: BTreeMap<String, usize>,
+    merges: Vec<Vec<String>>,
+}
 
 pub fn convert_local_cohere_v2_source_to_runtime_pack(
     request: &CohereV2LocalSourceImportRequest,
@@ -149,6 +169,10 @@ pub fn convert_local_cohere_v2_source_to_runtime_pack(
     validate_config(&config, &processor.feature_extractor)?;
     let tokenizer: Tokenizer = read_source_json_file(&request.source_root, TOKENIZER)?;
     let tokens = vocab_tokens(&tokenizer.model.vocab, config.vocab_size)?;
+    let alignment_tokenizer: AlignmentTokenizer =
+        read_source_json_file(&request.source_root, ALIGNMENT_TOKENIZER)?;
+    let (alignment_tokens, alignment_merges) =
+        alignment_vocab_tokens(&alignment_tokenizer, config.alignment_head_config.vocab_size)?;
     let weights = SafetensorsFile::open(request.source_root.join(WEIGHTS))?;
     let tensors = fuse_new_layout_tensors(
         read_mapped_tensors(&weights, request.quantization)?,
@@ -164,6 +188,8 @@ pub fn convert_local_cohere_v2_source_to_runtime_pack(
             request,
             &model_id,
             &tokens,
+            &alignment_tokens,
+            &alignment_merges,
             request.quantization,
         )?,
         &tensors,
@@ -613,6 +639,13 @@ fn map_tensor(
         };
         return Ok(Some(mapped(format!("dec.blk.{layer}.{tail}"), shape)));
     }
+    // Alignment heads (word-timestamp CTC + word-boundary): keep the upstream
+    // `aux_ctc.*` names verbatim. `mapped` reverses dims into the ggml
+    // layout (conv kernels become [kernel, in, out]) and forces f32, matching
+    // the reference's fp32-strict alignment head.
+    if source.starts_with("aux_ctc.") {
+        return Ok(Some(mapped(source.to_string(), shape)));
+    }
     Ok(None)
 }
 fn mapped(name: String, shape: &[u64]) -> (String, Vec<u64>, bool) {
@@ -622,6 +655,7 @@ fn mapped(name: String, shape: &[u64]) -> (String, Vec<u64>, bool) {
     }
     let f32_required = name == "enc.final_norm.weight"
         || name == "dec.final_norm.weight"
+        || name.starts_with("aux_ctc.")
         || name.ends_with(".bias")
         || name.contains(".norm.")
         || name.contains(".q_norm.")
@@ -663,6 +697,10 @@ pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
         quantized_axis: QuantizedAxis::First,
     };
 fn classify_cohere_v2_quant_tensor_role(name: &str) -> TensorRole {
+    if name.starts_with("aux_ctc.") {
+        // Always written f32 (see `mapped`); never a quantization candidate.
+        return TensorRole::NonQuantizable;
+    }
     if is_request_quantizable_encoder_matrix(name) {
         TensorRole::RequestQuantizableAcousticMatrix
     } else if name.starts_with("enc.") && name.ends_with(".weight") {
@@ -718,6 +756,8 @@ fn metadata(
     req: &CohereV2LocalSourceImportRequest,
     model_id: &str,
     tokens: &[String],
+    alignment_tokens: &[String],
+    alignment_merges: &[String],
     quant: PackQuant,
 ) -> Result<BTreeMap<String, crate::ggml_runtime::GgufWriteValue>, LocalSourceImportError> {
     let e = &config.encoder_config;
@@ -737,6 +777,8 @@ fn metadata(
         .str("openasr.license.source", &req.license_source)
         .str(TOKENIZER_GGML_MODEL_KEY, "llama")
         .string_array(TOKENIZER_GGML_TOKENS_KEY, tokens)
+        .string_array(hparams::COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY, alignment_tokens)
+        .string_array(hparams::COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY, alignment_merges)
         .u32(
             hparams::COHERE_V2_VOCAB_SIZE_KEY,
             u("vocab_size", config.vocab_size)?,
@@ -838,6 +880,26 @@ fn metadata(
             u("audio window", processor.win_length)?,
         )
         .u32(
+            hparams::COHERE_V2_ALIGNMENT_WORD_TIMESTAMP_LAYER_KEY,
+            u("alignment word_timestamp_layer", config.alignment_head_config.word_timestamp_layer)?,
+        )
+        .u32(
+            hparams::COHERE_V2_ALIGNMENT_VOCAB_SIZE_KEY,
+            u("alignment vocab_size", config.alignment_head_config.vocab_size)?,
+        )
+        .u32(
+            hparams::COHERE_V2_ALIGNMENT_WORD_BOUNDARY_LAYER_KEY,
+            u("alignment word_boundary_layer", config.alignment_head_config.word_boundary_layer)?,
+        )
+        .u32(
+            hparams::COHERE_V2_ALIGNMENT_HIDDEN_SIZE_KEY,
+            u("alignment hidden_size", config.alignment_head_config.hidden_size)?,
+        )
+        .u32(
+            hparams::COHERE_V2_ALIGNMENT_KERNEL_SIZE_KEY,
+            u("alignment kernel_size", config.alignment_head_config.kernel_size)?,
+        )
+        .u32(
             COHERE_V2_FUSED_PROJECTIONS_LAYOUT_VERSION_KEY,
             FUSED_PROJECTIONS_LAYOUT_VERSION,
         );
@@ -847,7 +909,23 @@ fn metadata(
             COMPACT_CONFORMER_POINTWISE_LAYOUT_VERSION,
         );
     }
-    Ok(metadata.build_family_metadata())
+    let mut family_metadata = metadata.build_family_metadata();
+    let dilations: Vec<u32> = config
+        .alignment_head_config
+        .word_boundary_dilations
+        .iter()
+        .map(|dilation| {
+            u32::try_from(*dilation).map_err(|_| {
+                validate_error("cohere-v2 alignment boundary dilation does not fit u32")
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    insert_metadata_u32_array(
+        &mut family_metadata,
+        hparams::COHERE_V2_ALIGNMENT_BOUNDARY_DILATIONS_KEY,
+        &dilations,
+    );
+    Ok(family_metadata)
 }
 fn vocab_tokens(
     vocab: &BTreeMap<String, usize>,
@@ -872,6 +950,39 @@ fn vocab_tokens(
     }
     Ok(out)
 }
+
+/// Alignment-tokenizer vocab + merges, dense at `vocab_size` (the CTC head's
+/// class count). Unlike the decoder tokenizer, the alignment vocab is sparse:
+/// unused ids keep an empty-string slot so id -> token indexing stays exact.
+fn alignment_vocab_tokens(
+    tokenizer: &AlignmentTokenizer,
+    size: usize,
+) -> Result<(Vec<String>, Vec<String>), LocalSourceImportError> {
+    let mut out = vec![String::new(); size];
+    for (token, &id) in &tokenizer.model.vocab {
+        let slot = out.get_mut(id).ok_or_else(|| {
+            validate_error(format!(
+                "cohere-v2 alignment tokenizer id {id} exceeds vocab_size {size}"
+            ))
+        })?;
+        if !slot.is_empty() {
+            return Err(validate_error(format!(
+                "cohere-v2 alignment tokenizer duplicates id {id}"
+            )));
+        }
+        *slot = token.clone();
+    }
+    let mut merges = Vec::with_capacity(tokenizer.model.merges.len());
+    for pair in &tokenizer.model.merges {
+        let [left, right] = pair.as_slice() else {
+            return Err(validate_error(
+                "cohere-v2 alignment tokenizer merge must have exactly two pieces",
+            ));
+        };
+        merges.push(format!("{left} {right}"));
+    }
+    Ok((out, merges))
+}
 fn validate_config(c: &Config, p: &FeatureExtractor) -> Result<(), LocalSourceImportError> {
     for (n, v) in [
         ("vocab", c.vocab_size),
@@ -890,6 +1001,19 @@ fn validate_config(c: &Config, p: &FeatureExtractor) -> Result<(), LocalSourceIm
     }
     if p.sampling_rate == 0 {
         return Err(validate_error("cohere-v2 sample rate must be positive"));
+    }
+    let alignment = &c.alignment_head_config;
+    if alignment.vocab_size == 0
+        || alignment.hidden_size == 0
+        || alignment.kernel_size == 0
+        || alignment.word_boundary_dilations.is_empty()
+        || alignment.word_boundary_dilations.iter().any(|dilation| *dilation == 0)
+        || alignment.word_timestamp_layer >= c.encoder_config.num_hidden_layers
+        || alignment.word_boundary_layer >= c.encoder_config.num_hidden_layers
+    {
+        return Err(validate_error(
+            "cohere-v2 alignment_head_config is out of range for the encoder geometry",
+        ));
     }
     let e = &c.encoder_config;
     let d = &c.decoder_config;
@@ -1033,6 +1157,53 @@ mod tests {
             .unwrap(),
             Some(("dec.blk.1.cross.k.weight".into(), vec![1024, 512], false))
         );
+    }
+
+    #[test]
+    fn alignment_head_tensors_map_verbatim_with_reversed_dims_and_f32() {
+        assert_eq!(
+            map_tensor(
+                "aux_ctc.heads.8.net.1.weight",
+                &[14965, 1280, 1],
+                PackQuant::Q4_K,
+            )
+            .unwrap(),
+            Some(("aux_ctc.heads.8.net.1.weight".into(), vec![1, 1280, 14965], true))
+        );
+        assert_eq!(
+            map_tensor(
+                "aux_ctc.boundary_head.blocks.2.conv.weight",
+                &[256, 256, 5],
+                PackQuant::Q8_0,
+            )
+            .unwrap(),
+            Some((
+                "aux_ctc.boundary_head.blocks.2.conv.weight".into(),
+                vec![5, 256, 256],
+                true
+            ))
+        );
+        assert_eq!(
+            map_tensor("aux_ctc.boundary_head.sub", &[8, 256], PackQuant::Fp16).unwrap(),
+            Some(("aux_ctc.boundary_head.sub".into(), vec![256, 8], true))
+        );
+        assert_eq!(
+            classify_cohere_v2_quant_tensor_role("aux_ctc.heads.8.net.1.weight"),
+            TensorRole::NonQuantizable
+        );
+    }
+
+    #[test]
+    fn alignment_vocab_keeps_sparse_ids_as_empty_slots() {
+        let tokenizer = AlignmentTokenizer {
+            model: AlignmentTokenizerModel {
+                vocab: BTreeMap::from([("<unk>".to_string(), 0), ("▁".to_string(), 4)]),
+                merges: vec![vec!["▁".to_string(), "a".to_string()]],
+            },
+        };
+        let (tokens, merges) = alignment_vocab_tokens(&tokenizer, 5).unwrap();
+        assert_eq!(tokens, vec!["<unk>", "", "", "", "▁"]);
+        assert_eq!(merges, vec!["▁ a"]);
     }
 
     #[test]
