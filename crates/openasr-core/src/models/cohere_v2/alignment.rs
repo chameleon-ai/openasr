@@ -22,7 +22,6 @@ pub(super) enum CohereV2AlignmentError {
         repeats: usize,
     },
     NoAlignment,
-    InfeasibleBoundaries,
 }
 
 impl std::fmt::Display for CohereV2AlignmentError {
@@ -39,7 +38,6 @@ impl std::fmt::Display for CohereV2AlignmentError {
                 "{frames} CTC frames are too few for {labels} labels with {repeats} adjacent repeats"
             ),
             Self::NoAlignment => write!(f, "no valid CTC alignment"),
-            Self::InfeasibleBoundaries => write!(f, "infeasible word boundary placement"),
         }
     }
 }

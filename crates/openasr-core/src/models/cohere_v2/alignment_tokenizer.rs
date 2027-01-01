@@ -64,7 +64,6 @@ struct BpeTable {
     merges: Vec<CohereV2Merge>,
     merge_rank: BTreeMap<(u32, u32), (usize, u32)>,
     unknown_id: Option<u32>,
-    sparse: bool,
 }
 
 impl BpeTable {
@@ -157,7 +156,6 @@ impl BpeTable {
             merges,
             merge_rank,
             unknown_id,
-            sparse,
         })
     }
 
@@ -169,6 +167,7 @@ impl BpeTable {
             .filter(|token| !token.is_empty())
     }
 
+    #[cfg(test)]
     fn token_id(&self, token: &str) -> Option<u32> {
         self.token_to_id.get(token).copied()
     }
@@ -228,6 +227,7 @@ impl BpeTable {
         merge_symbols(&self.merge_rank, symbols)
     }
 
+    #[cfg(test)]
     fn decode(&self, ids: &[u32]) -> Result<String, CohereV2TokenizerError> {
         let mut pieces = Vec::<String>::new();
         let mut bytes = Vec::<u8>::new();
@@ -386,6 +386,7 @@ fn merge_symbols(
         .collect())
 }
 
+#[cfg(test)]
 fn parse_byte_fallback(token: &str) -> Option<u8> {
     if token.len() != 6 || !token.starts_with("<0x") || !token.ends_with('>') {
         return None;
@@ -427,10 +428,6 @@ impl CohereV2DecoderTokenizer {
         })
     }
 
-    pub(super) fn token_id(&self, token: &str) -> Option<u32> {
-        self.table.token_id(token)
-    }
-
     pub(super) fn token(&self, id: u32) -> Option<&str> {
         self.table.token(id)
     }
@@ -443,11 +440,6 @@ impl CohereV2DecoderTokenizer {
         normalized: &str,
     ) -> Result<Vec<u32>, CohereV2TokenizerError> {
         self.table.encode(normalized)
-    }
-
-    /// Decode with Replace(▁→space), ByteFallback, Fuse, Strip(start=1).
-    pub(super) fn decode_ids(&self, ids: &[u32]) -> Result<String, CohereV2TokenizerError> {
-        self.table.decode(ids)
     }
 
     /// Display a single decoder token/piece.  `convert_tokens_to_string` in
@@ -510,10 +502,12 @@ impl CohereV2AlignmentTokenizer {
         self.table.tokens.len()
     }
 
+    #[cfg(test)]
     pub(super) fn token(&self, id: u32) -> Option<&str> {
         self.table.token(id)
     }
 
+    #[cfg(test)]
     pub(super) fn token_id(&self, token: &str) -> Option<u32> {
         self.table.token_id(token)
     }
@@ -522,6 +516,7 @@ impl CohereV2AlignmentTokenizer {
         &self.table.merges
     }
 
+    #[cfg(test)]
     pub(super) fn encode_unit(&self, unit: &str) -> Result<Vec<u32>, CohereV2TokenizerError> {
         self.table.encode(unit)
     }
@@ -540,6 +535,7 @@ impl CohereV2AlignmentTokenizer {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn decode_ids(&self, ids: &[u32]) -> Result<String, CohereV2TokenizerError> {
         self.table.decode(ids)
     }
