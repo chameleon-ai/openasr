@@ -217,8 +217,11 @@ impl Batch {
             .map_err(fail)?
             .ok_or_else(|| fail("empty shared decoder"))?;
         let _guard = install_native_execution_context(shared);
-        let mut cache = prepare_decoder(owner, &encoded, self.shape)?;
-        drop(encoded);
+        let bridges = encoded
+            .into_iter()
+            .map(|state| state.encoded.bridge)
+            .collect::<Vec<_>>();
+        let mut cache = prepare_decoder(owner, &bridges, self.shape)?;
         crate::stage_timing::log_detail_event(
             "native_transcribe",
             format_args!("stage=cohere_v2_decode_batch lanes={}", ports.len()),

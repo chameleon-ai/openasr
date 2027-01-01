@@ -1,10 +1,13 @@
+use std::sync::Arc;
+
 use super::{
-    graph,
+    alignment, alignment_graph,
+    graph::{self, EncodedAudio},
     prepared_runtime::PreparedRuntime,
     runtime_contract::VOCAB_SIZE,
     weight_owner::{CohereV2WeightOwner, CohereV2WeightOwnerPool},
 };
-use crate::api::backend::Transcription;
+use crate::api::backend::{Transcription, WordTimestamp};
 use crate::audio::nemo_filterbank::{NemoMelFeatures, features_from_prepared_audio};
 use crate::ggml_runtime::{GgmlCpuGraphRunner, GgmlLoadedWeightContext};
 use crate::models::decode_policy_component_registry::{
@@ -183,8 +186,18 @@ fn transcribe(
         lane.backend(),
         &req.request_options,
     );
-    let input = SliceAudio { mel, state, shape };
-    let decode = move |decoder: &mut dyn Seq2SeqGreedyDecodeStepExecutor| {
+    let native_timestamps = req.request_options.word_timestamps && metadata.alignment.is_some();
+    let mel_frames = mel.n_frames;
+    let input = SliceAudio {
+        mel,
+        state,
+        shape,
+        native_timestamps,
+    };
+    let alignment_runtime = Arc::clone(&prepared);
+    let alignment_language = language.clone();
+    let decode = move |decoder: &mut dyn Seq2SeqGreedyDecodeStepExecutor,
+                       words_for_text: &dyn Fn(&str) -> Vec<WordTimestamp>| {
         let result = run_builtin_seq2seq_decode_policy(
             decode_policy_id,
             &conf,
@@ -206,12 +219,13 @@ fn transcribe(
             GgmlAsrExecutionError::executor_failed(EXECUTOR_ID, adapter_id, e.to_string())
         })?;
         let text = result.text.trim().to_owned();
+        let words = words_for_text(&text);
         Ok(GgmlAsrExecutionResult {
             transcription: Transcription::segment_if_nonempty(
                 text,
                 audio_duration_seconds,
-                Vec::new(),
-                language,
+                words,
+                language.clone(),
             ),
             carry_context: None,
             decode_truncation: result.stop_reason.into_decode_truncation(None),
@@ -227,23 +241,62 @@ fn transcribe(
     let owners = &executor.weight_owners;
     if ticket.is_none()
         && req.request_options.concurrent_slice_width > 1
+        && !native_timestamps
         && let Some(context) =
             crate::models::native_execution_services::current_native_execution_context()
                 .filter(|c| c.permits_shared_slices())
     {
         return executor
             .batch
-            .execute(req, lane, context, input, owners, decode);
+            .execute(req, lane, context, input, owners, move |decoder| {
+                decode(decoder, &|_| Vec::new())
+            });
     }
 
-    let finish = move |owner: &mut CohereV2WeightOwner, encoded: Vec<f32>| {
-        let cache = prepare_decoder(owner, &[encoded], shape)?;
-        decode(&mut Decoder {
-            runner: &mut owner.runner,
-            weights: &owner.weights,
-            cache,
-            evidence: None,
-        })
+    let finish = move |owner: &mut CohereV2WeightOwner, encoded: EncodedState| {
+        let EncodedState {
+            encoded,
+            alignment_logits,
+        } = encoded;
+        let word_timestamp_states = encoded.word_timestamp_states;
+        let cache = prepare_decoder(owner, &[encoded.bridge], shape)?;
+        let words_for_text = move |text: &str| -> Vec<WordTimestamp> {
+            let (Some(logits), Some(alignment_tokenizer)) = (
+                alignment_logits.as_ref(),
+                alignment_runtime.alignment_tokenizer.as_ref(),
+            ) else {
+                return Vec::new();
+            };
+            let Some(a) = alignment_runtime.metadata.alignment else {
+                return Vec::new();
+            };
+            let ctc_frames = word_timestamp_states.as_ref().map_or(0, |states| {
+                states.len() / alignment_runtime.metadata.encoder_d_model
+            });
+            alignment::word_timestamps(
+                text,
+                alignment_language.as_deref(),
+                alignment_tokenizer,
+                alignment_runtime.decoder_bpe.as_ref(),
+                &logits.ctc_logits,
+                ctc_frames,
+                a.vocab_size,
+                logits.boundary_logits.as_deref(),
+                mel_frames,
+                alignment_runtime.metadata.hop_length as f64
+                    / alignment_runtime.metadata.sample_rate_hz as f64,
+                alignment_runtime.metadata.encoder_subsampling_factor,
+            )
+        };
+        decode(
+            &mut Decoder {
+                runner: &mut owner.runner,
+                weights: &owner.weights,
+                cache,
+                evidence: None,
+            },
+            &words_for_text,
+        )
     };
     if let Some(ticket) = ticket {
         use crate::models::native_execution_services::session::Stage;
@@ -272,10 +325,16 @@ fn transcribe(
         .map_err(|e| fail(e.to_string()))?
 }
 
+struct EncodedState {
+    encoded: EncodedAudio,
+    alignment_logits: Option<alignment_graph::AlignmentHeadLogits>,
+}
+
 struct SliceAudio {
     shape: super::capacity::CacheShape,
     mel: NemoMelFeatures,
     state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
+    native_timestamps: bool,
 }
 
 fn graph_error(error: crate::ggml_runtime::GgmlCpuGraphError) -> GgmlAsrExecutionError {
@@ -283,22 +342,50 @@ fn graph_error(error: crate::ggml_runtime::GgmlCpuGraphError) -> GgmlAsrExecutio
 }
 
 impl SliceAudio {
-    fn encode(self, owner: &mut CohereV2WeightOwner) -> Result<Vec<f32>, GgmlAsrExecutionError> {
-        let Self { mel, state, shape } = self;
+    fn encode(
+        self,
+        owner: &mut CohereV2WeightOwner,
+    ) -> Result<EncodedState, GgmlAsrExecutionError> {
+        let Self {
+            mel,
+            state,
+            shape,
+            native_timestamps,
+        } = self;
         let metadata = shape.model;
         let CohereV2WeightOwner { runner, weights } = owner;
         weights.record_receipt_reuse();
-        let encoded = graph::encode(
-            runner,
-            weights,
-            &mel.data,
-            mel.n_frames,
-            metadata.encoder_d_model,
-            metadata.encoder_layers,
-            metadata.fused_projections,
-        )
-        .map_err(graph_error)?;
-        if state.cross_attention.logical_positions != encoded.len() / metadata.decoder_d_model
+        let want_alignment = native_timestamps.then_some(()).and(metadata.alignment);
+        let encoded = if let Some(alignment) = want_alignment {
+            graph::encode_with_alignment(
+                runner,
+                weights,
+                &mel.data,
+                mel.n_frames,
+                metadata.encoder_d_model,
+                metadata.encoder_layers,
+                metadata.fused_projections,
+                alignment,
+            )
+            .map_err(graph_error)?
+        } else {
+            EncodedAudio {
+                bridge: graph::encode(
+                    runner,
+                    weights,
+                    &mel.data,
+                    mel.n_frames,
+                    metadata.encoder_d_model,
+                    metadata.encoder_layers,
+                    metadata.fused_projections,
+                )
+                .map_err(graph_error)?,
+                word_timestamp_states: None,
+                word_boundary_states: None,
+            }
+        };
+        if state.cross_attention.logical_positions
+            != encoded.bridge.len() / metadata.decoder_d_model
             || state.self_attention.resident_positions != graph::MAX_POSITIONS
         {
             return Err(GgmlAsrExecutionError::executor_failed(
@@ -307,7 +394,27 @@ impl SliceAudio {
                 "Cohere v2 decoded state and planned frame counts disagree",
             ));
         }
-        Ok(encoded)
+        // Alignment heads are best-effort: a head failure degrades to no words
+        // instead of abandoning an otherwise valid transcription.
+        let alignment_logits = match (want_alignment, &encoded.word_timestamp_states) {
+            (Some(alignment), Some(ctc_states)) => alignment_graph::alignment_logits(
+                runner,
+                weights,
+                alignment,
+                metadata.encoder_d_model,
+                metadata.hop_length,
+                mel.n_frames,
+                &mel.data,
+                ctc_states,
+                encoded.word_boundary_states.as_deref(),
+            )
+            .ok(),
+            _ => None,
+        };
+        Ok(EncodedState {
+            encoded,
+            alignment_logits,
+        })
     }
 }
 

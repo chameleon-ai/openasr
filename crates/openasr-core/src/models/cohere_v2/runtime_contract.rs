@@ -10,6 +10,10 @@ use thiserror::Error;
 
 use super::package_import::TENSOR_QUANTIZATION_CONTRACT;
 use crate::arch::hparams::{
+    COHERE_V2_ALIGNMENT_BOUNDARY_DILATIONS_KEY, COHERE_V2_ALIGNMENT_HIDDEN_SIZE_KEY,
+    COHERE_V2_ALIGNMENT_KERNEL_SIZE_KEY, COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY,
+    COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY, COHERE_V2_ALIGNMENT_VOCAB_SIZE_KEY,
+    COHERE_V2_ALIGNMENT_WORD_BOUNDARY_LAYER_KEY, COHERE_V2_ALIGNMENT_WORD_TIMESTAMP_LAYER_KEY,
     COHERE_V2_ARCHITECTURE_VALUE, COHERE_V2_AUDIO_HOP_LENGTH_KEY, COHERE_V2_AUDIO_MELS_COUNT_KEY,
     COHERE_V2_AUDIO_N_FFT_KEY, COHERE_V2_AUDIO_SAMPLE_RATE_KEY, COHERE_V2_AUDIO_WIN_LENGTH_KEY,
     COHERE_V2_DECODER_BOS_TOKEN_ID_KEY, COHERE_V2_DECODER_D_MODEL_KEY,
@@ -54,6 +58,24 @@ const MAX_MELS: usize = 4_096;
 const MAX_CONTEXT: usize = 1_048_576;
 pub(super) const VOCAB_SIZE: usize = 16_384;
 const MAX_SUBSAMPLING_CHANNELS: usize = 16_384;
+const MAX_ALIGNMENT_VOCAB_SIZE: usize = 1_048_576;
+const MAX_ALIGNMENT_HIDDEN_SIZE: usize = 16_384;
+const MAX_ALIGNMENT_KERNEL_SIZE: usize = 1_024;
+const OFFICIAL_ALIGNMENT_DILATIONS: [usize; 4] = [1, 2, 4, 8];
+const OFFICIAL_ALIGNMENT_VOCAB_SIZE: usize = 14_965;
+const OFFICIAL_ALIGNMENT_HIDDEN_SIZE: usize = 256;
+const OFFICIAL_ALIGNMENT_KERNEL_SIZE: usize = 5;
+const AUX_CTC_PREFIX: &str = "aux_ctc.";
+const ALIGNMENT_METADATA_KEYS: [&str; 8] = [
+    COHERE_V2_ALIGNMENT_WORD_TIMESTAMP_LAYER_KEY,
+    COHERE_V2_ALIGNMENT_VOCAB_SIZE_KEY,
+    COHERE_V2_ALIGNMENT_WORD_BOUNDARY_LAYER_KEY,
+    COHERE_V2_ALIGNMENT_HIDDEN_SIZE_KEY,
+    COHERE_V2_ALIGNMENT_KERNEL_SIZE_KEY,
+    COHERE_V2_ALIGNMENT_BOUNDARY_DILATIONS_KEY,
+    COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY,
+    COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY,
+];
 
 // Verified against both official checkpoint tokenizers:
 // CohereLabs/cohere-transcribe-2.0@48365bd792a8542f8a833ee468c261106a9dc80d
@@ -87,6 +109,16 @@ const OFFICIAL_TOKENIZER_ENTRIES: &[(usize, &str)] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CohereV2AlignmentMetadata {
+    pub word_timestamp_layer: usize,
+    pub vocab_size: usize,
+    pub word_boundary_layer: usize,
+    pub hidden_size: usize,
+    pub kernel_size: usize,
+    pub boundary_dilations: [usize; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CohereV2ExecutionMetadata {
     /// `false` is the pre-fusion layout for already-published local packs.
     /// Layout versions 1 and 2 fuse encoder/FFN projections and fold batch norm.
@@ -94,6 +126,7 @@ pub(crate) struct CohereV2ExecutionMetadata {
     /// Layout version 2 additionally fuses decoder self QKV and cross KV.
     pub fused_decoder_attention: bool,
     pub compact_conformer_pointwise: bool,
+    pub alignment: Option<CohereV2AlignmentMetadata>,
     pub vocab_size: usize,
     pub encoder_layers: usize,
     pub encoder_d_model: usize,
@@ -152,6 +185,182 @@ pub(crate) enum CohereV2RuntimeContractError {
     RedundantTensor { name: String },
 }
 
+fn parse_alignment_metadata<M: ScalarMetadataView>(
+    metadata: &M,
+) -> Result<Option<CohereV2AlignmentMetadata>, CohereV2RuntimeContractError> {
+    let present = ALIGNMENT_METADATA_KEYS
+        .iter()
+        .filter(|key| metadata.has_key(key))
+        .count();
+    if present == 0 {
+        return Ok(None);
+    }
+    if present != ALIGNMENT_METADATA_KEYS.len() {
+        return invalid(
+            COHERE_V2_ALIGNMENT_WORD_TIMESTAMP_LAYER_KEY,
+            "alignment metadata must be complete, including tokenizer tokens and merges",
+        );
+    }
+    let word_timestamp_layer = required_usize(
+        metadata,
+        COHERE_V2_ALIGNMENT_WORD_TIMESTAMP_LAYER_KEY,
+        MAX_LAYERS,
+    )?;
+    let vocab_size = required_usize(
+        metadata,
+        COHERE_V2_ALIGNMENT_VOCAB_SIZE_KEY,
+        MAX_ALIGNMENT_VOCAB_SIZE,
+    )?;
+    let word_boundary_layer = required_usize(
+        metadata,
+        COHERE_V2_ALIGNMENT_WORD_BOUNDARY_LAYER_KEY,
+        MAX_LAYERS,
+    )?;
+    let hidden_size = required_usize(
+        metadata,
+        COHERE_V2_ALIGNMENT_HIDDEN_SIZE_KEY,
+        MAX_ALIGNMENT_HIDDEN_SIZE,
+    )?;
+    let kernel_size = required_usize(
+        metadata,
+        COHERE_V2_ALIGNMENT_KERNEL_SIZE_KEY,
+        MAX_ALIGNMENT_KERNEL_SIZE,
+    )?;
+    let values = metadata
+        .get_u32_array(COHERE_V2_ALIGNMENT_BOUNDARY_DILATIONS_KEY)
+        .ok_or_else(|| CohereV2RuntimeContractError::InvalidMetadataValue {
+            key: COHERE_V2_ALIGNMENT_BOUNDARY_DILATIONS_KEY,
+            reason: "expected a u32 array".to_string(),
+        })?;
+    if values.len() != OFFICIAL_ALIGNMENT_DILATIONS.len()
+        || values
+            .iter()
+            .zip(OFFICIAL_ALIGNMENT_DILATIONS)
+            .any(|(actual, expected)| *actual as usize != expected)
+    {
+        return invalid(
+            COHERE_V2_ALIGNMENT_BOUNDARY_DILATIONS_KEY,
+            "expected [1, 2, 4, 8]",
+        );
+    }
+    if vocab_size != OFFICIAL_ALIGNMENT_VOCAB_SIZE
+        || hidden_size != OFFICIAL_ALIGNMENT_HIDDEN_SIZE
+        || kernel_size != OFFICIAL_ALIGNMENT_KERNEL_SIZE
+        || word_timestamp_layer >= 48
+        || word_boundary_layer >= 48
+    {
+        return invalid(
+            COHERE_V2_ALIGNMENT_VOCAB_SIZE_KEY,
+            "alignment head does not match the published Cohere v2 geometry",
+        );
+    }
+    Ok(Some(CohereV2AlignmentMetadata {
+        word_timestamp_layer,
+        vocab_size,
+        word_boundary_layer,
+        hidden_size,
+        kernel_size,
+        boundary_dilations: OFFICIAL_ALIGNMENT_DILATIONS,
+    }))
+}
+
+fn validate_alignment_tokenizer<M: ScalarMetadataView>(
+    metadata: &M,
+    alignment: CohereV2AlignmentMetadata,
+) -> Result<(), CohereV2RuntimeContractError> {
+    let tokens = metadata
+        .get_string_array(COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY)
+        .ok_or_else(|| CohereV2RuntimeContractError::InvalidMetadataValue {
+            key: COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY,
+            reason: "expected a string array".to_string(),
+        })?;
+    if tokens.len() != alignment.vocab_size {
+        return invalid(
+            COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY,
+            "alignment token count must equal alignment vocab_size",
+        );
+    }
+    let mut unique = BTreeSet::new();
+    for token in &tokens {
+        if token.is_empty() {
+            continue;
+        }
+        if !unique.insert(token.as_str()) {
+            return invalid(
+                COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY,
+                "alignment token contents must be unique",
+            );
+        }
+    }
+    if tokens.last().map(String::as_str) != Some("▁") {
+        return invalid(
+            COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY,
+            "the final alignment class must be the blank token '▁'",
+        );
+    }
+    for (id, token) in tokens.iter().enumerate() {
+        if !token.is_empty() && !valid_alignment_token(token) {
+            return invalid(
+                COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY,
+                &format!("invalid alignment token at id {id}: {token:?}"),
+            );
+        }
+    }
+    let merges = metadata
+        .get_string_array(COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY)
+        .ok_or_else(|| CohereV2RuntimeContractError::InvalidMetadataValue {
+            key: COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY,
+            reason: "expected a string array".to_string(),
+        })?;
+    if merges.len() > 2_000_000 {
+        return invalid(
+            COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY,
+            "alignment merge table is too large",
+        );
+    }
+    let mut merge_pairs = BTreeSet::new();
+    for merge in merges.iter().map(String::as_str) {
+        let mut parts = merge.split(' ');
+        let (Some(left), Some(right), None) = (parts.next(), parts.next(), parts.next()) else {
+            return invalid(
+                COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY,
+                "each alignment merge must contain exactly two nonempty pieces",
+            );
+        };
+        if left.is_empty() || right.is_empty() || !unique.contains(left) || !unique.contains(right)
+        {
+            return invalid(
+                COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY,
+                "alignment merge pieces must be nonempty vocabulary tokens",
+            );
+        }
+        if !unique.contains(format!("{left}{right}").as_str()) {
+            return invalid(
+                COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY,
+                "alignment merge output is not in vocabulary",
+            );
+        }
+        if !merge_pairs.insert((left, right)) {
+            return invalid(
+                COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY,
+                "alignment merge table contains duplicates",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn valid_alignment_token(token: &str) -> bool {
+    let trimmed = token.strip_prefix('▁').unwrap_or(token);
+    if let Some(byte) = trimmed
+        .strip_prefix("<0x")
+        .and_then(|tail| tail.strip_suffix('>'))
+    {
+        return byte.len() == 2 && byte.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    !trimmed.contains([' ', '\n', '\r', '\t'])
+}
+
 pub(crate) fn parse_cohere_v2_execution_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<CohereV2ExecutionMetadata, CohereV2RuntimeContractError> {
@@ -192,6 +401,10 @@ pub(crate) fn parse_cohere_v2_execution_metadata<M: ScalarMetadataView>(
             );
         }
     };
+    let alignment = parse_alignment_metadata(metadata)?;
+    if let Some(alignment) = alignment {
+        validate_alignment_tokenizer(metadata, alignment)?;
+    }
     let vocab_size = required_usize(metadata, COHERE_V2_VOCAB_SIZE_KEY, usize::MAX)?;
     let encoder_layers = required_usize(metadata, COHERE_V2_ENCODER_LAYERS_KEY, MAX_LAYERS)?;
     let encoder_d_model = required_usize(metadata, COHERE_V2_ENCODER_D_MODEL_KEY, MAX_D_MODEL)?;
@@ -307,10 +520,22 @@ pub(crate) fn parse_cohere_v2_execution_metadata<M: ScalarMetadataView>(
             "must match the published cohere-transcribe-2.0 or cohere-transcribe-2.0-nano geometry and control-token contract",
         );
     }
+    if let Some(alignment) = alignment {
+        let expected_boundary_layer = if full { 24 } else { 18 };
+        if alignment.word_timestamp_layer != 8
+            || alignment.word_boundary_layer != expected_boundary_layer
+        {
+            return invalid(
+                COHERE_V2_ALIGNMENT_WORD_BOUNDARY_LAYER_KEY,
+                "alignment taps must be block 8 and block 24 (2B) or block 18 (Nano)",
+            );
+        }
+    }
     Ok(CohereV2ExecutionMetadata {
         fused_projections,
         fused_decoder_attention,
         compact_conformer_pointwise,
+        alignment,
         vocab_size,
         encoder_layers,
         encoder_d_model,
@@ -362,7 +587,10 @@ pub(crate) fn validate_cohere_v2_runtime_tensors_with_index(
     index: &GgufTensorIndex,
     metadata: CohereV2ExecutionMetadata,
 ) -> Result<(), CohereV2RuntimeContractError> {
-    let required = required_tensors(metadata, pre_out_width(metadata)?);
+    let mut required = required_tensors(metadata, pre_out_width(metadata)?);
+    if metadata.alignment.is_some() {
+        required.extend(alignment_tensors(metadata));
+    }
     validate_named_tensors(
         index,
         required
@@ -372,7 +600,7 @@ pub(crate) fn validate_cohere_v2_runtime_tensors_with_index(
             name: name.to_string(),
         },
         |tensor, expected| {
-            if tensor.dims != expected.dims {
+            if !stored_dims_match(&tensor.dims, &expected.dims) {
                 return Err(CohereV2RuntimeContractError::InvalidTensorShape {
                     name: expected.name.clone(),
                     shape: render_shape(&tensor.dims),
@@ -382,6 +610,23 @@ pub(crate) fn validate_cohere_v2_runtime_tensors_with_index(
             validate_type(tensor, expected.ty)
         },
     )?;
+    let alignment_present = index
+        .tensors()
+        .iter()
+        .any(|tensor| tensor.name.starts_with(AUX_CTC_PREFIX));
+    if alignment_present != metadata.alignment.is_some() {
+        let name = if alignment_present {
+            index
+                .tensors()
+                .iter()
+                .find(|tensor| tensor.name.starts_with(AUX_CTC_PREFIX))
+                .map(|tensor| tensor.name.clone())
+                .unwrap_or_default()
+        } else {
+            format!("{}.net.1.weight", alignment_head_prefix(metadata))
+        };
+        return Err(CohereV2RuntimeContractError::MissingRequiredTensor { name });
+    }
     if metadata.fused_projections {
         for name in redundant_legacy_tensors(metadata) {
             if index.get(&name).is_some() {
@@ -390,6 +635,15 @@ pub(crate) fn validate_cohere_v2_runtime_tensors_with_index(
         }
     }
     Ok(())
+}
+
+/// GGUF tensor ranks may retain trailing unit axes even when the graph view
+/// uses a lower-rank tensor. Accept only that representation difference.
+fn stored_dims_match(actual: &[u64], expected: &[u64]) -> bool {
+    actual == expected
+        || (actual.len() > expected.len()
+            && actual[..expected.len()] == *expected
+            && actual[expected.len()..].iter().all(|dim| *dim == 1))
 }
 
 fn pre_out_width(
@@ -684,6 +938,83 @@ fn required_tensors(m: CohereV2ExecutionMetadata, pre: usize) -> Vec<RequiredTen
     out
 }
 
+fn alignment_head_prefix(m: CohereV2ExecutionMetadata) -> String {
+    format!(
+        "aux_ctc.heads.{}",
+        m.alignment
+            .map(|alignment| alignment.word_timestamp_layer)
+            .unwrap_or(8)
+    )
+}
+
+fn alignment_tensors(m: CohereV2ExecutionMetadata) -> Vec<RequiredTensor> {
+    let Some(a) = m.alignment else {
+        return Vec::new();
+    };
+    let d = m.encoder_d_model as u64;
+    let h = a.hidden_size as u64;
+    let k = a.kernel_size as u64;
+    let prefix = format!("aux_ctc.heads.{}", a.word_timestamp_layer);
+    let boundary = "aux_ctc.boundary_head";
+    let mut out = vec![
+        tensor(
+            format!("{prefix}.net.1.weight"),
+            vec![1, d, a.vocab_size as u64],
+            TensorTypeRule::F32,
+        ),
+        tensor(
+            format!("{prefix}.net.1.bias"),
+            vec![a.vocab_size as u64],
+            TensorTypeRule::F32,
+        ),
+        tensor(
+            format!("{boundary}.enc_proj.weight"),
+            vec![d, h],
+            TensorTypeRule::F32,
+        ),
+        tensor(
+            format!("{boundary}.enc_proj.bias"),
+            vec![h],
+            TensorTypeRule::F32,
+        ),
+        tensor(format!("{boundary}.sub"), vec![h, 8], TensorTypeRule::F32),
+        tensor(
+            format!("{boundary}.mel_proj.weight"),
+            vec![k, m.n_mels as u64, h],
+            TensorTypeRule::F32,
+        ),
+        tensor(
+            format!("{boundary}.mel_proj.bias"),
+            vec![h],
+            TensorTypeRule::F32,
+        ),
+        tensor(
+            format!("{boundary}.out.weight"),
+            vec![1, h, 2],
+            TensorTypeRule::F32,
+        ),
+        tensor(format!("{boundary}.out.bias"), vec![2], TensorTypeRule::F32),
+    ];
+    for block in 0..a.boundary_dilations.len() {
+        let p = format!("{boundary}.blocks.{block}");
+        for name in ["norm.weight", "norm.bias", "conv.bias", "pw.bias"] {
+            out.push(tensor(format!("{p}.{name}"), vec![h], TensorTypeRule::F32));
+        }
+        out.push(tensor(
+            format!("{p}.conv.weight"),
+            vec![k, h, h],
+            TensorTypeRule::F32,
+        ));
+        out.push(tensor(
+            format!("{p}.pw.weight"),
+            vec![1, h, h],
+            TensorTypeRule::F32,
+        ));
+    }
+    debug_assert_eq!(out.len(), 33);
+    out
+}
+
 fn redundant_legacy_tensors(m: CohereV2ExecutionMetadata) -> Vec<String> {
     let mut names = Vec::new();
     for layer in 0..m.encoder_layers {
@@ -878,7 +1209,11 @@ mod tests {
         .collect()
     }
     fn index(m: CohereV2ExecutionMetadata) -> GgufTensorIndex {
-        let tensors = required_tensors(m, pre_out_width(m).unwrap())
+        let mut required = required_tensors(m, pre_out_width(m).unwrap());
+        if m.alignment.is_some() {
+            required.extend(alignment_tensors(m));
+        }
+        let tensors = required
             .into_iter()
             .enumerate()
             .map(|(i, t)| GgufTensorMetadata {
@@ -910,6 +1245,222 @@ mod tests {
             tokens[id] = token.to_owned();
         }
         tokens
+    }
+
+    fn alignment_metadata_values() -> BTreeMap<String, GgufMetadataValue> {
+        let mut tokens = vec![String::new(); OFFICIAL_ALIGNMENT_VOCAB_SIZE];
+        tokens[0] = "a".to_string();
+        tokens[1] = "b".to_string();
+        tokens[2] = "ab".to_string();
+        tokens[OFFICIAL_ALIGNMENT_VOCAB_SIZE - 1] = "▁".to_string();
+        BTreeMap::from([
+            (
+                COHERE_V2_ALIGNMENT_WORD_TIMESTAMP_LAYER_KEY.to_string(),
+                GgufMetadataValue::U32(8),
+            ),
+            (
+                COHERE_V2_ALIGNMENT_VOCAB_SIZE_KEY.to_string(),
+                GgufMetadataValue::U32(OFFICIAL_ALIGNMENT_VOCAB_SIZE as u32),
+            ),
+            (
+                COHERE_V2_ALIGNMENT_WORD_BOUNDARY_LAYER_KEY.to_string(),
+                GgufMetadataValue::U32(24),
+            ),
+            (
+                COHERE_V2_ALIGNMENT_HIDDEN_SIZE_KEY.to_string(),
+                GgufMetadataValue::U32(OFFICIAL_ALIGNMENT_HIDDEN_SIZE as u32),
+            ),
+            (
+                COHERE_V2_ALIGNMENT_KERNEL_SIZE_KEY.to_string(),
+                GgufMetadataValue::U32(OFFICIAL_ALIGNMENT_KERNEL_SIZE as u32),
+            ),
+            (
+                COHERE_V2_ALIGNMENT_BOUNDARY_DILATIONS_KEY.to_string(),
+                GgufMetadataValue::U32Array(vec![1, 2, 4, 8]),
+            ),
+            (
+                COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY.to_string(),
+                GgufMetadataValue::StringArray(tokens),
+            ),
+            (
+                COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY.to_string(),
+                GgufMetadataValue::StringArray(vec!["a b".to_string()]),
+            ),
+        ])
+    }
+
+    fn aligned_metadata(boundary_layer: u32) -> CohereV2ExecutionMetadata {
+        let mut values = metadata()
+            .into_iter()
+            .map(|(key, value)| {
+                let value = if key == GENERAL_ARCHITECTURE_KEY {
+                    GgufMetadataValue::String(value)
+                } else {
+                    GgufMetadataValue::U32(value.parse().expect("fixture scalar is u32"))
+                };
+                (key, value)
+            })
+            .collect::<BTreeMap<_, _>>();
+        values.extend(alignment_metadata_values());
+        values.insert(
+            COHERE_V2_ALIGNMENT_WORD_BOUNDARY_LAYER_KEY.to_string(),
+            GgufMetadataValue::U32(boundary_layer),
+        );
+        parse_cohere_v2_execution_metadata(&GgufMetadata::from_values_for_test(values)).unwrap()
+    }
+
+    #[test]
+    fn alignment_contract_accepts_dense_sparse_tokens_and_all_33_f32_tensors() {
+        for boundary_layer in [24, 18] {
+            let m = if boundary_layer == 24 {
+                aligned_metadata(boundary_layer)
+            } else {
+                let mut values = metadata()
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let value = if key == GENERAL_ARCHITECTURE_KEY {
+                            GgufMetadataValue::String(value)
+                        } else {
+                            GgufMetadataValue::U32(value.parse().unwrap())
+                        };
+                        (key, value)
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                for (key, value) in [
+                    (COHERE_V2_ENCODER_LAYERS_KEY, 24),
+                    (COHERE_V2_ENCODER_D_MODEL_KEY, 768),
+                    (COHERE_V2_ENCODER_HEAD_DIM_KEY, 96),
+                    (COHERE_V2_ENCODER_FFN_DIM_KEY, 2304),
+                    (COHERE_V2_DECODER_LAYERS_KEY, 4),
+                ] {
+                    values.insert(key.to_string(), GgufMetadataValue::U32(value));
+                }
+                values.extend(alignment_metadata_values());
+                values.insert(
+                    COHERE_V2_ALIGNMENT_WORD_BOUNDARY_LAYER_KEY.to_string(),
+                    GgufMetadataValue::U32(boundary_layer),
+                );
+                parse_cohere_v2_execution_metadata(&GgufMetadata::from_values_for_test(values))
+                    .unwrap()
+            };
+            let alignment = m.alignment.unwrap();
+            assert_eq!(alignment.word_timestamp_layer, 8);
+            assert_eq!(alignment.word_boundary_layer, boundary_layer as usize);
+            let tensors = alignment_tensors(m);
+            assert_eq!(tensors.len(), 33);
+            assert!(
+                tensors
+                    .iter()
+                    .all(|tensor| matches!(tensor.ty, TensorTypeRule::F32))
+            );
+            validate_cohere_v2_runtime_tensors_with_index(&index(m), m).unwrap();
+        }
+    }
+
+    #[test]
+    fn alignment_contract_rejects_partial_metadata_bad_tokens_and_bad_merges() {
+        let legacy = parse_cohere_v2_execution_metadata(&metadata()).unwrap();
+        assert!(legacy.alignment.is_none());
+        for key in ALIGNMENT_METADATA_KEYS {
+            let mut values = metadata()
+                .into_iter()
+                .map(|(key, value)| {
+                    let value = if key == GENERAL_ARCHITECTURE_KEY {
+                        GgufMetadataValue::String(value)
+                    } else {
+                        GgufMetadataValue::U32(value.parse().unwrap())
+                    };
+                    (key, value)
+                })
+                .collect::<BTreeMap<_, _>>();
+            values.extend(alignment_metadata_values());
+            values.remove(key);
+            assert!(
+                parse_cohere_v2_execution_metadata(&GgufMetadata::from_values_for_test(values))
+                    .is_err(),
+                "missing {key} must fail"
+            );
+        }
+        for (key, value) in [
+            (
+                COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY,
+                GgufMetadataValue::StringArray(vec!["a".to_string()]),
+            ),
+            (
+                COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY,
+                GgufMetadataValue::StringArray({
+                    let mut tokens = vec![String::new(); OFFICIAL_ALIGNMENT_VOCAB_SIZE];
+                    tokens[OFFICIAL_ALIGNMENT_VOCAB_SIZE - 1] = "not blank".to_string();
+                    tokens
+                }),
+            ),
+            (
+                COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY,
+                GgufMetadataValue::StringArray(vec!["a b c".to_string()]),
+            ),
+            (
+                COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY,
+                GgufMetadataValue::StringArray(vec!["a missing".to_string()]),
+            ),
+        ] {
+            let mut values = metadata()
+                .into_iter()
+                .map(|(key, value)| {
+                    let value = if key == GENERAL_ARCHITECTURE_KEY {
+                        GgufMetadataValue::String(value)
+                    } else {
+                        GgufMetadataValue::U32(value.parse().unwrap())
+                    };
+                    (key, value)
+                })
+                .collect::<BTreeMap<_, _>>();
+            values.extend(alignment_metadata_values());
+            values.insert(key.to_string(), value);
+            assert!(
+                parse_cohere_v2_execution_metadata(&GgufMetadata::from_values_for_test(values))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn alignment_contract_rejects_missing_shaped_and_non_f32_tensors() {
+        let m = aligned_metadata(24);
+        for (name, dims, type_name) in [
+            ("aux_ctc.heads.8.net.1.weight", vec![1, 1280, 14964], "f32"),
+            (
+                "aux_ctc.boundary_head.mel_proj.weight",
+                vec![5, 128, 256],
+                "f16",
+            ),
+        ] {
+            let mut snapshot = index(m).to_snapshot();
+            let tensor = snapshot
+                .tensors
+                .iter_mut()
+                .find(|tensor| tensor.name == name)
+                .unwrap();
+            tensor.dims = dims;
+            tensor.type_name = type_name.to_string();
+            let changed = GgufTensorIndex::from_snapshot(snapshot).unwrap();
+            assert!(validate_cohere_v2_runtime_tensors_with_index(&changed, m).is_err());
+        }
+        let mut snapshot = index(m).to_snapshot();
+        snapshot
+            .tensors
+            .retain(|tensor| !tensor.name.starts_with("aux_ctc.boundary_head."));
+        let changed = GgufTensorIndex::from_snapshot(snapshot).unwrap();
+        assert!(validate_cohere_v2_runtime_tensors_with_index(&changed, m).is_err());
+    }
+
+    #[test]
+    fn stored_dims_allow_only_trailing_unit_axes() {
+        assert!(stored_dims_match(&[1280, 14965], &[1280, 14965]));
+        assert!(stored_dims_match(&[1280, 14965, 1, 1], &[1280, 14965]));
+        assert!(stored_dims_match(&[256, 1, 1, 1], &[256]));
+        assert!(!stored_dims_match(&[1, 1280, 14965], &[1280, 14965]));
+        assert!(!stored_dims_match(&[1280, 1, 14965], &[1280, 14965]));
+        assert!(!stored_dims_match(&[1280, 14965, 2], &[1280, 14965]));
     }
 
     #[test]

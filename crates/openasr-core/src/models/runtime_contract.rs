@@ -8,6 +8,18 @@ use crate::GgufMetadata;
 pub(crate) trait ScalarMetadataView {
     fn get_string_scalar(&self, key: &str) -> Option<&str>;
     fn get_u64_scalar(&self, key: &str) -> Option<u64>;
+    fn get_u32_array(&self, _key: &str) -> Option<Vec<u32>> {
+        None
+    }
+    fn get_string_array(&self, _key: &str) -> Option<Vec<String>> {
+        None
+    }
+    fn has_key(&self, key: &str) -> bool {
+        self.get_string_scalar(key).is_some()
+            || self.get_u64_scalar(key).is_some()
+            || self.get_u32_array(key).is_some()
+            || self.get_string_array(key).is_some()
+    }
 }
 
 impl ScalarMetadataView for GgufMetadata {
@@ -18,6 +30,15 @@ impl ScalarMetadataView for GgufMetadata {
     fn get_u64_scalar(&self, key: &str) -> Option<u64> {
         self.get_u64(key)
             .or_else(|| self.get_u32(key).map(u64::from))
+    }
+    fn get_u32_array(&self, key: &str) -> Option<Vec<u32>> {
+        self.get_u32_array(key).map(<[u32]>::to_vec)
+    }
+    fn get_string_array(&self, key: &str) -> Option<Vec<String>> {
+        self.get_string_array(key).map(<[String]>::to_vec)
+    }
+    fn has_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
     }
 }
 
@@ -32,6 +53,15 @@ impl<T: ScalarMetadataView + ?Sized> ScalarMetadataView for Arc<T> {
     fn get_u64_scalar(&self, key: &str) -> Option<u64> {
         T::get_u64_scalar(self, key)
     }
+    fn get_u32_array(&self, key: &str) -> Option<Vec<u32>> {
+        T::get_u32_array(self, key)
+    }
+    fn get_string_array(&self, key: &str) -> Option<Vec<String>> {
+        T::get_string_array(self, key)
+    }
+    fn has_key(&self, key: &str) -> bool {
+        T::has_key(self, key)
+    }
 }
 
 impl ScalarMetadataView for BTreeMap<String, String> {
@@ -41,6 +71,9 @@ impl ScalarMetadataView for BTreeMap<String, String> {
 
     fn get_u64_scalar(&self, _key: &str) -> Option<u64> {
         None
+    }
+    fn has_key(&self, key: &str) -> bool {
+        self.contains_key(key)
     }
 }
 

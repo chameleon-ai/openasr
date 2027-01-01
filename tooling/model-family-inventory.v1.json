@@ -347,7 +347,15 @@
           "cohere_v2.audio.n_mels",
           "cohere_v2.audio.n_fft",
           "cohere_v2.audio.hop_length",
-          "cohere_v2.audio.win_length"
+          "cohere_v2.audio.win_length",
+          "cohere_v2.alignment.word_timestamp_layer",
+          "cohere_v2.alignment.vocab_size",
+          "cohere_v2.alignment.word_boundary_layer",
+          "cohere_v2.alignment.hidden_size",
+          "cohere_v2.alignment.kernel_size",
+          "cohere_v2.alignment.word_boundary_dilations",
+          "cohere_v2.alignment_tokenizer.tokens",
+          "cohere_v2.alignment_tokenizer.merges"
         ],
         "importer": {
           "kind": "core-convert",
@@ -401,7 +409,7 @@
         },
         "streaming_partial_granularity": "revisable-snapshot",
         "speaker_segmentation": "external",
-        "word_timestamp_source": "forced_aligner",
+        "word_timestamp_source": "native",
         "emits_punctuation": true,
         "supports_phrase_bias": true,
         "phrase_bias_strategy": "always",

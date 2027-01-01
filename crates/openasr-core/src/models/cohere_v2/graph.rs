@@ -7,7 +7,8 @@ use crate::ggml_runtime::{
 use crate::nn::decoder::Seq2SeqReusableDecodeGraph;
 use crate::nn::norm::{RmsNormSteps, apply_rms_norm};
 
-use super::runtime_contract::VOCAB_SIZE;
+pub(super) use super::alignment_graph::EncodedAudio;
+use super::runtime_contract::{CohereV2AlignmentMetadata, VOCAB_SIZE};
 
 type Result<T> = std::result::Result<T, Error>;
 const EPS: f32 = 2.441_406_3e-10;
@@ -287,6 +288,41 @@ pub(super) fn encode(
     layers: usize,
     fused: bool,
 ) -> Result<Vec<f32>> {
+    Ok(encode_impl(runner, weights, mel, frames, width, layers, fused, None)?.bridge)
+}
+
+pub(super) fn encode_with_alignment(
+    runner: &mut GgmlCpuGraphRunner,
+    weights: &GgmlLoadedWeightContext,
+    mel: &[f32],
+    frames: usize,
+    width: usize,
+    layers: usize,
+    fused: bool,
+    alignment: CohereV2AlignmentMetadata,
+) -> Result<EncodedAudio> {
+    encode_impl(
+        runner,
+        weights,
+        mel,
+        frames,
+        width,
+        layers,
+        fused,
+        Some(alignment),
+    )
+}
+
+fn encode_impl(
+    runner: &mut GgmlCpuGraphRunner,
+    weights: &GgmlLoadedWeightContext,
+    mel: &[f32],
+    frames: usize,
+    width: usize,
+    layers: usize,
+    fused: bool,
+    alignment: Option<CohereV2AlignmentMetadata>,
+) -> Result<EncodedAudio> {
     let mut g = runner.start_graph();
     let input = g.new_tensor_2d_f32(128, frames, "cohere_v2_mel")?;
     let t = frames.div_ceil(8);
@@ -350,6 +386,8 @@ pub(super) fn encode(
     }
     x = g.reshape_2d(g.cont(g.permute(x, 0, 2, 1, 3)?)?, 4096, t)?;
     x = op.linear(x, "enc.pre.out", true)?;
+    let mut ctc_tap = None;
+    let mut boundary_tap = None;
     for i in 0..layers {
         let p = format!("enc.blk.{i}");
         let ffn = |x, n| {
@@ -382,10 +420,36 @@ pub(super) fn encode(
             epsilon,
         )?;
         x = ffn(g.add(x, cnn)?, 2)?;
+        // The heads read pre-final-norm block outputs, indexed by layer in
+        // metadata (8 for CTC, 24 for 2B boundary / 18 for Nano boundary).
+        if let Some(alignment) = alignment {
+            if i == alignment.word_timestamp_layer {
+                ctc_tap = Some(x);
+            }
+            if i == alignment.word_boundary_layer {
+                boundary_tap = Some(x);
+            }
+        }
     }
     x = op.linear(op.norm(x, "enc.final_norm")?, "dec.bridge", false)?;
+    drop(op);
     g.set_output(x)?;
-    g.prepare_one_shot_outputs_for_upload(&[x])?;
+    let mut outputs = vec![(x, 1024 * t)];
+    let has_ctc_tap = ctc_tap.is_some();
+    let has_boundary_tap = boundary_tap.is_some();
+    if let Some(tap) = ctc_tap {
+        g.set_output(tap)?;
+        outputs.push((tap, width * t));
+    }
+    if let Some(tap) = boundary_tap {
+        g.set_output(tap)?;
+        outputs.push((tap, width * t));
+    }
+    let tensors = outputs
+        .iter()
+        .map(|(tensor, _)| *tensor)
+        .collect::<Vec<_>>();
+    g.prepare_one_shot_outputs_for_upload(&tensors)?;
     g.set_f32_slice(input, mel, "cohere_v2_mel")?;
     g.set_i32_slice(
         pos,
@@ -395,7 +459,16 @@ pub(super) fn encode(
     if let Some(epsilon) = epsilon {
         g.set_f32_slice(epsilon, &[1e-5], "cohere_v2_bn_epsilon")?;
     }
-    g.compute_output_f32(x, 1024 * t)
+    let mut values = g.compute_outputs_f32(&outputs)?.into_iter();
+    let bridge = values.next().expect("decoder bridge output");
+    let word_timestamp_states = has_ctc_tap.then(|| values.next().expect("CTC tap output"));
+    let word_boundary_states =
+        has_boundary_tap.then(|| values.next().expect("boundary tap output"));
+    Ok(EncodedAudio {
+        bridge,
+        word_timestamp_states,
+        word_boundary_states,
+    })
 }
 
 /// The cross projections stay fixed for an utterance. Self keys and values

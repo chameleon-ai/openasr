@@ -2092,10 +2092,9 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
-            // The upstream model card documents word timestamps, but this
-            // landing has not qualified the native alignment output in the
-            // OpenASR runtime. Do not advertise it as native here.
-            word_timestamp_source: WordTimestampSource::ForcedAligner,
+            // Word timestamps come from the model's own CTC and word-boundary
+            // heads, not a generic forced aligner.
+            word_timestamp_source: WordTimestampSource::Native,
             default_file_policy: Some(crate::models::cohere_v2::longform::DEFAULT_FILE_POLICY),
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
@@ -4017,7 +4016,6 @@ mod tests {
         for family in [
             "qwen",
             "cohere",
-            "cohere-transcribe-v2",
             "moonshine",
             "xasr-zipformer",
             "nemotron-streaming",
@@ -4025,7 +4023,13 @@ mod tests {
         ] {
             assert_eq!(support.get(family), Some(&false), "{family}");
         }
-        for family in ["whisper", "parakeet", "parakeet-tdt", "wav2vec2"] {
+        for family in [
+            "whisper",
+            "parakeet",
+            "parakeet-tdt",
+            "wav2vec2",
+            "cohere-transcribe-v2",
+        ] {
             assert_eq!(support.get(family), Some(&true), "{family}");
         }
         assert!(!support.contains_key("unknown-family"));
@@ -4507,7 +4511,6 @@ mod tests {
             MIMO_ASR_GGML_ARCHITECTURE_ID,
             MOSS_TD_GGML_ARCHITECTURE_ID,
             GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
-            COHERE_V2_GGML_ARCHITECTURE_ID,
             S2T_GGML_ARCHITECTURE_ID,
             CANARY_GGML_ARCHITECTURE_ID,
         ]);

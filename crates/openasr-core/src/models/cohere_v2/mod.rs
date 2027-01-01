@@ -1,4 +1,7 @@
 //! Cohere Transcribe 2 and Nano share the same encoder-decoder and prompt protocol.
+mod alignment;
+mod alignment_graph;
+mod alignment_tokenizer;
 mod graph;
 pub mod package_import;
 pub(crate) use package_import::TENSOR_QUANTIZATION_CONTRACT;

@@ -68,8 +68,8 @@ fn qualified_content_id(id: &str) -> bool {
         id,
         "sha256:b8949482487afdc729f876f8bbedaed59bbb8e2e9c9847fa8e10964aa3524279"
             | "sha256:4861ecb52e7f2f1f168579e5269c7ee4bf5a01c680dc486c4a3e4de4f21a8e6d"
-            | "sha256:35a3ac53bec2da85098ddae21690a57f54d5338cab9162bbc663cf1854a0f9cf"
-            | "sha256:91b9bf389b51363e135440d11e8f738644c5ef798c779271a4687a36ff025828"
+            | "sha256:4718796c598ef9dc93569b53cc8cef7ef37e2d5c6aa532200fd9f40948dae4a2"
+            | "sha256:b92ba385dce9b77d7d4c93585cebbf4329c4ee6814eafbff764a07229de360f3"
     )
 }
 

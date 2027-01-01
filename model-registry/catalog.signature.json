@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "catalog_url": "https://catalog.openasr.org/v1/catalog.json",
-  "catalog_sha256": "ed0ddf119d4a54cb66f9493b5869bb5199cf3b3126f5588234a307abd3b97f75",
-  "catalog_epoch": 202612312104,
+  "catalog_sha256": "156ddb647326e9d96fdbb963bef593845f91aa8aa053d924ce020663f0a7fa81",
+  "catalog_epoch": 202701010000,
   "signature": {
     "algorithm": "ed25519",
     "key_id": "openasr-catalog-v2",
-    "value": "3ff32cae86619a426a62c2228814d70c1ca3e9a2ee2ab5114df9d5581388578d5b34dbcea7253ca005c5ecadfbbc9d85a2893ddfa5b0f379e15d8b5992c2f205"
+    "value": "d33256c858f20d73c0c121fef7fee61975920423a60af41f018627c37fc750286164d0df99cfc8e5eeff73e7d83226f0e86d594e7c893ba1bf8b46ecfc84d30b"
   }
 }

@@ -1132,7 +1132,7 @@
       "language_mode": "detect_and_specify",
       "emits_punctuation": true,
       "speaker_source": "external",
-      "word_timestamp_source": "forced_aligner",
+      "word_timestamp_source": "native",
       "upstream_release_date": "2026-12-04",
       "min_core_version": "0.3.1"
     },
@@ -1238,7 +1238,7 @@
       "language_mode": "detect_and_specify",
       "emits_punctuation": true,
       "speaker_source": "external",
-      "word_timestamp_source": "forced_aligner",
+      "word_timestamp_source": "native",
       "upstream_release_date": "2026-12-04",
       "min_core_version": "0.2.1"
     },
