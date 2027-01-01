@@ -66,8 +66,8 @@ fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<Model, GgmlAsrExecutio
 fn qualified_content_id(id: &str) -> bool {
     matches!(
         id,
-        "sha256:b8949482487afdc729f876f8bbedaed59bbb8e2e9c9847fa8e10964aa3524279"
-            | "sha256:4861ecb52e7f2f1f168579e5269c7ee4bf5a01c680dc486c4a3e4de4f21a8e6d"
+        "sha256:9f78a8dc44302b812ad8446a215014f41f7f0f4cf7d3679c38256442e24010d0"
+            | "sha256:d5813cdffbb5dac8f6b2e6f8ca5de0df0fa3b9ca2ed49878b6a9f43630c731ed"
             | "sha256:4718796c598ef9dc93569b53cc8cef7ef37e2d5c6aa532200fd9f40948dae4a2"
             | "sha256:b92ba385dce9b77d7d4c93585cebbf4329c4ee6814eafbff764a07229de360f3"
     )

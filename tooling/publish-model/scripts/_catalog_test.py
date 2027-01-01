@@ -806,7 +806,7 @@ class WordTimestampSourceForModelTest(unittest.TestCase):
                 )
 
     def test_native_anchor_families_are_declared(self) -> None:
-        for family in ("qwen", "cohere", "whisper", "parakeet-tdt", "xasr-zipformer", "moonshine"):
+        for family in ("qwen", "cohere", "cohere-transcribe-v2", "whisper", "parakeet-tdt", "xasr-zipformer", "moonshine"):
             with self.subTest(family=family):
                 self.assertEqual(
                     word_timestamp_source_for_model({"kind": "asr-model", "family": family}),
@@ -814,7 +814,7 @@ class WordTimestampSourceForModelTest(unittest.TestCase):
                 )
 
     def test_forced_aligner_families_are_declared(self) -> None:
-        for family in ("cohere-transcribe-v2", "dolphin", "sensevoice", "firered-aed", "firered2-llm", "funasr-nano", "mimo-asr", "moss-transcribe-diarize", "granite-speech"):
+        for family in ("dolphin", "sensevoice", "firered-aed", "firered2-llm", "funasr-nano", "mimo-asr", "moss-transcribe-diarize", "granite-speech"):
             with self.subTest(family=family):
                 self.assertEqual(
                     word_timestamp_source_for_model({"kind": "asr-model", "family": family}),
@@ -832,7 +832,7 @@ class WordTimestampSourceForModelTest(unittest.TestCase):
             "language_mode": "detect_and_specify",
             "emits_punctuation": True,
             "speaker_source": "external",
-            "word_timestamp_source": "forced_aligner",
+            "word_timestamp_source": "native",
         }
         for model in ("cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"):
             with self.subTest(model=model):

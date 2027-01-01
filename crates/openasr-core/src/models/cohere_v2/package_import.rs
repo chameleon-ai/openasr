@@ -1187,6 +1187,30 @@ mod tests {
             map_tensor("aux_ctc.boundary_head.sub", &[8, 256], PackQuant::Fp16).unwrap(),
             Some(("aux_ctc.boundary_head.sub".into(), vec![256, 8], true))
         );
+        // Nano (encoder d_model 768, boundary layer 18) shares the same
+        // verbatim f32 mapping; only the projected-in dimension differs.
+        assert_eq!(
+            map_tensor(
+                "aux_ctc.heads.8.net.1.weight",
+                &[14965, 768, 1],
+                PackQuant::Q4_K,
+            )
+            .unwrap(),
+            Some(("aux_ctc.heads.8.net.1.weight".into(), vec![1, 768, 14965], true))
+        );
+        assert_eq!(
+            map_tensor(
+                "aux_ctc.boundary_head.enc_proj.weight",
+                &[256, 768],
+                PackQuant::Q8_0,
+            )
+            .unwrap(),
+            Some((
+                "aux_ctc.boundary_head.enc_proj.weight".into(),
+                vec![768, 256],
+                true
+            ))
+        );
         assert_eq!(
             classify_cohere_v2_quant_tensor_role("aux_ctc.heads.8.net.1.weight"),
             TensorRole::NonQuantizable

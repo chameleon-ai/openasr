@@ -122,8 +122,8 @@ license_class = "permissive"
 quants = ["fp16", "q8_0", "q4_k"]
 recommended_quant = "q8_0"
 upstream_release_date = "2026-12-04"
-min_core_version = "0.2.1"
-min_cli_version = "0.2.1"
+min_core_version = "0.3.1"
+min_cli_version = "0.3.1"
 
 ["whisper-large-v3-turbo"]
 family = "whisper"
