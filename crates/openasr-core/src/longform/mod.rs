@@ -1,4 +1,5 @@
 mod assembler;
+pub(crate) use assembler::normalize_words;
 mod audibility;
 mod duration;
 mod options;

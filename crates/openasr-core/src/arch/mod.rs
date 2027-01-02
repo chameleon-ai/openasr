@@ -568,6 +568,9 @@ pub(crate) enum OpenAsrLongformSliceShape {
         energy_vad_decode_gate: bool,
         /// Narrow the static window to what the detected pack/device can admit.
         runtime_slice_cap: Option<ScopedSliceRuntimeCap>,
+        /// Re-decode a VAD-attested head a clean decode skipped (see
+        /// `head_refill_slice` in the longform decode loop).
+        head_refill: bool,
     },
 }
 
@@ -2395,6 +2398,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                 runtime_slice_cap: Some(ScopedSliceRuntimeCap(
                     crate::models::nemotron_transcribe::slice::runtime_slice_seconds,
                 )),
+                head_refill: true,
             },
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 3600.0 },
             // Transcriptions come out punctuated verbatim by default (see the
@@ -3122,6 +3126,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                 max_seconds: MOSS_TD_MAX_INVOCATION_SECONDS as f32,
                 energy_vad_decode_gate: false,
                 runtime_slice_cap: None,
+                head_refill: false,
             },
             invocation_span: OpenAsrInvocationSpan::Bounded {
                 max_seconds: MOSS_TD_MAX_INVOCATION_SECONDS as f32,

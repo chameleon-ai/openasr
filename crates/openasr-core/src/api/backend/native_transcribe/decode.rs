@@ -753,6 +753,10 @@ pub(super) fn run_native_transcription_impl(
             // from its timestamp.
             let mut speaker_scope_count = 0usize;
             let mut retry_budget = 12usize;
+            // Monotonic count of head-refill slices spawned, used to index
+            // them past the planner's range (see `head_refill_slice`).
+            let mut head_refill_spawned = 0usize;
+            let planned_slice_count = plan.slices.len();
             // Per-slice neural-VAD hallucination gate, decided once up front so
             // the concurrent and serial paths skip the exact same slices: a slice
             // the VAD found to hold (almost) no speech is skipped instead of
@@ -945,6 +949,7 @@ pub(super) fn run_native_transcription_impl(
                     carry_context,
                     decode_truncation,
                 } = result;
+                let decode_truncated = decode_truncation.is_some();
                 if let Some(truncation) = decode_truncation {
                     // A slice whose decode gave up partway is a degraded
                     // result, not a normal one: the audio after this point is
@@ -985,8 +990,106 @@ pub(super) fn run_native_transcription_impl(
                         }
                     }
                 }
+                // A clean decode can silently skip the head of its window
+                // (see `head_refill_slice`): the next window starts at this
+                // one's end, so decode the skipped head as its own slice
+                // here, before the parent, and let the parent's claimed
+                // content start move to its first placed word. The refill is
+                // pushed only when its own decode covers the head; otherwise
+                // the parent is left exactly as decoded. Only
+                // `ScopedSlices` families with `head_refill` declared opt in:
+                // each such slice is its own speaker scope, so the refill is
+                // pushed as its own slice ahead of the parent.
+                let mut head_refill_commit_start: Option<usize> = None;
+                if !decode_truncated
+                    && matches!(
+                        crate::arch::longform_slice_shape_for_model_architecture(
+                            selected_family.model_architecture
+                        ),
+                        crate::arch::OpenAsrLongformSliceShape::ScopedSlices {
+                            head_refill: true,
+                            ..
+                        }
+                    )
+                    && let Some(spans) = plan.vad_speech_spans.as_deref()
+                    && let Some(first_word_start) =
+                        first_word_start_sample(&slice, &transcription, plan.sample_rate_hz)
+                    && let Some(head) = head_refill_slice(
+                        &slice,
+                        first_word_start,
+                        plan.sample_rate_hz,
+                        spans,
+                        planned_slice_count,
+                        planned_slice_count + head_refill_spawned,
+                    )
+                {
+                    let chunk = plan_audio.slice(head.start_sample..head.end_sample);
+                    let (head_result, _) = run_dispatch_once_with_progress_and_policy(
+                        dispatch,
+                        execution_services,
+                        verified_pack.as_ref(),
+                        &selected_family,
+                        chunk,
+                        request_options.clone(),
+                        &execution_plan,
+                        auto_gpu_policy,
+                        &execution_context,
+                        &decode_progress,
+                        0, // Parent already paid for these samples.
+                        &format!("index={slice_index}.head"),
+                    )?;
+                    let head_transcription = head_result.into_transcription();
+                    let rate_f32 = plan.sample_rate_hz as f32;
+                    let head_skipped_seconds =
+                        (first_word_start - head.start_sample) as f32 / rate_f32;
+                    // Only a decode that actually retiles the skipped head
+                    // is recovered speech; a loop-shaped or sparse one is
+                    // the model answering the audio with filler. A
+                    // sparse-but-real fill stays: a head of singing in truth
+                    // decodes to "Da da da" covering half of it.
+                    let head_covered_seconds = word_window_union_seconds(
+                        &head_transcription.segments,
+                        0,
+                        first_word_start - head.start_sample,
+                        plan.sample_rate_hz,
+                    );
+                    if let Some(head_word_end) =
+                        last_word_end_sample(&head, &head_transcription, plan.sample_rate_hz)
+                        && head_word_end > head.start_sample
+                        && !refill_is_loop_shaped(&head_transcription.segments)
+                        && head_covered_seconds >= 1.0
+                        && head_covered_seconds >= 0.5 * head_skipped_seconds
+                    {
+                        head_refill_spawned += 1;
+                        head_refill_commit_start = Some(head.content_end_sample);
+                        let rate = plan.sample_rate_hz as f64;
+                        crate::stage_timing::log_detail_event(
+                            "native_transcribe",
+                            format_args!(
+                                "stage=longform event=head_refill_spawned index={slice_index} parent=[{:.2}..{:.2}]s head=[{:.2}..{:.2}]s words_end={:.2}s covered={head_covered_seconds:.2}s skipped={head_skipped_seconds:.2}s",
+                                slice.start_sample as f64 / rate,
+                                slice.end_sample as f64 / rate,
+                                head.start_sample as f64 / rate,
+                                head.end_sample as f64 / rate,
+                                head_word_end as f64 / rate,
+                            ),
+                        );
+                        assembler.push_slice_result(SliceTranscript {
+                            diarization: head_transcription.diarization,
+                            slice: head,
+                            text: head_transcription.text,
+                            segments: head_transcription.segments,
+                            time_domain: SegmentTimeDomain::RelativeToSliceInput,
+                        });
+                    }
+                }
+                let mut transcript_slice = slice;
+                if let Some(head_start) = head_refill_commit_start {
+                    transcript_slice.content_start_sample =
+                        transcript_slice.content_start_sample.max(head_start);
+                }
                 let transcript = SliceTranscript {
-                    slice,
+                    slice: transcript_slice,
                     text: transcription.text,
                     segments: transcription.segments,
                     time_domain: SegmentTimeDomain::RelativeToSliceInput,
