@@ -2,6 +2,7 @@ use super::super::weight_owner::{
     COHERE_V2_WEIGHT_OWNER_MAX_IDLE_ENTRIES, COHERE_V2_WEIGHT_OWNER_MAX_INSTANCES_PER_KEY as SLOTS,
 };
 use super::*;
+use crate::arch::cohere_v2_cpu_session_content_qualified as qualified_content_id;
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::models::native_execution_services::session::SessionPoolLimits;
@@ -9,8 +10,7 @@ use crate::models::native_execution_services::session::{
     CpuSessionDemand, LoadedModel, Session, SessionPool, SessionRequest,
 };
 use crate::models::native_execution_services::session::{
-    SealedModelCache, SealedModelTicket, acquire_sealed_pack_weight_residency,
-    is_sealed_store_source,
+    SealedModelCache, SealedModelTicket, acquire_pack_weight_residency, is_sealed_store_source,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeHandle, SystemMemoryMaterialization,
@@ -54,23 +54,13 @@ fn fail(reason: impl ToString) -> GgmlAsrExecutionError {
 }
 
 fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<Model, GgmlAsrExecutionError> {
-    let weights =
-        acquire_sealed_pack_weight_residency(preflight.runtime_source(), "cohere_v2_cpu_model")
-            .map_err(fail)?;
+    let weights = acquire_pack_weight_residency(preflight.runtime_source(), "cohere_v2_cpu_model")
+        .map_err(fail)?;
     Ok(Model(LoadedModel {
         preflight: preflight.clone(),
         weights,
+        _local_residency: None,
     }))
-}
-
-fn qualified_content_id(id: &str) -> bool {
-    matches!(
-        id,
-        "sha256:9f78a8dc44302b812ad8446a215014f41f7f0f4cf7d3679c38256442e24010d0"
-            | "sha256:d5813cdffbb5dac8f6b2e6f8ca5de0df0fa3b9ca2ed49878b6a9f43630c731ed"
-            | "sha256:4718796c598ef9dc93569b53cc8cef7ef37e2d5c6aa532200fd9f40948dae4a2"
-            | "sha256:b92ba385dce9b77d7d4c93585cebbf4329c4ee6814eafbff764a07229de360f3"
-    )
 }
 
 pub(super) struct State {
@@ -130,7 +120,6 @@ impl Cache {
         let source = &p.runtime_source;
         let cache = Arc::clone(self);
         let preflight = p.clone();
-        let model_architecture = req.selected_family.model_architecture;
         let backend = lane.backend();
         let config = CohereV2WeightOwner::config(&lane);
         let id = source.content_id();
@@ -165,7 +154,6 @@ impl Cache {
                     &build_ticket,
                     || control.is_canceled(),
                     PreparedRuntimeQuoteContext {
-                        model_architecture,
                         metadata: &preflight.metadata,
                         tensor_index: &preflight.tensor_index,
                         backend,

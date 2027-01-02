@@ -23,6 +23,7 @@
 #
 # Lines are sorted; one path per line; '#' comments and blank lines ignored.
 
+audio/nemo_filterbank.rs
 cohere/weights.rs
 dolphin/executor.rs
 fastconformer/weights.rs
@@ -33,42 +34,44 @@ funasr_nano/encoder_graph.rs
 granite_speech/encoder_graph.rs
 granite_speech/qformer.rs
 mapped_token_embedding.rs
+mimo_asr/audio_tokenizer_graph.rs
+mimo_asr/input_local_graph.rs
+mimo_asr/mel_frontend.rs
+mimo_asr/rvq.rs
+moonshine/weights.rs
+moss_transcribe_diarize/adaptor_graph.rs
+moss_transcribe_diarize/encoder_graph.rs
+nemotron_streaming/subsampling.rs
+nemotron_transcribe/encoder_graph.rs
+nemotron_transcribe/frontend.rs
+nn/causal_lm/compile.rs
+nn/causal_lm/logits.rs
+nn/causal_lm/test_support.rs
+omnilingual_llm/encoder_graph.rs
+qwen/audio_encoder.rs
+qwen/frontend.rs
+sensevoice/encoder_weights.rs
+whisper/ggml_weight.rs
+xasr_zipformer/weights.rs
 # Host-side mel: the pack's preprocessor.fb (mel filterbank) and the
 # pre-emphasis window are materialized as f32 for the scalar host frontend;
 # the encoder graph also reads Sortformer's learned silence row (a 1-D
 # embedding). These are frontend/head constants (window/filter vectors, one
 # silence row), not a rank-2 mul_mat weight; the trunk binds every weight
 # natively.
-nemotron_transcribe/encoder_graph.rs
-nemotron_transcribe/frontend.rs
 # MiMo CPU lanes retain the scalar RVQ and speech-table implementations as
 # exact numerical oracles. Accelerated lanes bind the native GGUF tensors:
 # audio_tokenizer_graph only materializes one codebook at a time while deriving
 # its small row-norm vector, then drops it; input_local_graph retains no host-f32
 # speech table. mel_frontend keeps only legitimate window/filter vectors.
-mimo_asr/audio_tokenizer_graph.rs
-mimo_asr/input_local_graph.rs
-mimo_asr/mel_frontend.rs
-mimo_asr/rvq.rs
-moonshine/weights.rs
 # CPU-only exception: moss keeps the original scalar adaptor as its exact
 # numerical oracle. The actor separately quotes/admits the ~19 MiB f32 copy;
 # Metal/GPU lanes bind native GGUF adaptor handles and never materialize it.
-moss_transcribe_diarize/adaptor_graph.rs
-moss_transcribe_diarize/encoder_graph.rs
 # Causal 3x3 convolution kernels and biases only.
-nemotron_streaming/subsampling.rs
 # Test-only diagnostic encoder graph (unregistered, no production path
 # reaches it). It admits only packs whose stored tensors are F32/F16 and
 # rejects every other stored type, so no quantized weight is dequantized
 # at load; exact copies are uploaded arena-resident for parity
 # measurement against F32 reference outputs.
-omnilingual_llm/encoder_graph.rs
-qwen/audio_encoder.rs
-qwen/frontend.rs
-sensevoice/encoder_weights.rs
-wav2vec2_ctc/encoder_weights.rs
 # Both Whisper bundles share the same native type reader. F16 stays in bits,
 # Q8_0 and Q4_K stay packed. Only original F32 tensors use the host f32 copy.
-whisper/ggml_weight.rs
-xasr_zipformer/weights.rs

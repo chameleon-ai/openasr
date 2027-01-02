@@ -218,7 +218,7 @@ pub(super) fn forced_align(
     let mut current = vec![f64::NEG_INFINITY; states];
     let mut back = vec![vec![0u8; states]; frames];
     let state_label = |state: usize| -> u32 {
-        if state % 2 == 0 {
+        if state.is_multiple_of(2) {
             blank
         } else {
             targets[state / 2]
@@ -367,7 +367,7 @@ pub(super) fn spans_to_spectrogram(
     subsampling_factor: usize,
     split: usize,
 ) -> Result<Vec<CohereV2FrameSpan>, CohereV2AlignmentError> {
-    if subsampling_factor == 0 || split == 0 || subsampling_factor % split != 0 {
+    if subsampling_factor == 0 || split == 0 || !subsampling_factor.is_multiple_of(split) {
         return Err(CohereV2AlignmentError::InvalidShape(
             "subsampling factor must be divisible by split".to_string(),
         ));
@@ -597,8 +597,8 @@ pub(super) fn place_word_boundaries(
         let mut values = Vec::with_capacity(high - low + 1);
         let mut pointers = Vec::with_capacity(high - low + 1);
         if previous_values.is_none() {
-            for position in low..=high {
-                values.push(scores[position] - config.penalty * (position as f64 - anchor).abs());
+            for (position, &score) in scores.iter().enumerate().skip(low).take(high - low + 1) {
+                values.push(score - config.penalty * (position as f64 - anchor).abs());
             }
             backpointers.push(None);
         } else {
@@ -608,7 +608,7 @@ pub(super) fn place_word_boundaries(
                 0
             };
             let previous_len = previous_values.as_ref()?.len();
-            for position in low..=high {
+            for (position, &score) in scores.iter().enumerate().skip(low).take(high - low + 1) {
                 let latest = (position as isize - gap as isize)
                     .min(previous_start as isize + previous_len as isize - 1)
                     - previous_start as isize;
@@ -620,9 +620,7 @@ pub(super) fn place_word_boundaries(
                 let latest = latest as usize;
                 let best = previous_best[latest];
                 if best > unreachable / 2.0 {
-                    values.push(
-                        scores[position] - config.penalty * (position as f64 - anchor).abs() + best,
-                    );
+                    values.push(score - config.penalty * (position as f64 - anchor).abs() + best);
                     pointers.push(previous_best_index[latest]);
                 } else {
                     values.push(unreachable);

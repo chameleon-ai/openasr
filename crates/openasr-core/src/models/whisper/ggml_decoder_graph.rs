@@ -7,7 +7,6 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Instant,
 };
 
 use thiserror::Error;
@@ -23,24 +22,12 @@ use crate::nn::attn::{
     reshape_projection_to_attention_heads,
 };
 use crate::nn::decoder::{
-    Seq2SeqReusableDecodeGraph, build_fixed_kv_attention_mask_bits,
-    build_fixed_kv_attention_mask_bits_for_query_rows,
-    build_fixed_kv_attention_mask_bits_for_sequences, seq2seq_indexed_layer_stack,
+    Seq2SeqReusableDecodeGraph, build_fixed_kv_attention_mask_bits, seq2seq_indexed_layer_stack,
 };
 use crate::nn::half::f32_to_f16_bits;
 
-use super::execution_policy::{
-    whisper_decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled as decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled,
-    whisper_decoder_persistent_cross_cache_f16_upload_enabled as decoder_persistent_cross_cache_f16_upload_enabled,
-};
-#[cfg(test)]
-use super::execution_policy::{
-    whisper_decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled_with_env as decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled_with_env,
-    whisper_decoder_persistent_cross_cache_f16_upload_enabled_with_env as decoder_persistent_cross_cache_f16_upload_enabled_with_env,
-};
-use super::graph_config::whisper_runtime_graph_config;
-
-const GGML_TYPE_F16: i32 = 1;
+use super::ggml_weight::{PersistentTensorUpload, vector_shape_matches};
+use crate::ggml_runtime::GGML_TYPE_F16;
 
 enum RuntimeWeightSource<'a> {
     Verified(&'a GgufRuntimeSourcePreflight),
@@ -134,11 +121,7 @@ pub(crate) struct WhisperDecoderEmbeddingPlan {
     pub hidden_size: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WhisperDecoderNormPlan {
-    pub weight: WhisperDecoderGraphTensorRef,
-    pub bias: WhisperDecoderGraphTensorRef,
-}
+pub(crate) type WhisperDecoderNormPlan = super::ggml_weight::NormPlan<WhisperDecoderGraphTensorRef>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum WhisperDecoderLinearWeightLayout {
@@ -709,20 +692,23 @@ impl<'a> WhisperDecoderGraphBuilder<'a> {
         bias: Option<&WhisperDecoderGraphTensorRef>,
         hidden: usize,
     ) -> Result<WhisperDecoderNormPlan, WhisperDecoderGraphPlanError> {
-        let weight = weight.ok_or_else(|| WhisperDecoderGraphPlanError::MissingTensorBinding {
-            scope: scope.to_string(),
-            slot: slot_prefix,
-        })?;
-        let bias = bias.ok_or_else(|| WhisperDecoderGraphPlanError::MissingTensorBinding {
-            scope: scope.to_string(),
-            slot: slot_prefix,
-        })?;
-        validate_norm_shape(scope, slot_prefix, weight, hidden)?;
-        validate_norm_shape(scope, slot_prefix, bias, hidden)?;
-        Ok(WhisperDecoderNormPlan {
-            weight: weight.clone(),
-            bias: bias.clone(),
-        })
+        WhisperDecoderNormPlan::parse(
+            weight,
+            bias,
+            hidden,
+            |tensor| &tensor.dims,
+            || WhisperDecoderGraphPlanError::MissingTensorBinding {
+                scope: scope.to_string(),
+                slot: slot_prefix,
+            },
+            |tensor, reason| WhisperDecoderGraphPlanError::TensorShapeMismatch {
+                scope: scope.to_string(),
+                slot: slot_prefix,
+                tensor_name: tensor.tensor_name.clone(),
+                found_shape: tensor.dims.clone(),
+                reason,
+            },
+        )
     }
 }
 
@@ -735,44 +721,13 @@ pub(crate) fn build_whisper_decoder_graph_plan(
     WhisperDecoderGraphBuilder::new(metadata, binding, materialization, input_shape).build()
 }
 
-fn validate_norm_shape(
-    scope: &str,
-    slot: &'static str,
-    tensor: &WhisperDecoderGraphTensorRef,
-    hidden: usize,
-) -> Result<(), WhisperDecoderGraphPlanError> {
-    let hidden_u64 = hidden as u64;
-    let ok = match tensor.dims.as_slice() {
-        [dim] => *dim == hidden_u64,
-        [_, last] => *last == hidden_u64,
-        _ => false,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(WhisperDecoderGraphPlanError::TensorShapeMismatch {
-            scope: scope.to_string(),
-            slot,
-            tensor_name: tensor.tensor_name.clone(),
-            found_shape: tensor.dims.clone(),
-            reason: format!("expected rank-1 [hidden] or rank-2 [*, hidden={hidden}]"),
-        })
-    }
-}
-
 fn validate_bias_shape(
     scope: &str,
     slot: &'static str,
     tensor: &WhisperDecoderGraphTensorRef,
     expected_dim: usize,
 ) -> Result<(), WhisperDecoderGraphPlanError> {
-    let expected_u64 = expected_dim as u64;
-    let ok = match tensor.dims.as_slice() {
-        [dim] => *dim == expected_u64,
-        [_, last] => *last == expected_u64,
-        _ => false,
-    };
-    if ok {
+    if vector_shape_matches(&tensor.dims, expected_dim) {
         Ok(())
     } else {
         Err(WhisperDecoderGraphPlanError::TensorShapeMismatch {
@@ -814,8 +769,6 @@ pub(crate) enum WhisperDecoderHiddenStateLayout {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WhisperDecoderGraphExecutionInput {
     pub decoder_prefix_tokens: Vec<u32>,
-    pub encoder_hidden_state: Vec<f32>,
-    pub encoder_layout: WhisperDecoderHiddenStateLayout,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -826,13 +779,6 @@ pub(crate) struct WhisperDecoderGraphExecutionOutput {
     pub vocab_size: usize,
     pub last_token_cross_attention_frame_probs: Option<Vec<f32>>,
     pub compute_evidence: Option<GgmlSelectionEvidenceRef>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct WhisperDecoderBatchedStepOutput {
-    pub logits: Vec<f32>,
-    pub vocab_size: usize,
-    pub n_seq: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -959,7 +905,6 @@ pub(crate) struct WhisperDecoderPersistentWeightCache {
     _cross_attention_storage: WhisperDecoderPersistentCrossAttentionStorage,
     cross_attention: Vec<WhisperDecoderPersistentCrossAttentionCache>,
     cross_attention_projection_tasks: Vec<PersistentCrossAttentionProjectionTask>,
-    cross_attention_projection_tasks_by_slot: Vec<Vec<PersistentCrossAttentionProjectionTask>>,
     cross_attention_input_dim: usize,
     cross_attention_output_dim: usize,
     cross_attention_encoder_frames: usize,
@@ -970,13 +915,6 @@ pub(crate) struct WhisperDecoderPersistentWeightCache {
 pub(crate) struct WhisperDecoderExecutionTensorCache {
     raw_tensors: HashMap<String, Arc<[f32]>>,
     linear_weights: HashMap<LocalLinearWeightCacheKey, LocalLinearWeightPayload>,
-    cross_attention: HashMap<usize, WhisperDecoderCrossAttentionCache>,
-}
-
-enum PersistentTensorUpload {
-    F16(GgmlStaticTensor, HostF16Bits, &'static str),
-    F32(GgmlStaticTensor, Arc<[f32]>, &'static str),
-    Bytes(GgmlStaticTensor, HostTensorBytes, &'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -993,52 +931,17 @@ struct PersistentCrossAttentionProjectionTask {
     value_target: GgmlStaticTensor,
 }
 
-/// The encoder-side graph input a decoder's cross-attention cache is built
-/// from: the encoder hidden state, its shape, and the resolved backend to
-/// build the one-shot K/V projection graphs with, plus the parent decoder
-/// runner's scheduler state. Grouped because they
-/// always travel together into [`WhisperDecoderExecutionTensorCache::materialize_cross_attention_cache`]
-/// from a single call site.
-struct WhisperCrossAttentionCacheInput {
-    encoder_hidden: Arc<[f32]>,
-    hidden: usize,
-    encoder_frames: usize,
-    backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-    uses_scheduler: bool,
-}
-
-/// One linear-projection call's input: the values to project (a slice of the
-/// encoder-side graph input above), how many columns they span, and the
-/// resolved backend to build the one-shot graph with. Shared by both K and V
-/// calls out of [`WhisperCrossAttentionCacheInput`], and by
-/// [`materialize_linear_projection_output_ggml`] generally.
-struct WhisperCrossProjectionInput {
-    values: Arc<[f32]>,
-    columns: usize,
-    backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-    uses_scheduler: bool,
-}
-
-#[derive(Debug, Clone)]
-struct WhisperDecoderCrossAttentionCache {
-    key: Arc<[u16]>,
-    value: Arc<[u16]>,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct WhisperDecoderPersistentCrossAttentionStorage {
     _key: GgmlStaticTensor,
     _value: GgmlStaticTensor,
     _layer_stride_frames: usize,
-    _n_seq: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct WhisperDecoderPersistentCrossAttentionCache {
     key: GgmlStaticTensor,
     value: GgmlStaticTensor,
-    layer_stride_frames: usize,
-    n_seq: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1048,7 +951,6 @@ struct WhisperDecoderPersistentSelfAttentionCache {
     max_positions: usize,
     layer_count: usize,
     hidden: usize,
-    n_seq: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1203,12 +1105,7 @@ impl WhisperDecoderExecutionTensorCache {
         source: &dyn WhisperDecoderTensorSource,
         projection: &WhisperDecoderLinearProjectionPlan,
     ) -> Result<LocalLinearWeightPayload, WhisperDecoderGraphExecutionError> {
-        let local_key = LocalLinearWeightCacheKey {
-            tensor_name: projection.weight.tensor_name.clone(),
-            input_dim: projection.input_dim,
-            output_dim: projection.output_dim,
-            source_layout: projection.weight_layout,
-        };
+        let local_key = linear_weight_cache_key(projection);
         if let Some(values) = self.linear_weights.get(&local_key) {
             return Ok(values.clone());
         }
@@ -1377,96 +1274,9 @@ impl WhisperDecoderExecutionTensorCache {
             .collect::<Vec<_>>()
             .into())
     }
-
-    fn materialize_cross_attention_cache(
-        &mut self,
-        source: &dyn WhisperDecoderTensorSource,
-        layer: &WhisperDecoderLayerPlan,
-        input: WhisperCrossAttentionCacheInput,
-        cache_misses: &mut usize,
-    ) -> Result<WhisperDecoderCrossAttentionCache, WhisperDecoderGraphExecutionError> {
-        if let Some(cache) = self.cross_attention.get(&layer.layer_idx) {
-            return Ok(cache.clone());
-        }
-        *cache_misses = cache_misses.saturating_add(1);
-
-        let key = materialize_linear_projection_output_ggml(
-            self,
-            source,
-            WhisperCrossProjectionInput {
-                values: Arc::clone(&input.encoder_hidden),
-                columns: input.encoder_frames,
-                backend: input.backend,
-                uses_scheduler: input.uses_scheduler,
-            },
-            &layer.cross_attn_k,
-            None,
-            "decoder_cross_attn_k_cache",
-        )?;
-        let value = materialize_linear_projection_output_ggml(
-            self,
-            source,
-            WhisperCrossProjectionInput {
-                values: input.encoder_hidden,
-                columns: input.encoder_frames,
-                backend: input.backend,
-                uses_scheduler: input.uses_scheduler,
-            },
-            &layer.cross_attn_v.projection,
-            Some(&layer.cross_attn_v.bias),
-            "decoder_cross_attn_v_cache",
-        )?;
-
-        let expected = input
-            .hidden
-            .checked_mul(input.encoder_frames)
-            .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: "cross-attention cache shape overflows usize".to_string(),
-            })?;
-        if key.len() != expected || value.len() != expected {
-            return Err(WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-                reason: format!(
-                    "cross-attention cache shape mismatch for layer {}: key={} value={} expected={}",
-                    layer.layer_idx,
-                    key.len(),
-                    value.len(),
-                    expected
-                ),
-            });
-        }
-
-        let cache = WhisperDecoderCrossAttentionCache {
-            key: Arc::<[u16]>::from(
-                key.iter()
-                    .copied()
-                    .map(f32_to_f16_bits)
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            ),
-            value: Arc::<[u16]>::from(
-                value
-                    .iter()
-                    .copied()
-                    .map(f32_to_f16_bits)
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            ),
-        };
-        self.cross_attention.insert(layer.layer_idx, cache.clone());
-        Ok(cache)
-    }
 }
 
 impl WhisperDecoderPersistentWeightCache {
-    pub(crate) fn loaded_weight_binding_identity(
-        &self,
-        runner: &GgmlCpuGraphRunner,
-    ) -> Option<crate::ggml_runtime::GgmlLoadedWeightBindingIdentity> {
-        self._loaded_weights
-            .as_ref()
-            .map(|loaded| runner.loaded_weight_binding_identity(loaded))
-    }
-
     fn validate_cross_attention_stage_plan(
         &self,
         plan: &WhisperDecoderGraphPlan,
@@ -1496,46 +1306,6 @@ impl WhisperDecoderPersistentWeightCache {
         Ok(())
     }
 
-    pub(crate) fn prepare_cross_attention_stage<'a>(
-        &self,
-        runner: &'a mut GgmlCpuGraphRunner,
-        plan: &WhisperDecoderGraphPlan,
-    ) -> Result<PreparedCrossCachePopulateStage<'a>, WhisperDecoderGraphExecutionError> {
-        self.validate_cross_attention_stage_plan(plan)?;
-        if self.cross_attention_projection_tasks.is_empty() {
-            return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: "decoder persistent cross-attention prepare requires non-empty layers"
-                    .to_string(),
-            });
-        }
-        let tasks = self.cross_attention_projection_tasks_for_slot(0)?;
-        prepare_cross_attention_projection_pairs_with_persistent_weights_runner_ggml(
-            runner,
-            &self.arena,
-            self.cross_attention_encoder_frames,
-            self.cross_attention_input_dim,
-            self.cross_attention_output_dim,
-            &tasks,
-            "decoder_persistent_cross_attn_cache",
-        )
-    }
-
-    fn cross_attention_projection_tasks_for_slot(
-        &self,
-        slot_index: usize,
-    ) -> Result<Vec<PersistentCrossAttentionProjectionTask>, WhisperDecoderGraphExecutionError>
-    {
-        self.cross_attention_projection_tasks_by_slot
-            .get(slot_index)
-            .cloned()
-            .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: format!(
-                    "decoder persistent cross-attention slot {slot_index} exceeds n_seq {}",
-                    self.cross_attention_projection_tasks_by_slot.len()
-                ),
-            })
-    }
-
     pub(crate) fn build_static_stage(
         runner: &mut GgmlCpuGraphRunner,
         plan: &WhisperDecoderGraphPlan,
@@ -1544,14 +1314,14 @@ impl WhisperDecoderPersistentWeightCache {
         self_kv_max_positions: usize,
         runtime_preflight: &GgufRuntimeSourcePreflight,
     ) -> Result<Self, WhisperDecoderGraphExecutionError> {
-        Self::build_static_stage_with_n_seq(
+        Self::build_static_stage_impl(
             runner,
             plan,
             source,
             tensor_cache,
             self_kv_max_positions,
-            runtime_preflight,
-            1,
+            RuntimeWeightSource::Verified(runtime_preflight),
+            false,
         )
     }
 
@@ -1563,14 +1333,13 @@ impl WhisperDecoderPersistentWeightCache {
         self_kv_max_positions: usize,
         runtime_preflight: &GgufRuntimeSourcePreflight,
     ) -> Result<Self, WhisperDecoderGraphExecutionError> {
-        Self::build_static_stage_with_n_seq_impl(
+        Self::build_static_stage_impl(
             runner,
             plan,
             source,
             tensor_cache,
             self_kv_max_positions,
             RuntimeWeightSource::Verified(runtime_preflight),
-            1,
             true,
         )
     }
@@ -1583,91 +1352,30 @@ impl WhisperDecoderPersistentWeightCache {
         tensor_cache: &mut WhisperDecoderExecutionTensorCache,
         self_kv_max_positions: usize,
     ) -> Result<Self, WhisperDecoderGraphExecutionError> {
-        Self::build_static_stage_with_n_seq_impl(
+        Self::build_static_stage_impl(
             runner,
             plan,
             source,
             tensor_cache,
             self_kv_max_positions,
             RuntimeWeightSource::Synthetic,
-            1,
             false,
         )
     }
 
-    pub(crate) fn build_static_stage_with_n_seq(
-        runner: &mut GgmlCpuGraphRunner,
-        plan: &WhisperDecoderGraphPlan,
-        source: &dyn WhisperDecoderTensorSource,
-        tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-        self_kv_max_positions: usize,
-        runtime_preflight: &GgufRuntimeSourcePreflight,
-        n_seq: usize,
-    ) -> Result<Self, WhisperDecoderGraphExecutionError> {
-        Self::build_static_stage_with_n_seq_impl(
-            runner,
-            plan,
-            source,
-            tensor_cache,
-            self_kv_max_positions,
-            RuntimeWeightSource::Verified(runtime_preflight),
-            n_seq,
-            false,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn build_static_stage_with_n_seq_synthetic(
-        runner: &mut GgmlCpuGraphRunner,
-        plan: &WhisperDecoderGraphPlan,
-        source: &dyn WhisperDecoderTensorSource,
-        tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-        self_kv_max_positions: usize,
-        n_seq: usize,
-    ) -> Result<Self, WhisperDecoderGraphExecutionError> {
-        Self::build_static_stage_with_n_seq_impl(
-            runner,
-            plan,
-            source,
-            tensor_cache,
-            self_kv_max_positions,
-            RuntimeWeightSource::Synthetic,
-            n_seq,
-            false,
-        )
-    }
-
-    fn build_static_stage_with_n_seq_impl(
+    fn build_static_stage_impl(
         runner: &mut GgmlCpuGraphRunner,
         plan: &WhisperDecoderGraphPlan,
         source: &dyn WhisperDecoderTensorSource,
         tensor_cache: &mut WhisperDecoderExecutionTensorCache,
         self_kv_max_positions: usize,
         runtime_source: RuntimeWeightSource<'_>,
-        n_seq: usize,
         allow_loaded_f16_views: bool,
     ) -> Result<Self, WhisperDecoderGraphExecutionError> {
-        if n_seq == 0 {
-            return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: "whisper decoder persistent cache n_seq must be positive".to_string(),
-            });
-        }
-        let persistent_build_start = Instant::now();
         let layer_tensor_capacity = plan
             .layers
             .len()
             .checked_mul(26)
-            .and_then(|count| {
-                if n_seq > 1 {
-                    plan.layers
-                        .len()
-                        .checked_mul(2)
-                        .and_then(|per_sequence| per_sequence.checked_mul(n_seq))
-                        .and_then(|views| count.checked_add(views))
-                } else {
-                    Some(count)
-                }
-            })
             .and_then(|count| count.checked_add(9))
             .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
                 reason: "whisper decoder static tensor count overflows usize".to_string(),
@@ -1683,7 +1391,7 @@ impl WhisperDecoderPersistentWeightCache {
                     ),
                 },
             )?;
-        let arena_init_ms = persistent_build_start.elapsed().as_millis();
+
         // Bind eligible immutable weights zero-copy to the mmap'd pack. Verified
         // routes may additionally reinterpret source-F16 matrices as
         // execution-layout views; all other paths retain the arena-copy contract.
@@ -1714,7 +1422,7 @@ impl WhisperDecoderPersistentWeightCache {
         let mut linear_weight_types = HashMap::new();
         let mut vectors = HashMap::new();
         let mut uploads = Vec::new();
-        let embeddings_start = Instant::now();
+
         let token_embedding_name = "decoder_persistent_token_embedding";
         let token_embedding = if let Some(loaded) = try_loaded_f16_embedding(
             loaded_weights.as_ref(),
@@ -1764,13 +1472,11 @@ impl WhisperDecoderPersistentWeightCache {
             position_embedding_values,
             position_embedding_name,
         ));
-        let embeddings_ms = embeddings_start.elapsed().as_millis();
-        let self_kv_alloc_start = Instant::now();
+
         let self_kv_len = plan
             .input_shape
             .hidden_size
             .checked_mul(self_kv_max_positions)
-            .and_then(|value| value.checked_mul(n_seq))
             .and_then(|value| value.checked_mul(plan.layers.len()))
             .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
                 reason: "persistent self-attention KV cache shape overflows usize".to_string(),
@@ -1781,7 +1487,7 @@ impl WhisperDecoderPersistentWeightCache {
             .new_tensor_4d_f16(
                 plan.input_shape.hidden_size,
                 self_kv_max_positions,
-                n_seq,
+                1,
                 plan.layers.len(),
                 self_key_name,
             )
@@ -1795,7 +1501,7 @@ impl WhisperDecoderPersistentWeightCache {
             .new_tensor_4d_f16(
                 plan.input_shape.hidden_size,
                 self_kv_max_positions,
-                n_seq,
+                1,
                 plan.layers.len(),
                 self_value_name,
             )
@@ -1816,15 +1522,9 @@ impl WhisperDecoderPersistentWeightCache {
             self_zero.into(),
             self_value_name,
         ));
-        let self_kv_alloc_ms = self_kv_alloc_start.elapsed().as_millis();
-        let linear_weights_start = Instant::now();
+
         for projection in decoder_linear_projection_plans(plan) {
-            let key = LocalLinearWeightCacheKey {
-                tensor_name: projection.weight.tensor_name.clone(),
-                input_dim: projection.input_dim,
-                output_dim: projection.output_dim,
-                source_layout: projection.weight_layout,
-            };
+            let key = linear_weight_cache_key(projection);
             if linear_weights.contains_key(&key) {
                 continue;
             }
@@ -1855,14 +1555,15 @@ impl WhisperDecoderPersistentWeightCache {
             let weights =
                 tensor_cache.materialize_linear_weight_input_output(source, projection)?;
             let tensor_name: &'static str = "decoder_persistent_linear_weight";
+            let ggml_type = match &weights {
+                LocalLinearWeightPayload::F16Bits(_) => GGML_TYPE_F16,
+                LocalLinearWeightPayload::Quantized { ggml_type, .. } => *ggml_type,
+            };
             let tensor = arena
                 .new_matmul_weight_2d_typed(
                     projection.input_dim,
                     projection.output_dim,
-                    match &weights {
-                        LocalLinearWeightPayload::F16Bits(_) => GGML_TYPE_F16,
-                        LocalLinearWeightPayload::Quantized { ggml_type, .. } => *ggml_type,
-                    },
+                    ggml_type,
                     tensor_name,
                 )
                 .map_err(|error| {
@@ -1871,21 +1572,18 @@ impl WhisperDecoderPersistentWeightCache {
                         error,
                     )
                 })?;
-            match weights {
+            linear_weight_types.insert(key.clone(), ggml_type);
+            linear_weights.insert(key, WhisperDecoderPersistentWeight::Static(tensor));
+            uploads.push(match weights {
                 LocalLinearWeightPayload::F16Bits(values) => {
-                    linear_weight_types.insert(key.clone(), GGML_TYPE_F16);
-                    linear_weights.insert(key, WhisperDecoderPersistentWeight::Static(tensor));
-                    uploads.push(PersistentTensorUpload::F16(tensor, values, tensor_name))
+                    PersistentTensorUpload::F16(tensor, values, tensor_name)
                 }
-                LocalLinearWeightPayload::Quantized { ggml_type, bytes } => {
-                    linear_weight_types.insert(key.clone(), ggml_type);
-                    linear_weights.insert(key, WhisperDecoderPersistentWeight::Static(tensor));
-                    uploads.push(PersistentTensorUpload::Bytes(tensor, bytes, tensor_name))
+                LocalLinearWeightPayload::Quantized { bytes, .. } => {
+                    PersistentTensorUpload::Bytes(tensor, bytes, tensor_name)
                 }
-            }
+            });
         }
-        let linear_weights_ms = linear_weights_start.elapsed().as_millis();
-        let vectors_start = Instant::now();
+
         for (tensor, len) in decoder_vector_tensor_plans(plan) {
             let key = LocalVectorCacheKey {
                 tensor_name: tensor.tensor_name.clone(),
@@ -1906,24 +1604,20 @@ impl WhisperDecoderPersistentWeightCache {
                 tensor_name,
             ));
         }
-        let vectors_ms = vectors_start.elapsed().as_millis();
+
         let hidden = plan.input_shape.hidden_size;
         let encoder_frames = plan.input_shape.encoder_frames;
         let cross_attention_layer_stride_frames =
             persistent_cross_attention_layer_stride_frames(encoder_frames);
         let mut cross_attention = Vec::with_capacity(plan.layers.len());
         let mut cross_attention_projection_tasks = Vec::with_capacity(plan.layers.len());
-        let mut cross_attention_projection_tasks_by_slot =
-            vec![Vec::with_capacity(plan.layers.len()); n_seq];
-        let key_storage_name: &'static str = "decoder_persistent_cross_attn_k_storage";
-        let value_storage_name: &'static str = "decoder_persistent_cross_attn_v_storage";
         let key_storage = arena
             .new_tensor_4d_f16(
                 hidden,
                 cross_attention_layer_stride_frames,
-                n_seq,
+                1,
                 plan.layers.len(),
-                key_storage_name,
+                "decoder_persistent_cross_attn_k_storage",
             )
             .map_err(|error| {
                 map_decoder_execute_graph_error(
@@ -1935,9 +1629,9 @@ impl WhisperDecoderPersistentWeightCache {
             .new_tensor_4d_f16(
                 hidden,
                 cross_attention_layer_stride_frames,
-                n_seq,
+                1,
                 plan.layers.len(),
-                value_storage_name,
+                "decoder_persistent_cross_attn_v_storage",
             )
             .map_err(|error| {
                 map_decoder_execute_graph_error(
@@ -1969,19 +1663,10 @@ impl WhisperDecoderPersistentWeightCache {
             let value_name: &'static str = "decoder_persistent_cross_attn_v_cache";
             let layer_offset = expected_layer_idx
                 .checked_mul(cross_attention_layer_stride_bytes)
-                .and_then(|value| value.checked_mul(n_seq))
                 .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
                     reason: "persistent cross-attention layer offset overflows usize".to_string(),
                 })?;
-            let layer_columns = if n_seq == 1 {
-                encoder_frames
-            } else {
-                cross_attention_layer_stride_frames
-                    .checked_mul(n_seq)
-                    .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-                        reason: "persistent cross-attention layer view overflows usize".to_string(),
-                    })?
-            };
+            let layer_columns = encoder_frames;
             let key_tensor = arena
                 .view_2d(
                     key_storage,
@@ -2035,136 +1720,33 @@ impl WhisperDecoderPersistentWeightCache {
             cross_attention.push(WhisperDecoderPersistentCrossAttentionCache {
                 key: key_tensor,
                 value: value_tensor,
-                layer_stride_frames: cross_attention_layer_stride_frames,
-                n_seq,
             });
-            for (slot_index, slot_tasks) in cross_attention_projection_tasks_by_slot
-                .iter_mut()
-                .enumerate()
-            {
-                let slot_offset = if n_seq == 1 {
-                    0
-                } else {
-                    cross_attention_layer_stride_frames
-                        .checked_mul(hidden)
-                        .and_then(|value| value.checked_mul(std::mem::size_of::<u16>()))
-                        .and_then(|value| value.checked_mul(slot_index))
-                        .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-                            reason: "persistent cross-attention slot offset overflows usize"
-                                .to_string(),
-                        })?
-                };
-                let key_target = if n_seq == 1 {
-                    key_tensor
-                } else {
-                    arena
-                        .view_2d(
-                            key_tensor,
-                            hidden,
-                            encoder_frames,
-                            cross_attention_row_stride_bytes,
-                            slot_offset,
-                            key_name,
-                        )
-                        .map_err(|error| {
-                            map_decoder_execute_graph_error(
-                                "ggml_view_2d(persistent_cross_k_slot)",
-                                error,
-                            )
-                        })?
-                };
-                let value_target = if n_seq == 1 {
-                    value_tensor
-                } else {
-                    arena
-                        .view_2d(
-                            value_tensor,
-                            hidden,
-                            encoder_frames,
-                            cross_attention_row_stride_bytes,
-                            slot_offset,
-                            value_name,
-                        )
-                        .map_err(|error| {
-                            map_decoder_execute_graph_error(
-                                "ggml_view_2d(persistent_cross_v_slot)",
-                                error,
-                            )
-                        })?
-                };
-                let task = PersistentCrossAttentionProjectionTask {
-                    layer_idx: layer.layer_idx,
-                    input_dim: layer.cross_attn_k.input_dim,
-                    output_dim: layer.cross_attn_k.output_dim,
-                    key_weight,
-                    key_weight_accepts_f16_rhs: key_weight_ggml_type == GGML_TYPE_F16,
-                    value_weight,
-                    value_weight_accepts_f16_rhs: value_weight_ggml_type == GGML_TYPE_F16,
-                    value_bias,
-                    key_target,
-                    value_target,
-                };
-                if slot_index == 0 {
-                    cross_attention_projection_tasks.push(task.clone());
-                }
-                slot_tasks.push(task);
-            }
+            let key_target = key_tensor;
+            let value_target = value_tensor;
+            let task = PersistentCrossAttentionProjectionTask {
+                layer_idx: layer.layer_idx,
+                input_dim: layer.cross_attn_k.input_dim,
+                output_dim: layer.cross_attn_k.output_dim,
+                key_weight,
+                key_weight_accepts_f16_rhs: key_weight_ggml_type == GGML_TYPE_F16,
+                value_weight,
+                value_weight_accepts_f16_rhs: value_weight_ggml_type == GGML_TYPE_F16,
+                value_bias,
+                key_target,
+                value_target,
+            };
+            cross_attention_projection_tasks.push(task);
         }
         arena.allocate_backend_buffer().map_err(|error| {
             map_decoder_execute_graph_error("decoder_persistent_arena_alloc", error)
         })?;
-        let upload_count = uploads.len();
-        let upload_bytes: usize = uploads
-            .iter()
-            .map(|upload| match upload {
-                PersistentTensorUpload::F16(_, values, _) => values.len() * 2,
-                PersistentTensorUpload::F32(_, values, _) => values.len() * 4,
-                PersistentTensorUpload::Bytes(_, values, _) => values.len(),
-            })
-            .sum();
-        let upload_start = Instant::now();
+
         for upload in uploads {
-            match upload {
-                PersistentTensorUpload::F16(tensor, values, tensor_name) => arena
-                    .set_f16_bits_slice(tensor, values.as_ref(), tensor_name)
-                    .map_err(|error| {
-                        map_decoder_execute_graph_error(
-                            "ggml_backend_tensor_set(persistent_f16)",
-                            error,
-                        )
-                    })?,
-                PersistentTensorUpload::F32(tensor, values, tensor_name) => arena
-                    .set_f32_slice(tensor, values.as_ref(), tensor_name)
-                    .map_err(|error| {
-                        map_decoder_execute_graph_error(
-                            "ggml_backend_tensor_set(persistent_f32)",
-                            error,
-                        )
-                    })?,
-                PersistentTensorUpload::Bytes(tensor, values, tensor_name) => arena
-                    .set_bytes_slice(tensor, values.as_ref(), tensor_name)
-                    .map_err(|error| {
-                        map_decoder_execute_graph_error(
-                            "ggml_backend_tensor_set(persistent_bytes)",
-                            error,
-                        )
-                    })?,
-            }
+            upload
+                .upload(&mut arena)
+                .map_err(|(op, error)| map_decoder_execute_graph_error(op, error))?;
         }
-        let upload_ms = upload_start.elapsed().as_millis();
-        let cross_attention_ms = 0;
-        emit_decoder_persistent_cache_detail_trace(
-            arena_init_ms,
-            embeddings_ms,
-            self_kv_alloc_ms,
-            linear_weights_ms,
-            vectors_ms,
-            cross_attention_ms,
-            upload_count,
-            upload_bytes,
-            upload_ms,
-            persistent_build_start.elapsed().as_millis(),
-        );
+
         Ok(Self {
             arena,
             linear_weights,
@@ -2178,11 +1760,9 @@ impl WhisperDecoderPersistentWeightCache {
                 _key: key_storage,
                 _value: value_storage,
                 _layer_stride_frames: cross_attention_layer_stride_frames,
-                _n_seq: n_seq,
             },
             cross_attention,
             cross_attention_projection_tasks,
-            cross_attention_projection_tasks_by_slot,
             cross_attention_input_dim: hidden,
             cross_attention_output_dim: hidden,
             cross_attention_encoder_frames: encoder_frames,
@@ -2192,7 +1772,6 @@ impl WhisperDecoderPersistentWeightCache {
                 max_positions: self_kv_max_positions,
                 layer_count: plan.layers.len(),
                 hidden: plan.input_shape.hidden_size,
-                n_seq,
             },
         })
     }
@@ -2204,100 +1783,25 @@ impl WhisperDecoderPersistentWeightCache {
         encoder_hidden_state: &[f32],
         encoder_layout: WhisperDecoderHiddenStateLayout,
     ) -> Result<(), WhisperDecoderGraphExecutionError> {
-        self.populate_cross_attention_stage_slot(
-            runner,
-            plan,
-            encoder_hidden_state,
-            encoder_layout,
-            0,
-        )
-    }
-
-    pub(crate) fn populate_cross_attention_stage_slot(
-        &self,
-        runner: &mut GgmlCpuGraphRunner,
-        plan: &WhisperDecoderGraphPlan,
-        encoder_hidden_state: &[f32],
-        encoder_layout: WhisperDecoderHiddenStateLayout,
-        slot_index: usize,
-    ) -> Result<(), WhisperDecoderGraphExecutionError> {
         if self.cross_attention_projection_tasks.is_empty() {
             return Ok(());
         }
-        let populate_start = Instant::now();
-        self.validate_cross_attention_stage_plan(plan)?;
-        let hidden = self.cross_attention_input_dim;
-        let encoder_frames = self.cross_attention_encoder_frames;
-        let encoder_hidden =
-            normalize_hidden_layout(encoder_hidden_state, encoder_layout, encoder_frames, hidden);
-        let expected_cross_len = hidden.checked_mul(encoder_frames).ok_or_else(|| {
-            WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: "persistent cross-attention cache shape overflows usize".to_string(),
-            }
-        })?;
-        let input_bytes = encoder_hidden
-            .as_ref()
-            .len()
-            .saturating_mul(std::mem::size_of::<f32>());
-        let tasks = self.cross_attention_projection_tasks_for_slot(slot_index)?;
-        let task_count = tasks.len();
-        let populate_perf =
-            populate_cross_attention_projection_pairs_with_persistent_weights_runner_ggml(
-                runner,
-                &self.arena,
-                encoder_hidden.as_ref(),
-                encoder_frames,
-                self.cross_attention_input_dim,
-                self.cross_attention_output_dim,
-                &tasks,
-                "decoder_persistent_cross_attn_cache",
-            )?;
-        emit_decoder_persistent_cross_cache_populate_trace(
-            task_count,
-            input_bytes,
-            expected_cross_len,
-            populate_perf.graph_build_ms,
-            populate_perf.upload_ms,
-            populate_perf.compute_ms,
-            populate_start.elapsed().as_millis(),
-        );
-        Ok(())
-    }
 
-    pub(crate) fn populate_cross_attention_stage_with_prepared(
-        &self,
-        prepared: PreparedCrossCachePopulateStage<'_>,
-        plan: &WhisperDecoderGraphPlan,
-        encoder_hidden_state: &[f32],
-        encoder_layout: WhisperDecoderHiddenStateLayout,
-    ) -> Result<(), WhisperDecoderGraphExecutionError> {
-        let populate_start = Instant::now();
         self.validate_cross_attention_stage_plan(plan)?;
         let hidden = self.cross_attention_input_dim;
         let encoder_frames = self.cross_attention_encoder_frames;
         let encoder_hidden =
             normalize_hidden_layout(encoder_hidden_state, encoder_layout, encoder_frames, hidden);
-        let expected_cross_len = hidden.checked_mul(encoder_frames).ok_or_else(|| {
-            WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: "persistent cross-attention cache shape overflows usize".to_string(),
-            }
-        })?;
-        let input_bytes = encoder_hidden
-            .as_ref()
-            .len()
-            .saturating_mul(std::mem::size_of::<f32>());
-        let task_count = self.cross_attention_projection_tasks.len();
-        let populate_perf = prepared.execute(encoder_hidden.as_ref())?;
-        emit_decoder_persistent_cross_cache_populate_trace(
-            task_count,
-            input_bytes,
-            expected_cross_len,
-            populate_perf.graph_build_ms,
-            populate_perf.upload_ms,
-            populate_perf.compute_ms,
-            populate_start.elapsed().as_millis(),
-        );
-        Ok(())
+        populate_cross_attention_projection_pairs_with_persistent_weights_runner_ggml(
+            runner,
+            &self.arena,
+            encoder_hidden.as_ref(),
+            encoder_frames,
+            self.cross_attention_input_dim,
+            self.cross_attention_output_dim,
+            &self.cross_attention_projection_tasks,
+            "decoder_persistent_cross_attn_cache",
+        )
     }
 
     pub(crate) fn supports_cross_attention_for_plan(&self, plan: &WhisperDecoderGraphPlan) -> bool {
@@ -2310,12 +1814,7 @@ impl WhisperDecoderPersistentWeightCache {
         &self,
         projection: &WhisperDecoderLinearProjectionPlan,
     ) -> Option<GgmlCpuTensor<'a>> {
-        let key = LocalLinearWeightCacheKey {
-            tensor_name: projection.weight.tensor_name.clone(),
-            input_dim: projection.input_dim,
-            output_dim: projection.output_dim,
-            source_layout: projection.weight_layout,
-        };
+        let key = linear_weight_cache_key(projection);
         self.linear_weights
             .get(&key)
             .map(|tensor| tensor.as_graph_tensor(&self.arena))
@@ -2360,51 +1859,6 @@ impl WhisperDecoderPersistentWeightCache {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_decoder_persistent_cache_detail_trace(
-    arena_init_ms: u128,
-    embeddings_ms: u128,
-    self_kv_alloc_ms: u128,
-    linear_weights_ms: u128,
-    vectors_ms: u128,
-    cross_attention_ms: u128,
-    upload_count: usize,
-    upload_bytes: usize,
-    upload_ms: u128,
-    total_ms: u128,
-) {
-    if std::env::var_os("OPENASR_WHISPER_GGML_TRACE").is_none() {
-        return;
-    }
-    eprintln!(
-        "openasr_whisper_ggml_trace stage=decoder_persistent_cache event=detail status=ok arena_init_ms={arena_init_ms} embeddings_ms={embeddings_ms} self_kv_alloc_ms={self_kv_alloc_ms} linear_weights_ms={linear_weights_ms} vectors_ms={vectors_ms} cross_attention_ms={cross_attention_ms} upload_count={upload_count} upload_bytes={upload_bytes} upload_ms={upload_ms} total_ms={total_ms}"
-    );
-}
-
-fn emit_decoder_persistent_cross_cache_populate_trace(
-    task_count: usize,
-    input_bytes: usize,
-    cross_cache_len_per_layer: usize,
-    graph_build_ms: u128,
-    upload_ms: u128,
-    compute_ms: u128,
-    total_ms: u128,
-) {
-    if std::env::var_os("OPENASR_WHISPER_GGML_TRACE").is_none() {
-        return;
-    }
-    eprintln!(
-        "openasr_whisper_ggml_trace stage=decoder_persistent_cache event=populate_detail status=ok task_count={task_count} input_bytes={input_bytes} cross_cache_len_per_layer={cross_cache_len_per_layer} graph_build_ms={graph_build_ms} upload_ms={upload_ms} compute_ms={compute_ms} total_ms={total_ms}"
-    );
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CrossCachePopulatePerfStats {
-    graph_build_ms: u128,
-    upload_ms: u128,
-    compute_ms: u128,
-}
-
 #[derive(Debug, Clone, Copy)]
 enum PreparedCrossCacheInputUploadTensor<'a> {
     F16(GgmlCpuTensor<'a>),
@@ -2415,16 +1869,14 @@ pub(crate) struct PreparedCrossCachePopulateStage<'a> {
     graph: GgmlCpuGraphBuilder<'a>,
     input_tensor: PreparedCrossCacheInputUploadTensor<'a>,
     expected_input: usize,
-    input_upload_is_f16: bool,
     label_prefix: &'static str,
-    graph_build_ms: u128,
 }
 
 impl<'a> PreparedCrossCachePopulateStage<'a> {
     pub(crate) fn execute(
         mut self,
         input_values: &[f32],
-    ) -> Result<CrossCachePopulatePerfStats, WhisperDecoderGraphExecutionError> {
+    ) -> Result<(), WhisperDecoderGraphExecutionError> {
         if input_values.len() != self.expected_input {
             return Err(WhisperDecoderGraphExecutionError::InvalidInput {
                 reason: format!(
@@ -2435,7 +1887,7 @@ impl<'a> PreparedCrossCachePopulateStage<'a> {
                 ),
             });
         }
-        let upload_start = Instant::now();
+
         match self.input_tensor {
             PreparedCrossCacheInputUploadTensor::F16(tensor) => {
                 let input_f16_bits = Arc::<[u16]>::from(
@@ -2464,8 +1916,7 @@ impl<'a> PreparedCrossCachePopulateStage<'a> {
                 )?;
             }
         }
-        let upload_ms = upload_start.elapsed().as_millis();
-        let compute_start = Instant::now();
+
         self.graph.compute_side_effects().map_err(|error| {
             WhisperDecoderGraphExecutionError::GraphExecutionFailed {
                 reason: format!(
@@ -2474,25 +1925,8 @@ impl<'a> PreparedCrossCachePopulateStage<'a> {
                 ),
             }
         })?;
-        let compute_ms = compute_start.elapsed().as_millis();
-        if std::env::var_os("OPENASR_WHISPER_GGML_TRACE").is_some() {
-            eprintln!(
-                "openasr_whisper_ggml_trace stage=decoder_persistent_cache event=populate_upload status=ok input_upload_f16={} input_bytes={}",
-                usize::from(self.input_upload_is_f16),
-                if self.input_upload_is_f16 {
-                    self.expected_input
-                        .saturating_mul(std::mem::size_of::<u16>())
-                } else {
-                    self.expected_input
-                        .saturating_mul(std::mem::size_of::<f32>())
-                }
-            );
-        }
-        Ok(CrossCachePopulatePerfStats {
-            graph_build_ms: self.graph_build_ms,
-            upload_ms,
-            compute_ms,
-        })
+
+        Ok(())
     }
 }
 
@@ -2563,56 +1997,11 @@ fn decoder_vector_tensor_plans(
     tensors
 }
 
-#[cfg(test)]
-pub(crate) fn run_whisper_decoder_greedy_step_ggml_v0(
-    plan: &WhisperDecoderGraphPlan,
-    input: &WhisperDecoderGraphExecutionInput,
-    source: &dyn WhisperDecoderTensorSource,
-    config: WhisperDecoderGraphExecutionConfig,
-) -> Result<WhisperDecoderGraphExecutionOutput, WhisperDecoderGraphExecutionError> {
-    let mut tensor_cache = WhisperDecoderExecutionTensorCache::default();
-    run_whisper_decoder_greedy_step_with_cache_ggml_v0(
-        plan,
-        input,
-        source,
-        config,
-        &mut tensor_cache,
-    )
-}
-
-#[cfg(test)]
-pub(crate) fn run_whisper_decoder_greedy_step_with_cache_ggml_v0(
-    plan: &WhisperDecoderGraphPlan,
-    input: &WhisperDecoderGraphExecutionInput,
-    source: &dyn WhisperDecoderTensorSource,
-    config: WhisperDecoderGraphExecutionConfig,
-    tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-) -> Result<WhisperDecoderGraphExecutionOutput, WhisperDecoderGraphExecutionError> {
-    let mut runner = GgmlCpuGraphRunner::new(whisper_runtime_graph_config(
-        crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
-    ))
-    .map_err(
-        |error| WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-            reason: format!("could not initialize ggml cpu graph runner: {error}"),
-        },
-    )?;
-    run_whisper_decoder_greedy_step_with_cache_and_runner_ggml_v0(
-        &mut runner,
-        None,
-        None,
-        0,
-        plan,
-        input,
-        source,
-        config,
-        tensor_cache,
-    )
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_whisper_decoder_greedy_step_with_cache_and_runner_ggml_v0(
     runner: &mut GgmlCpuGraphRunner,
-    persistent_weights: Option<&WhisperDecoderPersistentWeightCache>,
-    self_kv_state: Option<&WhisperDecoderSelfKvCacheState>,
+    persistent_weights: &WhisperDecoderPersistentWeightCache,
+    self_kv_state: &WhisperDecoderSelfKvCacheState,
     position_offset: usize,
     plan: &WhisperDecoderGraphPlan,
     input: &WhisperDecoderGraphExecutionInput,
@@ -2620,117 +2009,40 @@ pub(crate) fn run_whisper_decoder_greedy_step_with_cache_and_runner_ggml_v0(
     config: WhisperDecoderGraphExecutionConfig,
     tensor_cache: &mut WhisperDecoderExecutionTensorCache,
 ) -> Result<WhisperDecoderGraphExecutionOutput, WhisperDecoderGraphExecutionError> {
-    execute_whisper_decoder_with_position_offset_ggml_v0(
-        runner,
-        persistent_weights,
-        self_kv_state,
-        plan,
-        "decoder_prefix_tokens",
-        &input.decoder_prefix_tokens,
-        position_offset,
-        &input.encoder_hidden_state,
-        input.encoder_layout,
-        source,
-        config,
-        tensor_cache,
-    )
-}
+    let token_label = "decoder_prefix_tokens";
+    let decoder_tokens = input.decoder_prefix_tokens.as_slice();
 
-#[allow(clippy::too_many_arguments)]
-fn execute_whisper_decoder_with_position_offset_ggml_v0(
-    runner: &mut GgmlCpuGraphRunner,
-    persistent_weights: Option<&WhisperDecoderPersistentWeightCache>,
-    self_kv_state: Option<&WhisperDecoderSelfKvCacheState>,
-    plan: &WhisperDecoderGraphPlan,
-    token_label: &'static str,
-    decoder_tokens: &[u32],
-    position_offset: usize,
-    encoder_hidden_state: &[f32],
-    encoder_layout: WhisperDecoderHiddenStateLayout,
-    source: &dyn WhisperDecoderTensorSource,
-    config: WhisperDecoderGraphExecutionConfig,
-    tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-) -> Result<WhisperDecoderGraphExecutionOutput, WhisperDecoderGraphExecutionError> {
-    let graph_total_start = Instant::now();
     validate_decoder_execution_config(plan, config)?;
     validate_decoder_tokens(plan, token_label, decoder_tokens, position_offset)?;
-    // The runner passed in already carries the request's resolved backend
-    // (baked in at construction, see `build_whisper_decoder_persistent_static_session`);
-    // read it back here rather than re-deriving it, so the one-shot cross-
-    // attention cache graph this function builds below always matches.
-    let backend = runner.backend_kind();
-    let uses_scheduler = runner.uses_scheduler();
     let prefix_len = decoder_tokens.len();
     let hidden = plan.input_shape.hidden_size;
     let encoder_frames = plan.input_shape.encoder_frames;
-    let needs_encoder_hidden = decoder_step_needs_encoder_hidden(plan, persistent_weights);
-    let encoder_hidden = if needs_encoder_hidden {
-        validate_encoder_hidden_input(plan, encoder_hidden_state)?;
-        Some(Arc::<[f32]>::from(
-            normalize_hidden_layout(encoder_hidden_state, encoder_layout, encoder_frames, hidden)
-                .into_owned()
-                .into_boxed_slice(),
-        ))
-    } else {
-        None
-    };
 
-    let graph_build_start = Instant::now();
     let mut graph = runner.start_graph();
     let mut uploads = Vec::new();
-    let mut single_token_id_i32: Option<[i32; 1]> = None;
-    let mut single_position_id_i32: Option<[i32; 1]> = None;
-    let mut self_kv_row_indices = None;
-
-    let state_input = if let Some(persistent_weights) = persistent_weights {
-        let token_ids_owned = if prefix_len == 1 {
-            let token = *decoder_tokens.first().ok_or_else(|| {
-                WhisperDecoderGraphExecutionError::InvalidInput {
-                    reason: "decoder token list unexpectedly empty".to_string(),
-                }
-            })?;
-            single_token_id_i32 = Some([i32::try_from(token).map_err(|_| {
-                WhisperDecoderGraphExecutionError::InvalidInput {
-                    reason: format!("token id {token} exceeds ggml i32 input range"),
-                }
-            })?]);
-            None
-        } else {
-            Some(
-                decoder_tokens
-                    .iter()
-                    .copied()
-                    .map(|token| {
-                        i32::try_from(token).map_err(|_| {
-                            WhisperDecoderGraphExecutionError::InvalidInput {
-                                reason: format!("token id {token} exceeds ggml i32 input range"),
-                            }
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
+    let single_token;
+    let single_position;
+    let self_kv_row_indices;
+    let state_input = {
+        // Keep the common one-token step on the stack. Validation above has
+        // already checked the complete position range for overflow.
+        let (tokens, positions) = if let &[token] = decoder_tokens {
+            single_token = [decoder_token_i32(token)?];
+            single_position = [decoder_position_i32(position_offset)?];
+            (
+                Cow::Borrowed(single_token.as_slice()),
+                Cow::Borrowed(single_position.as_slice()),
             )
-        };
-        let position_ids_owned = if prefix_len == 1 {
-            single_position_id_i32 = Some([i32::try_from(position_offset).map_err(|_| {
-                WhisperDecoderGraphExecutionError::InvalidInput {
-                    reason: "decoder position id exceeds ggml i32 input range".to_string(),
-                }
-            })?]);
-            None
         } else {
-            Some(
-                (0..prefix_len)
-                    .map(|relative_position| {
-                        position_offset
-                            .checked_add(relative_position)
-                            .and_then(|position| i32::try_from(position).ok())
-                            .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-                                reason: "decoder position id exceeds ggml i32 input range"
-                                    .to_string(),
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
+            let tokens = decoder_tokens
+                .iter()
+                .copied()
+                .map(decoder_token_i32)
+                .collect::<Result<Vec<_>, _>>()?;
+            let positions = (position_offset..position_offset + prefix_len)
+                .map(decoder_position_i32)
+                .collect::<Result<Vec<_>, _>>()?;
+            (Cow::Owned(tokens), Cow::Owned(positions))
         };
         let token_ids_tensor = graph
             .new_tensor_1d_i32(prefix_len, "decoder_token_ids")
@@ -2740,22 +2052,11 @@ fn execute_whisper_decoder_with_position_offset_ggml_v0(
         graph
             .set_input(token_ids_tensor)
             .map_err(|error| map_decoder_execute_graph_error("ggml_set_input(token_ids)", error))?;
-        if let Some(token_ids) = token_ids_owned {
-            uploads.push((
-                token_ids_tensor,
-                DecoderUploadData::I32(Arc::<[i32]>::from(token_ids.into_boxed_slice())),
-                "decoder_token_ids",
-            ));
-        } else {
-            let token_ids = single_token_id_i32
-                .as_ref()
-                .expect("single-token decoder id must be prepared");
-            uploads.push((
-                token_ids_tensor,
-                DecoderUploadData::I32Borrowed(token_ids.as_slice()),
-                "decoder_token_ids",
-            ));
-        }
+        uploads.push((
+            token_ids_tensor,
+            DecoderUploadData::I32(tokens),
+            "decoder_token_ids",
+        ));
         let position_ids_tensor = graph
             .new_tensor_1d_i32(prefix_len, "decoder_position_ids")
             .map_err(|error| {
@@ -2764,25 +2065,12 @@ fn execute_whisper_decoder_with_position_offset_ggml_v0(
         graph.set_input(position_ids_tensor).map_err(|error| {
             map_decoder_execute_graph_error("ggml_set_input(position_ids)", error)
         })?;
-        if prefix_len == 1 {
-            self_kv_row_indices = Some(position_ids_tensor);
-        }
-        if let Some(position_ids) = position_ids_owned {
-            uploads.push((
-                position_ids_tensor,
-                DecoderUploadData::I32(Arc::<[i32]>::from(position_ids.into_boxed_slice())),
-                "decoder_position_ids",
-            ));
-        } else {
-            let position_ids = single_position_id_i32
-                .as_ref()
-                .expect("single-position decoder id must be prepared");
-            uploads.push((
-                position_ids_tensor,
-                DecoderUploadData::I32Borrowed(position_ids.as_slice()),
-                "decoder_position_ids",
-            ));
-        }
+        self_kv_row_indices = (prefix_len == 1).then_some(position_ids_tensor);
+        uploads.push((
+            position_ids_tensor,
+            DecoderUploadData::I32(positions),
+            "decoder_position_ids",
+        ));
         let token_state = graph
             .get_rows(persistent_weights.token_embedding(), token_ids_tensor)
             .map_err(|error| map_decoder_execute_graph_error("ggml_get_rows(token)", error))?;
@@ -2792,37 +2080,6 @@ fn execute_whisper_decoder_with_position_offset_ggml_v0(
         graph.add(token_state, position_state).map_err(|error| {
             map_decoder_execute_graph_error("ggml_add(decoder_embedding)", error)
         })?
-    } else {
-        let token_hidden = if position_offset == 0 {
-            materialize_decoder_embeddings(
-                tensor_cache,
-                source,
-                &plan.token_embedding,
-                &plan.position_embedding,
-                decoder_tokens,
-            )?
-        } else {
-            materialize_decoder_embeddings_with_position_offset(
-                tensor_cache,
-                source,
-                &plan.token_embedding,
-                &plan.position_embedding,
-                decoder_tokens,
-                position_offset,
-            )?
-        };
-        let state_input = graph
-            .new_tensor_2d_f32(hidden, prefix_len, "decoder_state_input")
-            .map_err(|error| map_decoder_execute_graph_error("ggml_new_tensor_2d(state)", error))?;
-        graph
-            .set_input(state_input)
-            .map_err(|error| map_decoder_execute_graph_error("ggml_set_input(state)", error))?;
-        uploads.push((
-            state_input,
-            DecoderUploadData::F32(Arc::<[f32]>::from(token_hidden.into_boxed_slice())),
-            "decoder_state_input",
-        ));
-        state_input
     };
 
     let shared_self_attention_mask = if prefix_len == 1 {
@@ -2856,115 +2113,22 @@ fn execute_whisper_decoder_with_position_offset_ggml_v0(
         Some(mask_tensor)
     };
 
-    let mut state = state_input;
-    let mut last_token_cross_attention_tensor = None;
-    let mut cross_cache_misses = 0usize;
-    state = seq2seq_indexed_layer_stack(
-        &mut graph,
-        state,
-        &plan.layers,
-        |graph, state, position, layer| {
-            let state = apply_decoder_self_attention(
-                graph,
-                &mut uploads,
-                tensor_cache,
-                persistent_weights,
-                self_kv_state,
-                source,
-                state,
-                layer,
-                hidden,
-                prefix_len,
-                position_offset,
-                None,
-                shared_self_attention_mask,
-                self_kv_row_indices,
-                config.attention_heads,
-                config.layer_norm_epsilon,
-                config.use_self_flash_attention,
-                1,
-            )?;
-            let cross_cache = if persistent_weights
-                .is_some_and(|weights| weights.has_cross_attention(layer.layer_idx))
-            {
-                None
-            } else {
-                let encoder_hidden = encoder_hidden.as_ref().ok_or_else(|| {
-                    WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-                        reason:
-                            "decoder cross-attention cache requested without encoder hidden input"
-                                .to_string(),
-                    }
-                })?;
-                Some(tensor_cache.materialize_cross_attention_cache(
-                    source,
-                    layer,
-                    WhisperCrossAttentionCacheInput {
-                        encoder_hidden: Arc::clone(encoder_hidden),
-                        hidden,
-                        encoder_frames,
-                        backend,
-                        uses_scheduler,
-                    },
-                    &mut cross_cache_misses,
-                )?)
-            };
-            let cross_attention = apply_decoder_cross_attention(
-                graph,
-                &mut uploads,
-                tensor_cache,
-                persistent_weights,
-                source,
-                state,
-                cross_cache.as_ref(),
-                layer,
-                hidden,
-                prefix_len,
-                encoder_frames,
-                config.attention_heads,
-                config.layer_norm_epsilon,
-                config.use_cross_flash_attention,
-                config.collect_cross_attention && position.is_last,
-                1,
-            )?;
-            if position.is_last {
-                last_token_cross_attention_tensor = cross_attention.last_token_frame_probs;
-            }
-            apply_decoder_mlp(
-                graph,
-                &mut uploads,
-                tensor_cache,
-                persistent_weights,
-                source,
-                cross_attention.state,
-                layer,
-                config.layer_norm_epsilon,
-            )
-        },
-    )?;
-
-    let last_token_state = view_last_token_state(&mut graph, state, hidden, prefix_len)?;
-    let last_token_state = apply_affine_layer_norm(
+    let (last_token_logits_tensor, last_token_cross_attention_tensor) = build_decoder_logits(
         &mut graph,
         &mut uploads,
         tensor_cache,
         persistent_weights,
+        self_kv_state,
         source,
-        last_token_state,
-        config.layer_norm_epsilon,
-        &plan.final_norm,
-        "decoder_final_norm",
-    )?;
-    let last_token_logits_tensor = apply_linear_with_optional_bias(
-        &mut graph,
-        &mut uploads,
-        tensor_cache,
-        persistent_weights,
-        source,
-        last_token_state,
-        &plan.output_projection.projection,
-        plan.output_projection.bias.as_ref(),
-        "decoder_output_projection",
+        plan,
+        config,
+        state_input,
+        prefix_len,
+        position_offset,
+        None,
+        shared_self_attention_mask,
+        self_kv_row_indices,
+        |graph, state| view_last_token_state(graph, state, hidden, prefix_len),
     )?;
 
     graph
@@ -2976,26 +2140,19 @@ fn execute_whisper_decoder_with_position_offset_ggml_v0(
             map_decoder_execute_graph_error("ggml_set_output(cross_attention)", error)
         })?;
     }
-    let graph_build_ms = graph_build_start.elapsed().as_millis();
 
-    let upload_start = Instant::now();
-    let upload_count = uploads.len();
-    let upload_bytes: usize = uploads.iter().map(|(_, values, _)| values.byte_len()).sum();
     let mut output_tensors = vec![graph_output_tensor];
     if let Some(attention_tensor) = last_token_cross_attention_tensor {
         output_tensors.push(attention_tensor);
     }
-    graph
-        .prepare_outputs_for_upload(&output_tensors)
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_backend_sched_alloc_graph(decoder_logits)", error)
-        })?;
-    for (tensor, values, label) in uploads {
-        upload_decoder_tensor(&mut graph, tensor, values, label, None)?;
-    }
-    let upload_ms = upload_start.elapsed().as_millis();
+    upload_decoder_graph(
+        &mut graph,
+        &output_tensors,
+        uploads,
+        "ggml_backend_sched_alloc_graph(decoder_logits)",
+        None,
+    )?;
 
-    let compute_start = Instant::now();
     let (logits, last_token_cross_attention_frame_probs, compute_evidence) =
         if let Some(attention_tensor) = last_token_cross_attention_tensor {
             let attention_len = encoder_frames
@@ -3064,19 +2221,6 @@ fn execute_whisper_decoder_with_position_offset_ggml_v0(
         last_token_cross_attention_frame_probs,
         compute_evidence,
     };
-    let compute_ms = compute_start.elapsed().as_millis();
-
-    emit_decoder_graph_detail_trace(
-        token_label,
-        prefix_len,
-        upload_count,
-        upload_bytes,
-        cross_cache_misses,
-        graph_build_ms,
-        upload_ms,
-        compute_ms,
-        graph_total_start.elapsed().as_millis(),
-    );
 
     Ok(output)
 }
@@ -3094,7 +2238,6 @@ pub(crate) fn run_whisper_decoder_reused_incremental_step_ggml_v0(
     config: WhisperDecoderGraphExecutionConfig,
     tensor_cache: &mut WhisperDecoderExecutionTensorCache,
 ) -> Result<WhisperDecoderGraphExecutionOutput, WhisperDecoderGraphExecutionError> {
-    let graph_total_start = Instant::now();
     validate_decoder_execution_config(plan, config)?;
     validate_decoder_tokens(plan, "decoder_reuse_token", &[token_id], position_offset)?;
     if runner.uses_scheduler() {
@@ -3132,15 +2275,8 @@ pub(crate) fn run_whisper_decoder_reused_incremental_step_ggml_v0(
         });
     }
 
-    let build_start = Instant::now();
-    let needs_build = reuse
-        .as_ref()
-        .map(|reuse| {
-            reuse.is_poisoned() || reuse.max_positions != max_positions || reuse.n_seq != 1
-        })
-        .unwrap_or(true);
-    if needs_build {
-        *reuse = Some(build_whisper_decoder_reusable_incremental_graph(
+    let reuse = prepare_reusable_decoder_graph(reuse, max_positions, || {
+        build_whisper_decoder_reusable_incremental_graph(
             runner,
             persistent_weights,
             plan,
@@ -3148,651 +2284,40 @@ pub(crate) fn run_whisper_decoder_reused_incremental_step_ggml_v0(
             config,
             tensor_cache,
             max_positions,
-        )?);
-    }
-    let graph_build_ms = if needs_build {
-        build_start.elapsed().as_millis()
-    } else {
-        0
-    };
-
-    let token_i32 =
-        i32::try_from(token_id).map_err(|_| WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!("token id {token_id} exceeds ggml i32 input range"),
-        })?;
-    let position_i32 = i32::try_from(position_offset).map_err(|_| {
-        WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "decoder position id exceeds ggml i32 input range".to_string(),
-        }
+        )
     })?;
+    let token_i32 = decoder_token_i32(token_id)?;
+    let position_i32 = decoder_position_i32(position_offset)?;
     let total_tokens = position_offset.checked_add(1).ok_or_else(|| {
         WhisperDecoderGraphExecutionError::InvalidInput {
             reason: "decoder reusable total token count overflows usize".to_string(),
         }
     })?;
 
-    let reuse = reuse
-        .as_mut()
-        .expect("whisper reusable decode graph built above");
-    let token_tensor = reuse.token_id;
-    let row_index = reuse.row_index;
-    let position_tensor = reuse.position;
-    let attention_mask = reuse.attention_mask;
-    let logits_tensor = reuse.logits;
-    let graph_max_positions = reuse.max_positions;
-    let upload_start = Instant::now();
-    let graph = reuse.builder();
-    graph
-        .set_i32_slice(token_tensor, &[token_i32], "whisper_reuse_token")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_i32_slice(reuse_token)", error)
-        })?;
-    graph
-        .set_i32_slice(row_index, &[position_i32], "whisper_reuse_row")
-        .map_err(|error| map_decoder_execute_graph_error("ggml_set_i32_slice(reuse_row)", error))?;
-    graph
-        .set_i32_slice(position_tensor, &[position_i32], "whisper_reuse_position")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_i32_slice(reuse_position)", error)
-        })?;
-    let mask_bits = build_fixed_kv_attention_mask_bits(graph_max_positions, total_tokens)
-        .map_err(|error| map_decoder_execute_graph_error("whisper_reuse_self_mask", error))?;
-    graph
-        .set_f16_bits_slice(attention_mask, &mask_bits, "whisper_reuse_self_mask")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_f16_bits_slice(reuse_mask)", error)
-        })?;
-    let upload_ms = upload_start.elapsed().as_millis();
+    execute_reusable_decoder_graph(
+        reuse,
+        token_i32,
+        position_i32,
+        total_tokens,
+        plan.output_projection.vocab_size,
+        |logits, compute_evidence| {
+            let greedy_token = argmax_finite(&logits)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| WhisperDecoderGraphExecutionError::GraphExecutionFailed {
+                    reason: "could not select greedy token from reusable decoder logits"
+                        .to_string(),
+                })?;
 
-    let compute_start = Instant::now();
-    let output = graph
-        .compute_output_f32_with_evidence(logits_tensor, plan.output_projection.vocab_size)
-        .map_err(
-            |error| WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-                reason: format!("decoder reusable graph compute failed: {error}"),
-            },
-        )?;
-    let (logits, compute_evidence) = output.into_parts();
-    let compute_ms = compute_start.elapsed().as_millis();
-    if logits.iter().any(|value| !value.is_finite()) {
-        return Err(WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-            reason: "decoder reusable logits contain non-finite values".to_string(),
-        });
-    }
-    let greedy_token = argmax_finite(&logits)
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-            reason: "could not select greedy token from reusable decoder logits".to_string(),
-        })?;
-
-    emit_decoder_graph_detail_trace(
-        "decoder_reuse_token",
-        1,
-        4,
-        (3 * std::mem::size_of::<i32>()) + (mask_bits.len() * std::mem::size_of::<u16>()),
-        0,
-        graph_build_ms,
-        upload_ms,
-        compute_ms,
-        graph_total_start.elapsed().as_millis(),
-    );
-
-    Ok(WhisperDecoderGraphExecutionOutput {
-        logits,
-        greedy_token,
-        prefix_len: 1,
-        vocab_size: plan.output_projection.vocab_size,
-        last_token_cross_attention_frame_probs: None,
-        compute_evidence,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_whisper_decoder_reused_batched_incremental_step_ggml_v0(
-    reuse: &mut Option<Seq2SeqReusableDecodeGraph>,
-    runner: &mut GgmlCpuGraphRunner,
-    persistent_weights: &WhisperDecoderPersistentWeightCache,
-    plan: &WhisperDecoderGraphPlan,
-    token_ids: &[u32],
-    positions: &[usize],
-    total_tokens_by_sequence: &[usize],
-    source: &dyn WhisperDecoderTensorSource,
-    config: WhisperDecoderGraphExecutionConfig,
-    tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-) -> Result<WhisperDecoderBatchedStepOutput, WhisperDecoderGraphExecutionError> {
-    let graph_total_start = Instant::now();
-    validate_decoder_execution_config(plan, config)?;
-    if runner.uses_scheduler() {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched reusable decode graph requires scheduler-off execution"
-                .to_string(),
-        });
-    }
-    if config.collect_cross_attention {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason:
-                "whisper batched reusable decode graph does not collect cross-attention outputs"
-                    .to_string(),
-        });
-    }
-    let n_seq = token_ids.len();
-    if n_seq <= 1 {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched reusable decode graph requires at least two sequences"
-                .to_string(),
-        });
-    }
-    if positions.len() != n_seq || total_tokens_by_sequence.len() != n_seq {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!(
-                "whisper batched decode shape mismatch: tokens={} positions={} totals={}",
-                token_ids.len(),
-                positions.len(),
-                total_tokens_by_sequence.len()
-            ),
-        });
-    }
-    if !persistent_weights.supports_cross_attention_for_plan(plan) {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched reusable decode graph requires resident cross-attention cache"
-                .to_string(),
-        });
-    }
-
-    let self_cache = persistent_weights.self_attention_cache();
-    let max_positions = self_cache.max_positions;
-    if self_cache.n_seq != n_seq {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!(
-                "whisper batched self-KV cache n_seq mismatch: cache={} batch={n_seq}",
-                self_cache.n_seq
-            ),
-        });
-    }
-    if persistent_weights
-        .cross_attention
-        .iter()
-        .any(|cache| cache.n_seq != n_seq)
-    {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched cross-attention cache n_seq mismatch".to_string(),
-        });
-    }
-    if positions.iter().any(|&position| position >= max_positions) {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!("whisper batched positions must be < {max_positions}"),
-        });
-    }
-    if total_tokens_by_sequence
-        .iter()
-        .any(|&total_tokens| total_tokens == 0 || total_tokens > max_positions)
-    {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!("whisper batched total token count must be in 1..={max_positions}"),
-        });
-    }
-    if positions
-        .iter()
-        .zip(total_tokens_by_sequence.iter())
-        .any(|(&position, &total_tokens)| position >= total_tokens)
-    {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched positions must be visible in the fixed KV mask".to_string(),
-        });
-    }
-    if positions
-        .iter()
-        .any(|&position| position >= plan.position_embedding.vocab_size)
-    {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched position id exceeds position embedding size".to_string(),
-        });
-    }
-    if token_ids.iter().any(|token| {
-        usize::try_from(*token)
-            .ok()
-            .map(|token| token >= plan.output_projection.vocab_size)
-            .unwrap_or(true)
-    }) {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched token ids contain out-of-vocabulary token".to_string(),
-        });
-    }
-
-    let build_start = Instant::now();
-    let needs_build = reuse
-        .as_ref()
-        .map(|reuse| {
-            reuse.is_poisoned() || reuse.max_positions != max_positions || reuse.n_seq != n_seq
-        })
-        .unwrap_or(true);
-    if needs_build {
-        *reuse = Some(build_whisper_decoder_reusable_incremental_graph_with_n_seq(
-            runner,
-            persistent_weights,
-            plan,
-            source,
-            config,
-            tensor_cache,
-            max_positions,
-            n_seq,
-        )?);
-    }
-    let graph_build_ms = if needs_build {
-        build_start.elapsed().as_millis()
-    } else {
-        0
-    };
-
-    let token_ids_i32 = token_ids
-        .iter()
-        .map(|&token_id| {
-            i32::try_from(token_id).map_err(|_| WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: format!("token id {token_id} exceeds ggml i32 input range"),
+            Ok(WhisperDecoderGraphExecutionOutput {
+                logits,
+                greedy_token,
+                prefix_len: 1,
+                vocab_size: plan.output_projection.vocab_size,
+                last_token_cross_attention_frame_probs: None,
+                compute_evidence,
             })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let positions_i32 = positions
-        .iter()
-        .map(|&position| {
-            i32::try_from(position).map_err(|_| WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: "decoder position id exceeds ggml i32 input range".to_string(),
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let reuse = reuse
-        .as_mut()
-        .expect("whisper batched reusable decode graph built above");
-    let token_tensor = reuse.token_id;
-    let row_index = reuse.row_index;
-    let position_tensor = reuse.position;
-    let attention_mask = reuse.attention_mask;
-    let logits_tensor = reuse.logits;
-    let graph_max_positions = reuse.max_positions;
-    let upload_start = Instant::now();
-    let graph = reuse.builder();
-    graph
-        .set_i32_slice(token_tensor, &token_ids_i32, "whisper_reuse_batch_token")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_i32_slice(reuse_batch_token)", error)
-        })?;
-    graph
-        .set_i32_slice(row_index, &positions_i32, "whisper_reuse_batch_row")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_i32_slice(reuse_batch_row)", error)
-        })?;
-    graph
-        .set_i32_slice(
-            position_tensor,
-            &positions_i32,
-            "whisper_reuse_batch_position",
-        )
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_i32_slice(reuse_batch_position)", error)
-        })?;
-    let mask_bits = build_fixed_kv_attention_mask_bits_for_sequences(
-        graph_max_positions,
-        total_tokens_by_sequence,
+        },
     )
-    .map_err(|error| map_decoder_execute_graph_error("whisper_reuse_batch_self_mask", error))?;
-    graph
-        .set_f16_bits_slice(attention_mask, &mask_bits, "whisper_reuse_batch_self_mask")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_f16_bits_slice(reuse_batch_mask)", error)
-        })?;
-    let upload_ms = upload_start.elapsed().as_millis();
-
-    let output_len = plan
-        .output_projection
-        .vocab_size
-        .checked_mul(n_seq)
-        .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched logits shape overflows usize".to_string(),
-        })?;
-    let compute_start = Instant::now();
-    let logits = graph
-        .compute_output_f32(logits_tensor, output_len)
-        .map_err(
-            |error| WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-                reason: format!("decoder batched reusable graph compute failed: {error}"),
-            },
-        )?;
-    let compute_ms = compute_start.elapsed().as_millis();
-    if logits.iter().any(|value| !value.is_finite()) {
-        return Err(WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-            reason: "decoder batched reusable logits contain non-finite values".to_string(),
-        });
-    }
-
-    emit_decoder_graph_detail_trace(
-        "decoder_reuse_batch",
-        n_seq,
-        4,
-        (3 * n_seq * std::mem::size_of::<i32>()) + (mask_bits.len() * std::mem::size_of::<u16>()),
-        0,
-        graph_build_ms,
-        upload_ms,
-        compute_ms,
-        graph_total_start.elapsed().as_millis(),
-    );
-
-    Ok(WhisperDecoderBatchedStepOutput {
-        logits,
-        vocab_size: plan.output_projection.vocab_size,
-        n_seq,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_whisper_decoder_batched_prefill_step_ggml_v0(
-    runner: &mut GgmlCpuGraphRunner,
-    persistent_weights: &WhisperDecoderPersistentWeightCache,
-    plan: &WhisperDecoderGraphPlan,
-    prompt_tokens: &[u32],
-    source: &dyn WhisperDecoderTensorSource,
-    config: WhisperDecoderGraphExecutionConfig,
-    tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-) -> Result<WhisperDecoderBatchedStepOutput, WhisperDecoderGraphExecutionError> {
-    let graph_total_start = Instant::now();
-    validate_decoder_execution_config(plan, config)?;
-    if runner.uses_scheduler() {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill requires scheduler-off execution".to_string(),
-        });
-    }
-    if config.collect_cross_attention {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill does not collect cross-attention outputs".to_string(),
-        });
-    }
-    validate_decoder_tokens(plan, "decoder_batched_prefill_token", prompt_tokens, 0)?;
-    if !persistent_weights.supports_cross_attention_for_plan(plan) {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill requires resident cross-attention cache".to_string(),
-        });
-    }
-
-    let self_cache = persistent_weights.self_attention_cache();
-    let max_positions = self_cache.max_positions;
-    let n_seq = self_cache.n_seq;
-    let token_count = prompt_tokens.len();
-    if n_seq <= 1 {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill requires at least two sequences".to_string(),
-        });
-    }
-    if token_count > max_positions {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!(
-                "whisper batched prefill token_count {token_count} exceeds KV cache size {max_positions}"
-            ),
-        });
-    }
-    if persistent_weights
-        .cross_attention
-        .iter()
-        .any(|cache| cache.n_seq != n_seq)
-    {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill cross-attention cache n_seq mismatch".to_string(),
-        });
-    }
-
-    let output_tokens = token_count.checked_mul(n_seq).ok_or_else(|| {
-        WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill token shape overflows usize".to_string(),
-        }
-    })?;
-    let mut token_ids = Vec::with_capacity(output_tokens);
-    let mut positions = Vec::with_capacity(output_tokens);
-    let mut row_indices_i32 = Vec::with_capacity(output_tokens);
-    let mut row_indices_usize = Vec::with_capacity(output_tokens);
-    for _ in 0..n_seq {
-        for (position, &token_id) in prompt_tokens.iter().enumerate() {
-            let token_i32 = i32::try_from(token_id).map_err(|_| {
-                WhisperDecoderGraphExecutionError::InvalidInput {
-                    reason: format!("token id {token_id} exceeds ggml i32 input range"),
-                }
-            })?;
-            let position_i32 = i32::try_from(position).map_err(|_| {
-                WhisperDecoderGraphExecutionError::InvalidInput {
-                    reason: "decoder position id exceeds ggml i32 input range".to_string(),
-                }
-            })?;
-            token_ids.push(token_i32);
-            positions.push(position_i32);
-            row_indices_i32.push(position_i32);
-            row_indices_usize.push(position);
-        }
-    }
-
-    let hidden = plan.input_shape.hidden_size;
-    let encoder_frames = plan.input_shape.encoder_frames;
-    let graph_build_start = Instant::now();
-    let mut graph = runner.start_graph();
-    let mut uploads = Vec::new();
-    let token_ids_tensor = graph
-        .new_tensor_1d_i32(output_tokens, "whisper_prefill_token")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_new_tensor_1d(prefill_token)", error)
-        })?;
-    let positions_tensor = graph
-        .new_tensor_1d_i32(output_tokens, "whisper_prefill_position")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_new_tensor_1d(prefill_position)", error)
-        })?;
-    let row_index_tensor = graph
-        .new_tensor_4d_i32(token_count, 1, n_seq, 1, "whisper_prefill_row")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_new_tensor_4d(prefill_row)", error)
-        })?;
-    let attention_mask = graph
-        .new_tensor_4d_f16(
-            max_positions,
-            token_count,
-            1,
-            n_seq,
-            "whisper_prefill_self_mask",
-        )
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_new_tensor_4d(prefill_mask)", error)
-        })?;
-    graph
-        .set_input(token_ids_tensor)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_set_input(prefill_token)", error))?;
-    graph.set_input(positions_tensor).map_err(|error| {
-        map_decoder_execute_graph_error("ggml_set_input(prefill_position)", error)
-    })?;
-    graph
-        .set_input(row_index_tensor)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_set_input(prefill_row)", error))?;
-    graph
-        .set_input(attention_mask)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_set_input(prefill_mask)", error))?;
-
-    let token_state = graph
-        .get_rows(persistent_weights.token_embedding(), token_ids_tensor)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_get_rows(prefill_token)", error))?;
-    let position_state = graph
-        .get_rows(persistent_weights.position_embedding(), positions_tensor)
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_get_rows(prefill_position)", error)
-        })?;
-    let mut state = graph
-        .add(token_state, position_state)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_add(prefill_embedding)", error))?;
-    let build_self_kv_state = WhisperDecoderSelfKvCacheState::new();
-    for layer in &plan.layers {
-        state = apply_decoder_self_attention(
-            &mut graph,
-            &mut uploads,
-            tensor_cache,
-            Some(persistent_weights),
-            Some(&build_self_kv_state),
-            source,
-            state,
-            layer,
-            hidden,
-            token_count,
-            0,
-            Some(max_positions),
-            Some(attention_mask),
-            Some(row_index_tensor),
-            config.attention_heads,
-            config.layer_norm_epsilon,
-            config.use_self_flash_attention,
-            n_seq,
-        )?;
-        let cross_attention = apply_decoder_cross_attention(
-            &mut graph,
-            &mut uploads,
-            tensor_cache,
-            Some(persistent_weights),
-            source,
-            state,
-            None,
-            layer,
-            hidden,
-            token_count,
-            encoder_frames,
-            config.attention_heads,
-            config.layer_norm_epsilon,
-            config.use_cross_flash_attention,
-            false,
-            n_seq,
-        )?;
-        state = apply_decoder_mlp(
-            &mut graph,
-            &mut uploads,
-            tensor_cache,
-            Some(persistent_weights),
-            source,
-            cross_attention.state,
-            layer,
-            config.layer_norm_epsilon,
-        )?;
-    }
-
-    let last_token_state =
-        view_batched_last_token_state(&mut graph, state, hidden, token_count, n_seq)?;
-    let last_token_state = apply_affine_layer_norm(
-        &mut graph,
-        &mut uploads,
-        tensor_cache,
-        Some(persistent_weights),
-        source,
-        last_token_state,
-        config.layer_norm_epsilon,
-        &plan.final_norm,
-        "decoder_prefill_final_norm",
-    )?;
-    let logits = apply_linear_with_optional_bias(
-        &mut graph,
-        &mut uploads,
-        tensor_cache,
-        Some(persistent_weights),
-        source,
-        last_token_state,
-        &plan.output_projection.projection,
-        plan.output_projection.bias.as_ref(),
-        "decoder_prefill_output_projection",
-    )?;
-    graph.set_output(logits).map_err(|error| {
-        map_decoder_execute_graph_error("ggml_set_output(prefill_logits)", error)
-    })?;
-    let graph_build_ms = graph_build_start.elapsed().as_millis();
-
-    graph
-        .set_i32_slice(token_ids_tensor, &token_ids, "whisper_prefill_token")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_i32_slice(prefill_token)", error)
-        })?;
-    graph
-        .set_i32_slice(positions_tensor, &positions, "whisper_prefill_position")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_i32_slice(prefill_position)", error)
-        })?;
-    graph
-        .set_i32_slice(row_index_tensor, &row_indices_i32, "whisper_prefill_row")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_i32_slice(prefill_row)", error)
-        })?;
-    let mask_bits = build_fixed_kv_attention_mask_bits_for_query_rows(
-        max_positions,
-        token_count,
-        n_seq,
-        &row_indices_usize,
-    )
-    .map_err(|error| map_decoder_execute_graph_error("whisper_prefill_self_mask", error))?;
-    graph
-        .set_f16_bits_slice(attention_mask, &mask_bits, "whisper_prefill_self_mask")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_f16_bits_slice(prefill_mask)", error)
-        })?;
-
-    let upload_start = Instant::now();
-    let upload_count = uploads.len();
-    let upload_bytes: usize = uploads.iter().map(|(_, values, _)| values.byte_len()).sum();
-    graph
-        .prepare_outputs_for_upload(&[logits])
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_backend_sched_alloc_graph(prefill_logits)", error)
-        })?;
-    for (tensor, values, label) in uploads {
-        upload_decoder_tensor(
-            &mut graph,
-            tensor,
-            values,
-            label,
-            Some("decoder_prefill_static"),
-        )?;
-    }
-    let upload_ms = upload_start.elapsed().as_millis();
-
-    let output_len = plan
-        .output_projection
-        .vocab_size
-        .checked_mul(n_seq)
-        .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper batched prefill logits shape overflows usize".to_string(),
-        })?;
-    let compute_start = Instant::now();
-    let logits = graph
-        .compute_output_f32(logits, output_len)
-        .map_err(
-            |error| WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-                reason: format!("decoder batched prefill graph compute failed: {error}"),
-            },
-        )?;
-    let compute_ms = compute_start.elapsed().as_millis();
-    if logits.iter().any(|value| !value.is_finite()) {
-        return Err(WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-            reason: "decoder batched prefill logits contain non-finite values".to_string(),
-        });
-    }
-
-    emit_decoder_graph_detail_trace(
-        "decoder_batched_prefill",
-        token_count,
-        upload_count + 4,
-        upload_bytes
-            + (token_ids.len() * std::mem::size_of::<i32>())
-            + (positions.len() * std::mem::size_of::<i32>())
-            + (row_indices_i32.len() * std::mem::size_of::<i32>())
-            + (mask_bits.len() * std::mem::size_of::<u16>()),
-        0,
-        graph_build_ms,
-        upload_ms,
-        compute_ms,
-        graph_total_start.elapsed().as_millis(),
-    );
-
-    Ok(WhisperDecoderBatchedStepOutput {
-        logits,
-        vocab_size: plan.output_projection.vocab_size,
-        n_seq,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3805,76 +2330,29 @@ fn build_whisper_decoder_reusable_incremental_graph(
     tensor_cache: &mut WhisperDecoderExecutionTensorCache,
     max_positions: usize,
 ) -> Result<Seq2SeqReusableDecodeGraph, WhisperDecoderGraphExecutionError> {
-    build_whisper_decoder_reusable_incremental_graph_with_n_seq(
-        runner,
-        persistent_weights,
-        plan,
-        source,
-        config,
-        tensor_cache,
-        max_positions,
-        1,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_whisper_decoder_reusable_incremental_graph_with_n_seq(
-    runner: &mut GgmlCpuGraphRunner,
-    persistent_weights: &WhisperDecoderPersistentWeightCache,
-    plan: &WhisperDecoderGraphPlan,
-    source: &dyn WhisperDecoderTensorSource,
-    config: WhisperDecoderGraphExecutionConfig,
-    tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-    max_positions: usize,
-    n_seq: usize,
-) -> Result<Seq2SeqReusableDecodeGraph, WhisperDecoderGraphExecutionError> {
-    if n_seq == 0 {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "whisper reusable decode graph n_seq must be positive".to_string(),
-        });
-    }
     let hidden = plan.input_shape.hidden_size;
-    let encoder_frames = plan.input_shape.encoder_frames;
     let mut session = runner
         .start_persistent_graph_session_with_node_capacity(4_096)
         .map_err(|error| map_decoder_execute_graph_error("whisper_reuse_session", error))?;
     let graph = session.builder();
     let token_id = graph
-        .new_tensor_1d_i32(n_seq, "whisper_reuse_token")
+        .new_tensor_1d_i32(1, "whisper_reuse_token")
         .map_err(|error| {
             map_decoder_execute_graph_error("ggml_new_tensor_1d(reuse_token)", error)
         })?;
-    let row_index = if n_seq == 1 {
-        graph
-            .new_tensor_1d_i32(1, "whisper_reuse_row")
-            .map_err(|error| {
-                map_decoder_execute_graph_error("ggml_new_tensor_1d(reuse_row)", error)
-            })?
-    } else {
-        graph
-            .new_tensor_4d_i32(1, 1, n_seq, 1, "whisper_reuse_row")
-            .map_err(|error| {
-                map_decoder_execute_graph_error("ggml_new_tensor_4d(reuse_row)", error)
-            })?
-    };
+    let row_index = graph
+        .new_tensor_1d_i32(1, "whisper_reuse_row")
+        .map_err(|error| map_decoder_execute_graph_error("ggml_new_tensor_1d(reuse_row)", error))?;
     let position = graph
-        .new_tensor_1d_i32(n_seq, "whisper_reuse_position")
+        .new_tensor_1d_i32(1, "whisper_reuse_position")
         .map_err(|error| {
             map_decoder_execute_graph_error("ggml_new_tensor_1d(reuse_position)", error)
         })?;
-    let attention_mask = if n_seq == 1 {
-        graph
-            .new_tensor_3d_f16(max_positions, 1, 1, "whisper_reuse_self_mask")
-            .map_err(|error| {
-                map_decoder_execute_graph_error("ggml_new_tensor_3d(reuse_mask)", error)
-            })?
-    } else {
-        graph
-            .new_tensor_4d_f16(max_positions, 1, 1, n_seq, "whisper_reuse_self_mask")
-            .map_err(|error| {
-                map_decoder_execute_graph_error("ggml_new_tensor_4d(reuse_mask)", error)
-            })?
-    };
+    let attention_mask = graph
+        .new_tensor_3d_f16(max_positions, 1, 1, "whisper_reuse_self_mask")
+        .map_err(|error| {
+            map_decoder_execute_graph_error("ggml_new_tensor_3d(reuse_mask)", error)
+        })?;
     graph
         .set_input(token_id)
         .map_err(|error| map_decoder_execute_graph_error("ggml_set_input(reuse_token)", error))?;
@@ -3894,107 +2372,42 @@ fn build_whisper_decoder_reusable_incremental_graph_with_n_seq(
     let position_state = graph
         .get_rows(persistent_weights.position_embedding(), position)
         .map_err(|error| map_decoder_execute_graph_error("ggml_get_rows(reuse_position)", error))?;
-    let mut state = graph
+    let state = graph
         .add(token_state, position_state)
         .map_err(|error| map_decoder_execute_graph_error("ggml_add(reuse_embedding)", error))?;
     let mut uploads = Vec::new();
-    let build_self_kv_state = WhisperDecoderSelfKvCacheState::new();
-    for layer in &plan.layers {
-        state = apply_decoder_self_attention(
-            graph,
-            &mut uploads,
-            tensor_cache,
-            Some(persistent_weights),
-            Some(&build_self_kv_state),
-            source,
-            state,
-            layer,
-            hidden,
-            1,
-            0,
-            Some(max_positions),
-            Some(attention_mask),
-            Some(row_index),
-            config.attention_heads,
-            config.layer_norm_epsilon,
-            config.use_self_flash_attention,
-            n_seq,
-        )?;
-        let cross_attention = apply_decoder_cross_attention(
-            graph,
-            &mut uploads,
-            tensor_cache,
-            Some(persistent_weights),
-            source,
-            state,
-            None,
-            layer,
-            hidden,
-            1,
-            encoder_frames,
-            config.attention_heads,
-            config.layer_norm_epsilon,
-            config.use_cross_flash_attention,
-            false,
-            n_seq,
-        )?;
-        state = cross_attention.state;
-        state = apply_decoder_mlp(
-            graph,
-            &mut uploads,
-            tensor_cache,
-            Some(persistent_weights),
-            source,
-            state,
-            layer,
-            config.layer_norm_epsilon,
-        )?;
-    }
-
-    let last_token_state = if n_seq == 1 {
-        view_last_token_state(graph, state, hidden, 1)?
-    } else {
-        state
-    };
-    let last_token_state = apply_affine_layer_norm(
+    let (logits, _) = build_decoder_logits(
         graph,
         &mut uploads,
         tensor_cache,
-        Some(persistent_weights),
+        persistent_weights,
+        &WhisperDecoderSelfKvCacheState::new(),
         source,
-        last_token_state,
-        config.layer_norm_epsilon,
-        &plan.final_norm,
-        "decoder_reuse_final_norm",
+        plan,
+        config,
+        state,
+        1,
+        0,
+        Some(max_positions),
+        Some(attention_mask),
+        Some(row_index),
+        |graph, state| view_last_token_state(graph, state, hidden, 1),
     )?;
-    let logits = apply_linear_with_optional_bias(
-        graph,
-        &mut uploads,
-        tensor_cache,
-        Some(persistent_weights),
-        source,
-        last_token_state,
-        &plan.output_projection.projection,
-        plan.output_projection.bias.as_ref(),
-        "decoder_reuse_output_projection",
-    )?;
-
     graph
         .set_output(logits)
         .map_err(|error| map_decoder_execute_graph_error("ggml_set_output(reuse_logits)", error))?;
-    graph
-        .prepare_outputs_for_upload(&[logits])
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_backend_sched_alloc_graph(reuse_logits)", error)
-        })?;
-    for (tensor, values, label) in uploads {
-        upload_decoder_tensor(graph, tensor, values, label, Some("decoder_reuse_static"))?;
-    }
+    upload_decoder_graph(
+        graph,
+        &[logits],
+        uploads,
+        "ggml_backend_sched_alloc_graph(reuse_logits)",
+        Some("decoder_reuse_static"),
+    )?;
 
     Ok(Seq2SeqReusableDecodeGraph::new_with_borrowed_kv_arena(
         session,
         max_positions,
-        n_seq,
+        1,
         token_id,
         row_index,
         position,
@@ -4003,36 +2416,213 @@ fn build_whisper_decoder_reusable_incremental_graph_with_n_seq(
     ))
 }
 
-fn decoder_step_needs_encoder_hidden(
-    plan: &WhisperDecoderGraphPlan,
-    persistent_weights: Option<&WhisperDecoderPersistentWeightCache>,
-) -> bool {
-    let Some(persistent_weights) = persistent_weights else {
-        return true;
-    };
-    plan.layers
-        .iter()
-        .any(|layer| !persistent_weights.has_cross_attention(layer.layer_idx))
+fn decoder_token_i32(token_id: u32) -> Result<i32, WhisperDecoderGraphExecutionError> {
+    i32::try_from(token_id).map_err(|_| WhisperDecoderGraphExecutionError::InvalidInput {
+        reason: format!("token id {token_id} exceeds ggml i32 input range"),
+    })
+}
+
+fn decoder_position_i32(position: usize) -> Result<i32, WhisperDecoderGraphExecutionError> {
+    i32::try_from(position).map_err(|_| WhisperDecoderGraphExecutionError::InvalidInput {
+        reason: "decoder position id exceeds ggml i32 input range".to_string(),
+    })
+}
+
+fn prepare_reusable_decoder_graph(
+    reuse: &mut Option<Seq2SeqReusableDecodeGraph>,
+    max_positions: usize,
+    build: impl FnOnce() -> Result<Seq2SeqReusableDecodeGraph, WhisperDecoderGraphExecutionError>,
+) -> Result<&mut Seq2SeqReusableDecodeGraph, WhisperDecoderGraphExecutionError> {
+    if reuse
+        .as_ref()
+        .is_none_or(|graph| graph.is_poisoned() || graph.max_positions != max_positions)
+    {
+        *reuse = None;
+        *reuse = Some(build()?);
+    }
+    Ok(reuse.as_mut().expect("initialized reusable graph"))
+}
+
+fn execute_reusable_decoder_graph<T>(
+    reuse: &mut Seq2SeqReusableDecodeGraph,
+    token_id: i32,
+    position_id: i32,
+    total: usize,
+    vocab_size: usize,
+    finish: impl FnOnce(
+        Vec<f32>,
+        Option<GgmlSelectionEvidenceRef>,
+    ) -> Result<T, WhisperDecoderGraphExecutionError>,
+) -> Result<T, WhisperDecoderGraphExecutionError> {
+    let token_tensor = reuse.token_id;
+    let row_index = reuse.row_index;
+    let position_tensor = reuse.position;
+    let attention_mask = reuse.attention_mask;
+    let logits_tensor = reuse.logits;
+    let max_positions = reuse.max_positions;
+
+    let graph = reuse.builder();
+    let (token, row, position, mask) = (
+        ("whisper_reuse_token", "ggml_set_i32_slice(reuse_token)"),
+        ("whisper_reuse_row", "ggml_set_i32_slice(reuse_row)"),
+        (
+            "whisper_reuse_position",
+            "ggml_set_i32_slice(reuse_position)",
+        ),
+        (
+            "whisper_reuse_self_mask",
+            "ggml_set_f16_bits_slice(reuse_mask)",
+        ),
+    );
+    for (tensor, values, (label, primitive)) in [
+        (token_tensor, &[token_id], token),
+        (row_index, &[position_id], row),
+        (position_tensor, &[position_id], position),
+    ] {
+        graph
+            .set_i32_slice(tensor, values, label)
+            .map_err(|error| map_decoder_execute_graph_error(primitive, error))?;
+    }
+    let (mask_label, mask_primitive) = mask;
+    let mask_bits = build_fixed_kv_attention_mask_bits(max_positions, total)
+        .map_err(|error| map_decoder_execute_graph_error(mask_label, error))?;
+    graph
+        .set_f16_bits_slice(attention_mask, &mask_bits, mask_label)
+        .map_err(|error| map_decoder_execute_graph_error(mask_primitive, error))?;
+
+    let (logits, evidence) = compute_decoder_logits(graph, logits_tensor, vocab_size, "reusable")?;
+    finish(logits, evidence)
+}
+
+fn compute_decoder_logits<'a>(
+    graph: &mut GgmlCpuGraphBuilder<'a>,
+    logits: GgmlCpuTensor<'a>,
+    vocab_size: usize,
+    context: &str,
+) -> Result<(Vec<f32>, Option<GgmlSelectionEvidenceRef>), WhisperDecoderGraphExecutionError> {
+    let (logits, evidence) = graph
+        .compute_output_f32_with_evidence(logits, vocab_size)
+        .map_err(
+            |error| WhisperDecoderGraphExecutionError::GraphExecutionFailed {
+                reason: format!("decoder {context} graph compute failed: {error}"),
+            },
+        )?
+        .into_parts();
+
+    if logits.iter().any(|value| !value.is_finite()) {
+        return Err(WhisperDecoderGraphExecutionError::GraphExecutionFailed {
+            reason: format!("decoder {context} logits contain non-finite values"),
+        });
+    }
+    Ok((logits, evidence))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_decoder_graph_detail_trace(
-    token_label: &'static str,
+fn build_decoder_logits<'a>(
+    graph: &mut GgmlCpuGraphBuilder<'a>,
+    uploads: &mut Vec<DecoderUpload<'a>>,
+    tensor_cache: &mut WhisperDecoderExecutionTensorCache,
+    persistent_weights: &WhisperDecoderPersistentWeightCache,
+    self_kv_state: &WhisperDecoderSelfKvCacheState,
+    source: &dyn WhisperDecoderTensorSource,
+    plan: &WhisperDecoderGraphPlan,
+    config: WhisperDecoderGraphExecutionConfig,
+    state_input: GgmlCpuTensor<'a>,
     token_count: usize,
-    upload_count: usize,
-    upload_bytes: usize,
-    cross_cache_misses: usize,
-    graph_build_ms: u128,
-    upload_ms: u128,
-    compute_ms: u128,
-    total_ms: u128,
-) {
-    if std::env::var_os("OPENASR_WHISPER_GGML_TRACE").is_none() {
-        return;
-    }
-    eprintln!(
-        "openasr_whisper_ggml_trace stage=decoder_graph event=detail status=ok token_label={token_label} token_count={token_count} upload_count={upload_count} upload_bytes={upload_bytes} cross_cache_misses={cross_cache_misses} graph_build_ms={graph_build_ms} upload_ms={upload_ms} compute_ms={compute_ms} total_ms={total_ms}"
-    );
+    position_offset: usize,
+    kv_len: Option<usize>,
+    shared_self_attention_mask: Option<GgmlCpuTensor<'a>>,
+    self_kv_row_indices: Option<GgmlCpuTensor<'a>>,
+    last_token: impl FnOnce(
+        &mut GgmlCpuGraphBuilder<'a>,
+        GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, WhisperDecoderGraphExecutionError>,
+) -> Result<(GgmlCpuTensor<'a>, Option<GgmlCpuTensor<'a>>), WhisperDecoderGraphExecutionError> {
+    let hidden = plan.input_shape.hidden_size;
+    let encoder_frames = plan.input_shape.encoder_frames;
+
+    let mut last_token_cross_attention_tensor = None;
+
+    let state = seq2seq_indexed_layer_stack(
+        graph,
+        state_input,
+        &plan.layers,
+        |graph, state, position, layer| {
+            let state = apply_decoder_self_attention(
+                graph,
+                uploads,
+                tensor_cache,
+                persistent_weights,
+                self_kv_state,
+                source,
+                state,
+                layer,
+                hidden,
+                token_count,
+                position_offset,
+                kv_len,
+                shared_self_attention_mask,
+                self_kv_row_indices,
+                config.attention_heads,
+                config.layer_norm_epsilon,
+                config.use_self_flash_attention,
+            )?;
+            let cross_attention = apply_decoder_cross_attention(
+                graph,
+                uploads,
+                tensor_cache,
+                persistent_weights,
+                source,
+                state,
+                layer,
+                hidden,
+                token_count,
+                encoder_frames,
+                config.attention_heads,
+                config.layer_norm_epsilon,
+                config.use_cross_flash_attention,
+                config.collect_cross_attention && position.is_last,
+            )?;
+            if position.is_last {
+                last_token_cross_attention_tensor = cross_attention.last_token_frame_probs;
+            }
+            apply_decoder_mlp(
+                graph,
+                uploads,
+                tensor_cache,
+                persistent_weights,
+                source,
+                cross_attention.state,
+                layer,
+                config.layer_norm_epsilon,
+            )
+        },
+    )?;
+
+    let last_token_state = last_token(graph, state)?;
+    let last_token_state = apply_affine_layer_norm(
+        graph,
+        uploads,
+        tensor_cache,
+        persistent_weights,
+        source,
+        last_token_state,
+        config.layer_norm_epsilon,
+        &plan.final_norm,
+        "decoder_final_norm",
+    )?;
+    let logits = apply_linear_with_optional_bias(
+        graph,
+        uploads,
+        tensor_cache,
+        Some(persistent_weights),
+        source,
+        last_token_state,
+        &plan.output_projection.projection,
+        plan.output_projection.bias.as_ref(),
+        "decoder_output_projection",
+    )?;
+    Ok((logits, last_token_cross_attention_tensor))
 }
 
 fn validate_decoder_execution_config(
@@ -4106,59 +2696,31 @@ fn validate_decoder_tokens(
     Ok(())
 }
 
-fn validate_encoder_hidden_input(
-    plan: &WhisperDecoderGraphPlan,
-    encoder_hidden_state: &[f32],
-) -> Result<(), WhisperDecoderGraphExecutionError> {
-    let expected_encoder_values = plan
-        .input_shape
-        .encoder_frames
-        .checked_mul(plan.input_shape.hidden_size)
-        .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "encoder hidden input shape overflows usize".to_string(),
-        })?;
-    if encoder_hidden_state.len() != expected_encoder_values {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!(
-                "encoder hidden input has {} elements but expected {} for [{}, {}]",
-                encoder_hidden_state.len(),
-                expected_encoder_values,
-                plan.input_shape.encoder_frames,
-                plan.input_shape.hidden_size
-            ),
-        });
-    }
-    if encoder_hidden_state.iter().any(|value| !value.is_finite()) {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "encoder_hidden_state contains non-finite values".to_string(),
-        });
-    }
-    Ok(())
-}
-
 enum DecoderUploadData<'a> {
     F32(Arc<[f32]>),
     F32Borrowed(&'a [f32]),
     F16Bits(HostF16Bits),
     Bytes(HostTensorBytes),
-    I32(Arc<[i32]>),
-    I32Borrowed(&'a [i32]),
-}
-
-impl DecoderUploadData<'_> {
-    fn byte_len(&self) -> usize {
-        match self {
-            Self::F32(values) => values.len().saturating_mul(std::mem::size_of::<f32>()),
-            Self::F32Borrowed(values) => values.len().saturating_mul(std::mem::size_of::<f32>()),
-            Self::F16Bits(values) => values.len().saturating_mul(std::mem::size_of::<u16>()),
-            Self::Bytes(values) => values.len(),
-            Self::I32(values) => values.len().saturating_mul(std::mem::size_of::<i32>()),
-            Self::I32Borrowed(values) => values.len().saturating_mul(std::mem::size_of::<i32>()),
-        }
-    }
+    I32(Cow<'a, [i32]>),
 }
 
 type DecoderUpload<'a> = (GgmlCpuTensor<'a>, DecoderUploadData<'a>, &'static str);
+
+fn upload_decoder_graph<'a>(
+    graph: &mut GgmlCpuGraphBuilder<'a>,
+    outputs: &[GgmlCpuTensor<'a>],
+    uploads: Vec<DecoderUpload<'a>>,
+    primitive: &'static str,
+    context: Option<&'static str>,
+) -> Result<(), WhisperDecoderGraphExecutionError> {
+    graph
+        .prepare_outputs_for_upload(outputs)
+        .map_err(|error| map_decoder_execute_graph_error(primitive, error))?;
+    for (tensor, values, label) in uploads {
+        upload_decoder_tensor(graph, tensor, values, label, context)?;
+    }
+    Ok(())
+}
 
 fn upload_decoder_tensor<'g, 'v>(
     graph: &mut GgmlCpuGraphBuilder<'g>,
@@ -4175,7 +2737,6 @@ fn upload_decoder_tensor<'g, 'v>(
         }
         DecoderUploadData::Bytes(values) => graph.set_bytes_slice(tensor, values.as_ref(), label),
         DecoderUploadData::I32(values) => graph.set_i32_slice(tensor, values.as_ref(), label),
-        DecoderUploadData::I32Borrowed(values) => graph.set_i32_slice(tensor, values, label),
     }
     .map_err(
         |error| WhisperDecoderGraphExecutionError::GraphExecutionFailed {
@@ -4246,69 +2807,15 @@ fn view_last_token_state<'a>(
         .map_err(|error| map_decoder_execute_graph_error("ggml_view_2d(last_token_state)", error))
 }
 
-fn view_batched_last_token_state<'a>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    state: GgmlCpuTensor<'a>,
-    hidden: usize,
-    token_count: usize,
-    n_seq: usize,
-) -> Result<GgmlCpuTensor<'a>, WhisperDecoderGraphExecutionError> {
-    if token_count == 0 || n_seq == 0 {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "batched last-token state requires positive token_count and n_seq".to_string(),
-        });
-    }
-    if n_seq == 1 {
-        return view_last_token_state(graph, state, hidden, token_count);
-    }
-    let contiguous_state = graph
-        .cont(state)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_cont(batched_last_token)", error))?;
-    let element_size = std::mem::size_of::<f32>();
-    let column_stride = hidden
-        .checked_mul(token_count)
-        .and_then(|value| value.checked_mul(element_size))
-        .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "batched last-token state column stride overflows usize".to_string(),
-        })?;
-    let offset = token_count
-        .checked_sub(1)
-        .and_then(|index| index.checked_mul(hidden))
-        .and_then(|value| value.checked_mul(element_size))
-        .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "batched last-token state offset overflows usize".to_string(),
-        })?;
-    graph
-        .view_2d(contiguous_state, hidden, n_seq, column_stride, offset)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_view_2d(batched_last_token)", error))
-}
-
-fn merge_attention_context_with_n_seq<'a>(
+fn merge_attention_context<'a>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
     context: GgmlCpuTensor<'a>,
     hidden: usize,
     token_count: usize,
-    n_seq: usize,
     label: &'static str,
 ) -> Result<GgmlCpuTensor<'a>, WhisperDecoderGraphExecutionError> {
-    let output_columns = token_count.checked_mul(n_seq).ok_or_else(|| {
-        WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "attention context output shape overflows usize".to_string(),
-        }
-    })?;
-    if n_seq == 1 || token_count == 1 {
-        return graph
-            .reshape_2d(context, hidden, output_columns)
-            .map_err(|error| map_decoder_execute_graph_error(label, error));
-    }
-    let context = graph
-        .permute(context, 0, 2, 1, 3)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_permute(attn_merge)", error))?;
-    let context = graph
-        .cont(context)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_cont(attn_merge)", error))?;
     graph
-        .reshape_2d(context, hidden, output_columns)
+        .reshape_2d(context, hidden, token_count)
         .map_err(|error| map_decoder_execute_graph_error(label, error))
 }
 
@@ -4342,36 +2849,6 @@ fn reshape_projected_hidden_sequence_to_heads<'a>(
     )
 }
 
-fn reshape_projected_hidden_sequence_to_heads_with_n_seq<'a>(
-    graph: &GgmlCpuGraphBuilder<'a>,
-    projection: GgmlCpuTensor<'a>,
-    head_dim: usize,
-    sequence_len: usize,
-    attention_heads: usize,
-    n_seq: usize,
-    label: &'static str,
-) -> Result<GgmlCpuTensor<'a>, WhisperDecoderGraphExecutionError> {
-    if n_seq == 1 {
-        return reshape_projected_hidden_sequence_to_heads(
-            graph,
-            projection,
-            head_dim,
-            sequence_len,
-            attention_heads,
-            label,
-        );
-    }
-    let reshaped = graph
-        .reshape_4d(projection, head_dim, attention_heads, sequence_len, n_seq)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_reshape_4d(attn_heads)", error))?;
-    let permuted = graph
-        .permute(reshaped, 0, 2, 1, 3)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_permute(attn_heads)", error))?;
-    graph
-        .cont(permuted)
-        .map_err(|error| map_decoder_execute_graph_error(label, error))
-}
-
 fn reshape_projected_hidden_sequence_to_heads_view<'a>(
     graph: &GgmlCpuGraphBuilder<'a>,
     projection: GgmlCpuTensor<'a>,
@@ -4395,34 +2872,6 @@ fn reshape_projected_hidden_sequence_to_heads_view<'a>(
             cont: "ggml_cont(attn_heads_view)",
         },
         map_decoder_execute_graph_error,
-    )
-}
-
-fn reshape_projected_hidden_sequence_to_heads_view_with_n_seq<'a>(
-    graph: &GgmlCpuGraphBuilder<'a>,
-    projection: GgmlCpuTensor<'a>,
-    head_dim: usize,
-    sequence_len: usize,
-    attention_heads: usize,
-    n_seq: usize,
-) -> Result<GgmlCpuTensor<'a>, WhisperDecoderGraphExecutionError> {
-    if n_seq == 1 {
-        return reshape_projected_hidden_sequence_to_heads_view(
-            graph,
-            projection,
-            head_dim,
-            sequence_len,
-            attention_heads,
-        );
-    }
-    reshape_projected_hidden_sequence_to_heads_with_n_seq(
-        graph,
-        projection,
-        head_dim,
-        sequence_len,
-        attention_heads,
-        n_seq,
-        "ggml_cont(attn_heads_view)",
     )
 }
 
@@ -4451,67 +2900,13 @@ fn view_f16_hidden_sequence_to_heads<'a>(
         .map_err(|error| map_decoder_execute_graph_error(label, error))
 }
 
-fn view_f16_hidden_sequence_to_heads_with_n_seq<'a>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    tensor: GgmlCpuTensor<'a>,
-    hidden: usize,
-    head_dim: usize,
-    sequence_len: usize,
-    attention_heads: usize,
-    n_seq: usize,
-    sequence_stride: usize,
-    label: &'static str,
-) -> Result<GgmlCpuTensor<'a>, WhisperDecoderGraphExecutionError> {
-    if n_seq == 1 {
-        return view_f16_hidden_sequence_to_heads(
-            graph,
-            tensor,
-            hidden,
-            head_dim,
-            sequence_len,
-            attention_heads,
-            label,
-        );
-    }
-    let element_size = std::mem::size_of::<u16>();
-    let nb1 = hidden.checked_mul(element_size).ok_or_else(|| {
-        WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "attention hidden stride overflows usize".to_string(),
-        }
-    })?;
-    let nb2 = head_dim.checked_mul(element_size).ok_or_else(|| {
-        WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "attention head stride overflows usize".to_string(),
-        }
-    })?;
-    let nb3 = hidden
-        .checked_mul(sequence_stride)
-        .and_then(|value| value.checked_mul(element_size))
-        .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "attention sequence slot stride overflows usize".to_string(),
-        })?;
-    graph
-        .view_4d(
-            tensor,
-            head_dim,
-            sequence_len,
-            attention_heads,
-            n_seq,
-            nb1,
-            nb2,
-            nb3,
-            0,
-        )
-        .map_err(|error| map_decoder_execute_graph_error(label, error))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn apply_decoder_self_attention<'a>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
     uploads: &mut Vec<DecoderUpload<'a>>,
     tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-    persistent_weights: Option<&WhisperDecoderPersistentWeightCache>,
-    self_kv_state: Option<&WhisperDecoderSelfKvCacheState>,
+    persistent_weights: &WhisperDecoderPersistentWeightCache,
+    self_kv_state: &WhisperDecoderSelfKvCacheState,
     source: &dyn WhisperDecoderTensorSource,
     input: GgmlCpuTensor<'a>,
     layer: &WhisperDecoderLayerPlan,
@@ -4524,13 +2919,7 @@ fn apply_decoder_self_attention<'a>(
     attention_heads: usize,
     layer_norm_epsilon: f32,
     use_flash_attention: bool,
-    n_seq: usize,
 ) -> Result<GgmlCpuTensor<'a>, WhisperDecoderGraphExecutionError> {
-    if n_seq == 0 {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "decoder self-attention n_seq must be positive".to_string(),
-        });
-    }
     let head_dim = hidden / attention_heads;
     let norm = apply_affine_layer_norm(
         graph,
@@ -4558,7 +2947,7 @@ fn apply_decoder_self_attention<'a>(
         graph,
         uploads,
         tensor_cache,
-        persistent_weights,
+        Some(persistent_weights),
         source,
         norm,
         &layer.self_attn_k,
@@ -4595,19 +2984,11 @@ fn apply_decoder_self_attention<'a>(
                 .to_string(),
         });
     }
-    let use_self_kv = persistent_weights.is_some() && self_kv_state.is_some();
-    if n_seq > 1 && !use_self_kv {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "batched whisper self-attention requires resident self-KV cache".to_string(),
-        });
-    }
-    let (k, v) = if use_self_kv {
-        let weights = persistent_weights.expect("checked above");
-        let self_cache = weights.self_attention_cache();
-        let state = self_kv_state.expect("checked above");
+    let (k, v) = {
+        let self_cache = persistent_weights.self_attention_cache();
         validate_self_kv_step(
             &self_cache,
-            state,
+            self_kv_state,
             layer.layer_idx,
             hidden,
             token_count,
@@ -4615,19 +2996,11 @@ fn apply_decoder_self_attention<'a>(
             n_kv,
             attention_heads,
         )?;
-        if n_seq != self_cache.n_seq {
-            return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: format!(
-                    "decoder self-attention n_seq mismatch: graph={n_seq} cache={}",
-                    self_cache.n_seq
-                ),
-            });
-        }
+
         let element_size = std::mem::size_of::<u16>();
         let layer_offset = layer
             .layer_idx
             .checked_mul(self_cache.max_positions)
-            .and_then(|value| value.checked_mul(self_cache.n_seq))
             .and_then(|value| value.checked_mul(hidden))
             .and_then(|value| value.checked_mul(element_size))
             .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
@@ -4639,10 +3012,10 @@ fn apply_decoder_self_attention<'a>(
                     reason: "decoder self-attention KV row stride overflows usize".to_string(),
                 }
             })?;
-            if n_seq == 1 {
+            {
                 let k_layer = graph
                     .view_2d(
-                        weights.self_attention_key(),
+                        persistent_weights.self_attention_key(),
                         hidden,
                         self_cache.max_positions,
                         row_stride,
@@ -4653,7 +3026,7 @@ fn apply_decoder_self_attention<'a>(
                     })?;
                 let v_layer = graph
                     .view_2d(
-                        weights.self_attention_value(),
+                        persistent_weights.self_attention_value(),
                         hidden,
                         self_cache.max_positions,
                         row_stride,
@@ -4697,89 +3070,8 @@ fn apply_decoder_self_attention<'a>(
                         map_decoder_execute_graph_error("ggml_view_3d(self_v_cache)", error)
                     })?;
                 (k_cached, v_cached)
-            } else {
-                let nb1 = row_stride;
-                let nb2 = head_dim.checked_mul(element_size).ok_or_else(|| {
-                    WhisperDecoderGraphExecutionError::InvalidInput {
-                        reason: "decoder self-attention KV head stride overflows usize".to_string(),
-                    }
-                })?;
-                let nb3 = hidden
-                    .checked_mul(self_cache.max_positions)
-                    .and_then(|value| value.checked_mul(element_size))
-                    .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-                        reason: "decoder self-attention KV sequence stride overflows usize"
-                            .to_string(),
-                    })?;
-                let k_layer = graph
-                    .view_4d(
-                        weights.self_attention_key(),
-                        head_dim,
-                        self_cache.max_positions,
-                        attention_heads,
-                        n_seq,
-                        nb1,
-                        nb2,
-                        nb3,
-                        layer_offset,
-                    )
-                    .map_err(|error| {
-                        map_decoder_execute_graph_error("ggml_view_4d(self_k_layer)", error)
-                    })?;
-                let v_layer = graph
-                    .view_4d(
-                        weights.self_attention_value(),
-                        head_dim,
-                        self_cache.max_positions,
-                        attention_heads,
-                        n_seq,
-                        nb1,
-                        nb2,
-                        nb3,
-                        layer_offset,
-                    )
-                    .map_err(|error| {
-                        map_decoder_execute_graph_error("ggml_view_4d(self_v_layer)", error)
-                    })?;
-                let k_rows = reshape_projected_hidden_sequence_to_heads_with_n_seq(
-                    graph,
-                    k,
-                    head_dim,
-                    token_count,
-                    attention_heads,
-                    n_seq,
-                    "ggml_cont(self_k_rows)",
-                )?;
-                let v_rows = reshape_projected_hidden_sequence_to_heads_with_n_seq(
-                    graph,
-                    v,
-                    head_dim,
-                    token_count,
-                    attention_heads,
-                    n_seq,
-                    "ggml_cont(self_v_rows)",
-                )?;
-                let k_written =
-                    graph
-                        .set_kv_rows(k_layer, k_rows, row_indices)
-                        .map_err(|error| {
-                            map_decoder_execute_graph_error("ggml_set_rows(self_k_write)", error)
-                        })?;
-                let v_written =
-                    graph
-                        .set_kv_rows(v_layer, v_rows, row_indices)
-                        .map_err(|error| {
-                            map_decoder_execute_graph_error("ggml_set_rows(self_v_write)", error)
-                        })?;
-                (k_written, v_written)
             }
         } else {
-            if n_seq != 1 {
-                return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-                    reason: "batched whisper self-attention requires row-indexed KV writes"
-                        .to_string(),
-                });
-            }
             let write_offset = layer_offset
                 .checked_add(
                     position_offset
@@ -4802,7 +3094,11 @@ fn apply_decoder_self_attention<'a>(
                 map_decoder_execute_graph_error("ggml_reshape_1d(self_k)", error)
             })?;
             let k_dst = graph
-                .view_1d(weights.self_attention_key(), flat_len, write_offset)
+                .view_1d(
+                    persistent_weights.self_attention_key(),
+                    flat_len,
+                    write_offset,
+                )
                 .map_err(|error| {
                     map_decoder_execute_graph_error("ggml_view_1d(self_k_write)", error)
                 })?;
@@ -4817,7 +3113,11 @@ fn apply_decoder_self_attention<'a>(
                 map_decoder_execute_graph_error("ggml_reshape_1d(self_v)", error)
             })?;
             let v_dst = graph
-                .view_1d(weights.self_attention_value(), flat_len, write_offset)
+                .view_1d(
+                    persistent_weights.self_attention_value(),
+                    flat_len,
+                    write_offset,
+                )
                 .map_err(|error| {
                     map_decoder_execute_graph_error("ggml_view_1d(self_v_write)", error)
                 })?;
@@ -4839,7 +3139,7 @@ fn apply_decoder_self_attention<'a>(
             })?;
             let k_cached = graph
                 .view_3d(
-                    weights.self_attention_key(),
+                    persistent_weights.self_attention_key(),
                     head_dim,
                     n_kv,
                     attention_heads,
@@ -4852,7 +3152,7 @@ fn apply_decoder_self_attention<'a>(
                 })?;
             let v_cached = graph
                 .view_3d(
-                    weights.self_attention_value(),
+                    persistent_weights.self_attention_value(),
                     head_dim,
                     n_kv,
                     attention_heads,
@@ -4865,46 +3165,23 @@ fn apply_decoder_self_attention<'a>(
                 })?;
             (k_cached, v_cached)
         }
-    } else {
-        let k = reshape_projected_hidden_sequence_to_heads(
-            graph,
-            k,
-            head_dim,
-            token_count,
-            attention_heads,
-            "self_k",
-        )?;
-        let v = reshape_projected_hidden_sequence_to_heads(
-            graph,
-            v,
-            head_dim,
-            token_count,
-            attention_heads,
-            "self_v",
-        )?;
-        (k, v)
     };
 
     let scale = 1.0f32 / (head_dim as f32).sqrt();
     let use_self_flash_attention =
-        use_flash_attention && use_self_kv && graph.supports_flash_attn_ext_head_dim(head_dim);
-    let output_columns = token_count.checked_mul(n_seq).ok_or_else(|| {
-        WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "decoder self-attention output shape overflows usize".to_string(),
-        }
-    })?;
+        use_flash_attention && graph.supports_flash_attn_ext_head_dim(head_dim);
+    let output_columns = token_count;
     let context = if use_self_flash_attention {
-        let q = reshape_projected_hidden_sequence_to_heads_view_with_n_seq(
+        let q = reshape_projected_hidden_sequence_to_heads_view(
             graph,
             q,
             head_dim,
             token_count,
             attention_heads,
-            n_seq,
         )?;
         let mask = if let Some(mask) = shared_self_attention_mask {
             Some(mask)
-        } else if token_count == 1 && n_seq == 1 {
+        } else if token_count == 1 {
             None
         } else {
             Some(shared_self_attention_mask.ok_or_else(|| {
@@ -4917,22 +3194,20 @@ fn apply_decoder_self_attention<'a>(
         let context = graph
             .flash_attn_ext(q, k, v, mask, scale, 0.0, 0.0)
             .map_err(|error| map_decoder_execute_graph_error("ggml_flash_attn_ext(self)", error))?;
-        merge_attention_context_with_n_seq(
+        merge_attention_context(
             graph,
             context,
             hidden,
             token_count,
-            n_seq,
             "ggml_reshape_2d(self_flash)",
         )?
     } else {
-        let q = reshape_projected_hidden_sequence_to_heads_with_n_seq(
+        let q = reshape_projected_hidden_sequence_to_heads(
             graph,
             q,
             head_dim,
             token_count,
             attention_heads,
-            n_seq,
             "self_q",
         )?;
         let scores = graph
@@ -4940,7 +3215,7 @@ fn apply_decoder_self_attention<'a>(
             .map_err(|error| map_decoder_execute_graph_error("ggml_mul_mat(self_qk)", error))?;
         let mask = if let Some(mask) = shared_self_attention_mask {
             Some(mask)
-        } else if token_count == 1 && n_seq == 1 {
+        } else if token_count == 1 {
             None
         } else {
             Some(shared_self_attention_mask.ok_or_else(|| {
@@ -5063,10 +3338,9 @@ fn apply_decoder_cross_attention<'a>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
     uploads: &mut Vec<DecoderUpload<'a>>,
     tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-    persistent_weights: Option<&WhisperDecoderPersistentWeightCache>,
+    persistent_weights: &WhisperDecoderPersistentWeightCache,
     source: &dyn WhisperDecoderTensorSource,
     input: GgmlCpuTensor<'a>,
-    cache: Option<&WhisperDecoderCrossAttentionCache>,
     layer: &WhisperDecoderLayerPlan,
     hidden: usize,
     token_count: usize,
@@ -5075,19 +3349,7 @@ fn apply_decoder_cross_attention<'a>(
     layer_norm_epsilon: f32,
     use_flash_attention: bool,
     collect_attention_probs: bool,
-    n_seq: usize,
 ) -> Result<DecoderCrossAttentionApplyOutput<'a>, WhisperDecoderGraphExecutionError> {
-    if n_seq == 0 {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "decoder cross-attention n_seq must be positive".to_string(),
-        });
-    }
-    if n_seq > 1 && collect_attention_probs {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "batched whisper reusable cross-attention does not collect attention outputs"
-                .to_string(),
-        });
-    }
     let head_dim = hidden / attention_heads;
     let norm = apply_affine_layer_norm(
         graph,
@@ -5111,132 +3373,70 @@ fn apply_decoder_cross_attention<'a>(
         &layer.cross_attn_q.bias,
         "decoder_cross_attn_q",
     )?;
-    let persistent_cross = persistent_weights.and_then(|weights| {
-        weights.cross_attention.get(layer.layer_idx).map(|cache| {
-            (
-                weights.arena.graph_tensor(cache.key),
-                weights.arena.graph_tensor(cache.value),
-                cache.layer_stride_frames,
-                cache.n_seq,
-            )
-        })
-    });
-    let (k, v, cross_sequence_stride, cross_cache_n_seq) = if let Some(cross) = persistent_cross {
-        cross
-    } else {
-        if n_seq != 1 {
-            return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: "batched whisper cross-attention requires resident cross-attention cache"
-                    .to_string(),
-            });
-        }
-        let cache =
-            cache.ok_or_else(|| WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-                reason: format!(
-                    "missing cross-attention cache for decoder layer {}",
-                    layer.layer_idx
-                ),
-            })?;
-        let k = graph
-            .new_tensor_2d_f16(hidden, encoder_frames, "decoder_cross_attn_k_cache")
-            .map_err(|error| {
-                map_decoder_execute_graph_error("ggml_new_tensor_2d_f16(cross_k_cache)", error)
-            })?;
-        graph.set_input(k).map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_input(cross_k_cache)", error)
-        })?;
-        uploads.push((
-            k,
-            DecoderUploadData::F16Bits(Arc::clone(&cache.key).into()),
-            "decoder_cross_attn_k_cache",
-        ));
-
-        let v = graph
-            .new_tensor_2d_f16(hidden, encoder_frames, "decoder_cross_attn_v_cache")
-            .map_err(|error| {
-                map_decoder_execute_graph_error("ggml_new_tensor_2d_f16(cross_v_cache)", error)
-            })?;
-        graph.set_input(v).map_err(|error| {
-            map_decoder_execute_graph_error("ggml_set_input(cross_v_cache)", error)
-        })?;
-        uploads.push((
-            v,
-            DecoderUploadData::F16Bits(Arc::clone(&cache.value).into()),
-            "decoder_cross_attn_v_cache",
-        ));
-        (k, v, encoder_frames, 1)
-    };
-    if n_seq != cross_cache_n_seq {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
+    let cache = persistent_weights
+        .cross_attention
+        .get(layer.layer_idx)
+        .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
             reason: format!(
-                "decoder cross-attention n_seq mismatch: graph={n_seq} cache={cross_cache_n_seq}"
+                "missing backend cross-attention state for layer {}",
+                layer.layer_idx
             ),
-        });
-    }
+        })?;
+    let k = persistent_weights.arena.graph_tensor(cache.key);
+    let v = persistent_weights.arena.graph_tensor(cache.value);
 
-    let k = view_f16_hidden_sequence_to_heads_with_n_seq(
+    let k = view_f16_hidden_sequence_to_heads(
         graph,
         k,
         hidden,
         head_dim,
         encoder_frames,
         attention_heads,
-        n_seq,
-        cross_sequence_stride,
         "ggml_view(cross_k)",
     )?;
-    let v = view_f16_hidden_sequence_to_heads_with_n_seq(
+    let v = view_f16_hidden_sequence_to_heads(
         graph,
         v,
         hidden,
         head_dim,
         encoder_frames,
         attention_heads,
-        n_seq,
-        cross_sequence_stride,
         "ggml_view(cross_v)",
     )?;
 
     let scale = 1.0f32 / (head_dim as f32).sqrt();
     let mut last_token_frame_probs = None;
-    let output_columns = token_count.checked_mul(n_seq).ok_or_else(|| {
-        WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: "decoder cross-attention output shape overflows usize".to_string(),
-        }
-    })?;
+    let output_columns = token_count;
     let use_cross_flash_attention = use_flash_attention
         && !collect_attention_probs
         && graph.supports_flash_attn_ext_head_dim(head_dim);
     let context = if use_cross_flash_attention {
-        let q = reshape_projected_hidden_sequence_to_heads_view_with_n_seq(
+        let q = reshape_projected_hidden_sequence_to_heads_view(
             graph,
             q,
             head_dim,
             token_count,
             attention_heads,
-            n_seq,
         )?;
         let context = graph
             .flash_attn_ext(q, k, v, None, scale, 0.0, 0.0)
             .map_err(|error| {
                 map_decoder_execute_graph_error("ggml_flash_attn_ext(cross)", error)
             })?;
-        merge_attention_context_with_n_seq(
+        merge_attention_context(
             graph,
             context,
             hidden,
             token_count,
-            n_seq,
             "ggml_reshape_2d(cross_flash)",
         )?
     } else {
-        let q = reshape_projected_hidden_sequence_to_heads_with_n_seq(
+        let q = reshape_projected_hidden_sequence_to_heads(
             graph,
             q,
             head_dim,
             token_count,
             attention_heads,
-            n_seq,
             "cross_q",
         )?;
         let scores = graph
@@ -5299,7 +3499,7 @@ fn apply_decoder_mlp<'a>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
     uploads: &mut Vec<DecoderUpload<'a>>,
     tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-    persistent_weights: Option<&WhisperDecoderPersistentWeightCache>,
+    persistent_weights: &WhisperDecoderPersistentWeightCache,
     source: &dyn WhisperDecoderTensorSource,
     input: GgmlCpuTensor<'a>,
     layer: &WhisperDecoderLayerPlan,
@@ -5452,7 +3652,7 @@ fn apply_linear_with_bias<'a>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
     uploads: &mut Vec<DecoderUpload<'a>>,
     tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-    persistent_weights: Option<&WhisperDecoderPersistentWeightCache>,
+    persistent_weights: &WhisperDecoderPersistentWeightCache,
     source: &dyn WhisperDecoderTensorSource,
     input_tensor: GgmlCpuTensor<'a>,
     projection: &WhisperDecoderLinearProjectionPlan,
@@ -5463,7 +3663,7 @@ fn apply_linear_with_bias<'a>(
         graph,
         uploads,
         tensor_cache,
-        persistent_weights,
+        Some(persistent_weights),
         source,
         input_tensor,
         projection,
@@ -5472,124 +3672,6 @@ fn apply_linear_with_bias<'a>(
     )
 }
 
-fn materialize_linear_projection_output_ggml(
-    tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-    source: &dyn WhisperDecoderTensorSource,
-    input: WhisperCrossProjectionInput,
-    projection: &WhisperDecoderLinearProjectionPlan,
-    bias: Option<&WhisperDecoderGraphTensorRef>,
-    label_prefix: &'static str,
-) -> Result<Arc<[f32]>, WhisperDecoderGraphExecutionError> {
-    let mut graph_config = whisper_runtime_graph_config(input.backend);
-    // The one-shot cross-cache runner must retain the parent decoder's
-    // scheduler decision. In particular, a direct Exact CUDA/Vulkan decoder
-    // must never allocate a scheduler just to materialize cross-cache K/V.
-    graph_config.use_scheduler = input.uses_scheduler;
-    let mut runner = GgmlCpuGraphRunner::new(graph_config).map_err(|error| {
-        WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-            reason: format!(
-                "could not initialize ggml cpu graph runner for {label_prefix}: {error}"
-            ),
-        }
-    })?;
-    materialize_linear_projection_output_with_runner_ggml(
-        &mut runner,
-        tensor_cache,
-        source,
-        input.values,
-        input.columns,
-        projection,
-        bias,
-        label_prefix,
-    )
-}
-
-fn materialize_linear_projection_output_with_runner_ggml(
-    runner: &mut GgmlCpuGraphRunner,
-    tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-    source: &dyn WhisperDecoderTensorSource,
-    input_values: Arc<[f32]>,
-    input_columns: usize,
-    projection: &WhisperDecoderLinearProjectionPlan,
-    bias: Option<&WhisperDecoderGraphTensorRef>,
-    label_prefix: &'static str,
-) -> Result<Arc<[f32]>, WhisperDecoderGraphExecutionError> {
-    let expected_input = projection
-        .input_dim
-        .checked_mul(input_columns)
-        .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!("{label_prefix} input shape overflows usize"),
-        })?;
-    if input_values.len() != expected_input {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!(
-                "{label_prefix} input has {} elements but expected {} for [{}, {}]",
-                input_values.len(),
-                expected_input,
-                projection.input_dim,
-                input_columns
-            ),
-        });
-    }
-
-    let mut graph = runner.start_graph();
-    let mut uploads = Vec::new();
-
-    let input = graph
-        .new_tensor_2d_f32(projection.input_dim, input_columns, "linear_cache_input")
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_new_tensor_2d(linear_cache_input)", error)
-        })?;
-    graph.set_input(input).map_err(|error| {
-        map_decoder_execute_graph_error("ggml_set_input(linear_cache_input)", error)
-    })?;
-    uploads.push((
-        input,
-        DecoderUploadData::F32(input_values),
-        "linear_cache_input",
-    ));
-
-    let output = apply_linear_with_optional_bias(
-        &mut graph,
-        &mut uploads,
-        tensor_cache,
-        None,
-        source,
-        input,
-        projection,
-        bias,
-        label_prefix,
-    )?;
-    graph
-        .set_output(output)
-        .map_err(|error| map_decoder_execute_graph_error("ggml_set_output(linear_cache)", error))?;
-    graph
-        .prepare_outputs_for_upload(&[output])
-        .map_err(|error| {
-            map_decoder_execute_graph_error("ggml_backend_sched_alloc_graph(linear_cache)", error)
-        })?;
-
-    for (tensor, values, label) in uploads {
-        upload_decoder_tensor(&mut graph, tensor, values, label, Some(label_prefix))?;
-    }
-
-    let expected_output = projection
-        .output_dim
-        .checked_mul(input_columns)
-        .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!("{label_prefix} output shape overflows usize"),
-        })?;
-    graph
-        .compute_output_f32(output, expected_output)
-        .map(|values| Arc::<[f32]>::from(values.into_boxed_slice()))
-        .map_err(
-            |error| WhisperDecoderGraphExecutionError::GraphExecutionFailed {
-                reason: format!("{label_prefix} cache projection failed: {error}"),
-            },
-        )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn populate_cross_attention_projection_pairs_with_persistent_weights_runner_ggml(
     runner: &mut GgmlCpuGraphRunner,
     arena: &GgmlStaticTensorArena,
@@ -5599,13 +3681,9 @@ fn populate_cross_attention_projection_pairs_with_persistent_weights_runner_ggml
     output_dim: usize,
     tasks: &[PersistentCrossAttentionProjectionTask],
     label_prefix: &'static str,
-) -> Result<CrossCachePopulatePerfStats, WhisperDecoderGraphExecutionError> {
+) -> Result<(), WhisperDecoderGraphExecutionError> {
     if tasks.is_empty() {
-        return Ok(CrossCachePopulatePerfStats {
-            graph_build_ms: 0,
-            upload_ms: 0,
-            compute_ms: 0,
-        });
+        return Ok(());
     }
     let prepared = prepare_cross_attention_projection_pairs_with_persistent_weights_runner_ggml(
         runner,
@@ -5620,6 +3698,13 @@ fn populate_cross_attention_projection_pairs_with_persistent_weights_runner_ggml
 }
 
 #[allow(clippy::too_many_arguments)]
+fn persistent_cross_cache_f16_upload_enabled(
+    backend: GgmlCpuGraphBackend,
+    requires_f32_rhs: bool,
+) -> bool {
+    matches!(backend, GgmlCpuGraphBackend::Cpu) || (backend.is_gpu_class() && !requires_f32_rhs)
+}
+
 fn prepare_cross_attention_projection_pairs_with_persistent_weights_runner_ggml<'a>(
     runner: &'a mut GgmlCpuGraphRunner,
     arena: &GgmlStaticTensorArena,
@@ -5629,7 +3714,6 @@ fn prepare_cross_attention_projection_pairs_with_persistent_weights_runner_ggml<
     tasks: &[PersistentCrossAttentionProjectionTask],
     label_prefix: &'static str,
 ) -> Result<PreparedCrossCachePopulateStage<'a>, WhisperDecoderGraphExecutionError> {
-    let graph_stage_start = Instant::now();
     if tasks.is_empty() {
         return Err(WhisperDecoderGraphExecutionError::InvalidInput {
             reason: format!("{label_prefix} prepare requires non-empty task list"),
@@ -5651,9 +3735,9 @@ fn prepare_cross_attention_projection_pairs_with_persistent_weights_runner_ggml<
         .iter()
         .any(|task| !task.key_weight_accepts_f16_rhs || !task.value_weight_accepts_f16_rhs);
     let use_f32_rhs_on_cpu = matches!(upload_backend, GgmlCpuGraphBackend::Cpu)
-        && decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled();
+        && GgmlCpuGraphConfig::cpu_accelerator_enabled_for_backend(GgmlCpuGraphBackend::Cpu);
     let use_f16_upload = !use_f32_rhs_on_cpu
-        && decoder_persistent_cross_cache_f16_upload_enabled(upload_backend, requires_f32_rhs)
+        && persistent_cross_cache_f16_upload_enabled(upload_backend, requires_f32_rhs)
         && any_f16_rhs_task;
     let (key_input, value_input, input_upload_is_f16, input_upload_tensor) = if use_f16_upload {
         let input_f16 = graph
@@ -5779,9 +3863,7 @@ fn prepare_cross_attention_projection_pairs_with_persistent_weights_runner_ggml<
         graph,
         input_tensor: input_upload_tensor,
         expected_input,
-        input_upload_is_f16,
         label_prefix,
-        graph_build_ms: graph_stage_start.elapsed().as_millis(),
     })
 }
 
@@ -5790,12 +3872,7 @@ fn persistent_linear_weight_handle(
     projection: &WhisperDecoderLinearProjectionPlan,
     label_prefix: &'static str,
 ) -> Result<WhisperDecoderPersistentWeight, WhisperDecoderGraphExecutionError> {
-    let key = LocalLinearWeightCacheKey {
-        tensor_name: projection.weight.tensor_name.clone(),
-        input_dim: projection.input_dim,
-        output_dim: projection.output_dim,
-        source_layout: projection.weight_layout,
-    };
+    let key = linear_weight_cache_key(projection);
     let tensor = linear_weights
         .get(&key)
         .copied()
@@ -5821,12 +3898,7 @@ fn persistent_linear_weight_type_handle(
     projection: &WhisperDecoderLinearProjectionPlan,
     label_prefix: &'static str,
 ) -> Result<i32, WhisperDecoderGraphExecutionError> {
-    let key = LocalLinearWeightCacheKey {
-        tensor_name: projection.weight.tensor_name.clone(),
-        input_dim: projection.input_dim,
-        output_dim: projection.output_dim,
-        source_layout: projection.weight_layout,
-    };
+    let key = linear_weight_cache_key(projection);
     let ggml_type = linear_weight_types
         .get(&key)
         .copied()
@@ -5920,7 +3992,7 @@ fn apply_affine_layer_norm<'a>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
     uploads: &mut Vec<DecoderUpload<'a>>,
     tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-    persistent_weights: Option<&WhisperDecoderPersistentWeightCache>,
+    persistent_weights: &WhisperDecoderPersistentWeightCache,
     source: &dyn WhisperDecoderTensorSource,
     input_tensor: GgmlCpuTensor<'a>,
     layer_norm_epsilon: f32,
@@ -5941,9 +4013,7 @@ fn apply_affine_layer_norm<'a>(
     let normalized = graph
         .norm(input_tensor, layer_norm_epsilon)
         .map_err(|error| map_decoder_execute_graph_error("ggml_norm(layer_norm)", error))?;
-    let weight_tensor = if let Some(tensor) =
-        persistent_weights.and_then(|weights| weights.vector(&norm.weight, hidden))
-    {
+    let weight_tensor = if let Some(tensor) = persistent_weights.vector(&norm.weight, hidden) {
         tensor
     } else {
         let weight = materialize_hidden_vector(tensor_cache, source, &norm.weight, hidden)?;
@@ -5963,9 +4033,7 @@ fn apply_affine_layer_norm<'a>(
     let scaled = graph
         .mul(normalized, weight_tensor)
         .map_err(|error| map_decoder_execute_graph_error("ggml_mul(layer_norm_affine)", error))?;
-    let bias_tensor = if let Some(tensor) =
-        persistent_weights.and_then(|weights| weights.vector(&norm.bias, hidden))
-    {
+    let bias_tensor = if let Some(tensor) = persistent_weights.vector(&norm.bias, hidden) {
         tensor
     } else {
         let bias = materialize_hidden_vector(tensor_cache, source, &norm.bias, hidden)?;
@@ -6026,139 +4094,6 @@ fn materialize_hidden_vector(
     Ok(Arc::<[f32]>::from(vector.to_vec().into_boxed_slice()))
 }
 
-fn materialize_decoder_embeddings(
-    tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-    source: &dyn WhisperDecoderTensorSource,
-    token_embedding: &WhisperDecoderEmbeddingPlan,
-    position_embedding: &WhisperDecoderEmbeddingPlan,
-    tokens: &[u32],
-) -> Result<Vec<f32>, WhisperDecoderGraphExecutionError> {
-    materialize_decoder_embeddings_with_position_offset(
-        tensor_cache,
-        source,
-        token_embedding,
-        position_embedding,
-        tokens,
-        0,
-    )
-}
-
-fn materialize_decoder_embeddings_with_position_offset(
-    tensor_cache: &mut WhisperDecoderExecutionTensorCache,
-    source: &dyn WhisperDecoderTensorSource,
-    token_embedding: &WhisperDecoderEmbeddingPlan,
-    position_embedding: &WhisperDecoderEmbeddingPlan,
-    tokens: &[u32],
-    position_offset: usize,
-) -> Result<Vec<f32>, WhisperDecoderGraphExecutionError> {
-    let token_weights = tensor_cache.materialize_tensor_f32(source, &token_embedding.weight)?;
-    let position_weights =
-        tensor_cache.materialize_tensor_f32(source, &position_embedding.weight)?;
-    if token_weights.iter().any(|value| !value.is_finite()) {
-        return Err(
-            WhisperDecoderGraphExecutionError::TensorMaterializationFailed {
-                tensor_name: token_embedding.weight.tensor_name.clone(),
-                reason: "token embedding contains non-finite values".to_string(),
-            },
-        );
-    }
-    if position_weights.iter().any(|value| !value.is_finite()) {
-        return Err(
-            WhisperDecoderGraphExecutionError::TensorMaterializationFailed {
-                tensor_name: position_embedding.weight.tensor_name.clone(),
-                reason: "position embedding contains non-finite values".to_string(),
-            },
-        );
-    }
-
-    let hidden = token_embedding.hidden_size;
-    let mut hidden_seq = vec![0.0f32; hidden * tokens.len()];
-    for (relative_position, token) in tokens.iter().copied().enumerate() {
-        let absolute_position =
-            position_offset
-                .checked_add(relative_position)
-                .ok_or_else(|| WhisperDecoderGraphExecutionError::InvalidInput {
-                    reason: "decoder absolute position overflows usize".to_string(),
-                })?;
-        if absolute_position >= position_embedding.vocab_size {
-            return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: format!(
-                    "decoder absolute position {absolute_position} exceeds position embedding size {}",
-                    position_embedding.vocab_size
-                ),
-            });
-        }
-        let token_idx = usize::try_from(token).map_err(|_| {
-            WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: format!("token id {token} does not fit usize"),
-            }
-        })?;
-        if token_idx >= token_embedding.vocab_size {
-            return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-                reason: format!(
-                    "token id {token_idx} exceeds decoder vocab size {}",
-                    token_embedding.vocab_size
-                ),
-            });
-        }
-        for hidden_idx in 0..hidden {
-            let token_value = embedding_value(
-                &token_weights,
-                token_embedding,
-                token_idx,
-                hidden_idx,
-                &token_embedding.weight.tensor_name,
-            )?;
-            let pos_value = embedding_value(
-                &position_weights,
-                position_embedding,
-                absolute_position,
-                hidden_idx,
-                &position_embedding.weight.tensor_name,
-            )?;
-            hidden_seq[relative_position * hidden + hidden_idx] = token_value + pos_value;
-        }
-    }
-    Ok(hidden_seq)
-}
-
-fn embedding_value(
-    values: &[f32],
-    plan: &WhisperDecoderEmbeddingPlan,
-    row_idx: usize,
-    hidden_idx: usize,
-    tensor_name: &str,
-) -> Result<f32, WhisperDecoderGraphExecutionError> {
-    let index = match plan.layout {
-        WhisperDecoderEmbeddingLayout::VocabHidden => hidden_idx
-            .checked_add(row_idx.saturating_mul(plan.hidden_size))
-            .ok_or_else(
-                || WhisperDecoderGraphExecutionError::TensorMaterializationFailed {
-                    tensor_name: tensor_name.to_string(),
-                    reason: "embedding index overflow".to_string(),
-                },
-            )?,
-        WhisperDecoderEmbeddingLayout::HiddenVocab => row_idx
-            .checked_add(hidden_idx.saturating_mul(plan.vocab_size))
-            .ok_or_else(
-                || WhisperDecoderGraphExecutionError::TensorMaterializationFailed {
-                    tensor_name: tensor_name.to_string(),
-                    reason: "embedding index overflow".to_string(),
-                },
-            )?,
-    };
-    values.get(index).copied().ok_or_else(|| {
-        WhisperDecoderGraphExecutionError::TensorMaterializationFailed {
-            tensor_name: tensor_name.to_string(),
-            reason: format!(
-                "embedding index {} out of bounds (len={})",
-                index,
-                values.len()
-            ),
-        }
-    })
-}
-
 fn normalize_hidden_layout<'a>(
     input: &'a [f32],
     layout: WhisperDecoderHiddenStateLayout,
@@ -6203,7 +4138,7 @@ fn map_decoder_execute_graph_error(
 mod tests {
     use std::{cell::RefCell, collections::BTreeMap};
 
-    use crate::ggml_runtime::{GgmlCpuGraphConfig, GgmlCpuGraphRunner};
+    use crate::ggml_runtime::GgmlCpuGraphRunner;
 
     use super::*;
 
@@ -6308,46 +4243,19 @@ mod tests {
     #[test]
     fn default_cpu_f32_rhs_policy_enables_for_auto_and_blas() {
         for value in [None, Some(""), Some("auto"), Some("default"), Some("blas")] {
-            assert!(decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled_with_env(value));
+            assert!(GgmlCpuGraphConfig::cpu_accelerator_enabled_with_env(
+                value,
+                GgmlCpuGraphBackend::Cpu
+            ));
         }
     }
 
     #[test]
     fn default_cpu_f32_rhs_policy_disables_for_off_modes() {
         for value in [Some("off"), Some("none"), Some("0"), Some(" OFF ")] {
-            assert!(!decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled_with_env(value));
-        }
-    }
-
-    #[test]
-    fn persistent_cross_cache_f16_upload_default_enables_cpu_and_pure_f16_metal() {
-        assert!(decoder_persistent_cross_cache_f16_upload_enabled_with_env(
-            None, None, true
-        ));
-        assert!(decoder_persistent_cross_cache_f16_upload_enabled_with_env(
-            None, None, true
-        ));
-        assert!(!decoder_persistent_cross_cache_f16_upload_enabled_with_env(
-            None, None, false
-        ));
-    }
-
-    #[test]
-    fn persistent_cross_cache_f16_upload_env_overrides_default() {
-        for value in [
-            Some("1"),
-            Some("true"),
-            Some("TRUE"),
-            Some("yes"),
-            Some("on"),
-        ] {
-            assert!(decoder_persistent_cross_cache_f16_upload_enabled_with_env(
-                None, value, false
-            ));
-            assert!(!decoder_persistent_cross_cache_f16_upload_enabled_with_env(
+            assert!(!GgmlCpuGraphConfig::cpu_accelerator_enabled_with_env(
                 value,
-                Some("1"),
-                true
+                GgmlCpuGraphBackend::Cpu
             ));
         }
     }
@@ -6434,435 +4342,175 @@ mod tests {
         ));
     }
 
+    // Reference logits from the original non-resident CPU decoder.
+    const ONE_STEP_LOGITS: [[f32; 16]; 3] = [
+        [
+            0.04471401,
+            0.04471761,
+            0.044648215,
+            -0.12863137,
+            0.044703253,
+            0.04467688,
+            -0.18976767,
+            0.044697247,
+            0.04475831,
+            -0.12867227,
+            0.044720605,
+            0.044758305,
+            0.044676915,
+            0.04471401,
+            0.04471761,
+            0.044648215,
+        ],
+        [
+            0.044714008,
+            0.04471759,
+            0.04464818,
+            -0.12863138,
+            0.044703238,
+            0.044676855,
+            -0.18976769,
+            0.044697233,
+            0.044758283,
+            -0.1286723,
+            0.044720598,
+            0.044758283,
+            0.04467688,
+            0.044714008,
+            0.04471759,
+            0.04464818,
+        ],
+        [
+            0.04471401,
+            0.04471761,
+            0.044648215,
+            -0.12863137,
+            0.044703253,
+            0.04467688,
+            -0.18976767,
+            0.044697247,
+            0.04475831,
+            -0.12867227,
+            0.044720605,
+            0.044758305,
+            0.044676915,
+            0.04471401,
+            0.04471761,
+            0.044648215,
+        ],
+    ];
+
+    fn run_synthetic_prefix(
+        plan: &WhisperDecoderGraphPlan,
+        source: &dyn WhisperDecoderTensorSource,
+        tensor_cache: &mut WhisperDecoderExecutionTensorCache,
+        encoder: &[f32],
+        tokens: &[u32],
+        config: WhisperDecoderGraphExecutionConfig,
+    ) -> WhisperDecoderGraphExecutionOutput {
+        let mut runner =
+            GgmlCpuGraphRunner::new(super::super::graph_config::whisper_runtime_graph_config(
+                crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+            ))
+            .expect("serial runner should initialize");
+        let persistent = WhisperDecoderPersistentWeightCache::build_static_stage_synthetic(
+            &mut runner,
+            plan,
+            source,
+            tensor_cache,
+            plan.position_embedding.vocab_size,
+        )
+        .expect("serial persistent cache should build");
+        persistent
+            .populate_cross_attention_stage(
+                &mut runner,
+                plan,
+                encoder,
+                WhisperDecoderHiddenStateLayout::SequenceHidden,
+            )
+            .expect("serial cross-cache should populate");
+        run_whisper_decoder_greedy_step_with_cache_and_runner_ggml_v0(
+            &mut runner,
+            &persistent,
+            &WhisperDecoderSelfKvCacheState::new(),
+            0,
+            plan,
+            &WhisperDecoderGraphExecutionInput {
+                decoder_prefix_tokens: tokens.to_vec(),
+            },
+            source,
+            config,
+            tensor_cache,
+        )
+        .expect("serial decoder graph should run")
+    }
+
     #[test]
     fn tiny_synthetic_one_step_logits_are_finite() {
-        // hidden=8 with 2 heads (head_dim=4, not 2): stock ggml >= 1.2.0 asserts
-        // 16-byte flash-attn q plane strides and an F32 head plane is
-        // head_dim * 4 bytes, so the cross-attention flash path needs head_dim >= 4.
-        const HIDDEN: usize = 8;
-        const HEADS: usize = 2;
-        const VOCAB: usize = 16;
-        const FRAMES: usize = 2;
-        const MLP_HIDDEN: usize = 2 * HIDDEN;
-        let metadata = WhisperDecoderGraphMetadata {
-            decoder_layers: 1,
-            decoder_hidden_size: HIDDEN,
-            decoder_attention_heads: HEADS,
-            vocab_size: VOCAB,
-            semantic_context_positions: 8,
-        };
-        let binding = WhisperDecoderTensorBindingSeam {
-            token_embedding_weight: Some(tensor(
-                "model.decoder.embed_tokens.weight",
-                &[VOCAB as u64, HIDDEN as u64],
-            )),
-            position_embedding_weight: Some(tensor(
-                "model.decoder.embed_positions.weight",
-                &[8, HIDDEN as u64],
-            )),
-            final_norm_weight: Some(tensor("model.decoder.layer_norm.weight", &[HIDDEN as u64])),
-            final_norm_bias: Some(tensor("model.decoder.layer_norm.bias", &[HIDDEN as u64])),
-            output_projection_weight: Some(tensor(
-                "model.decoder.embed_tokens.weight",
-                &[VOCAB as u64, HIDDEN as u64],
-            )),
-            output_projection_bias: None,
-            layers: vec![tiny_synthetic_layer_binding(HIDDEN, MLP_HIDDEN)],
-        };
-        let materialization = WhisperDecoderTensorMaterializationSeam {
-            source_label: "test-fixture",
-            materialized_tensor_count: 32,
-        };
-        let input_shape = WhisperDecoderGraphInputShape {
-            token_count: 3,
-            encoder_frames: FRAMES,
-            hidden_size: HIDDEN,
-        };
-        let plan =
-            build_whisper_decoder_graph_plan(metadata, &binding, &materialization, input_shape)
-                .expect("decoder graph plan should succeed");
+        let plan = tiny_decoder_plan();
         let source = MockTensorSource::from_plan(&plan);
-
-        // [encoder_frames, hidden] = [2, 8] = 16 elements.
-        let encoder_hidden_state = vec![
-            0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, //
-            0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6,
-        ];
-        for use_cross_flash_attention in [false, true] {
-            let output = run_whisper_decoder_greedy_step_ggml_v0(
+        let encoder = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
+        for ((use_cross_flash_attention, collect_cross_attention), expected) in
+            [(false, false), (true, false), (true, true)]
+                .into_iter()
+                .zip(&ONE_STEP_LOGITS)
+        {
+            let output = run_synthetic_prefix(
                 &plan,
-                &WhisperDecoderGraphExecutionInput {
-                    decoder_prefix_tokens: vec![1],
-                    encoder_hidden_state: encoder_hidden_state.clone(),
-                    encoder_layout: WhisperDecoderHiddenStateLayout::SequenceHidden,
-                },
                 &source,
+                &mut WhisperDecoderExecutionTensorCache::default(),
+                &encoder,
+                &[1],
                 WhisperDecoderGraphExecutionConfig {
-                    attention_heads: HEADS,
+                    attention_heads: 2,
                     use_self_flash_attention: false,
                     use_cross_flash_attention,
-                    collect_cross_attention: false,
+                    collect_cross_attention,
                     layer_norm_epsilon: 1.0e-5,
                 },
-            )
-            .expect("one-step decoder graph must execute");
-
-            assert_eq!(output.prefix_len, 1);
-            assert_eq!(output.vocab_size, VOCAB);
-            assert_eq!(output.logits.len(), VOCAB);
-            assert!(
-                output.logits.iter().all(|value| value.is_finite()),
-                "decoder logits should be finite with cross_flash={use_cross_flash_attention}: {:?}",
-                output.logits
             );
-        }
-        let output = run_whisper_decoder_greedy_step_ggml_v0(
-            &plan,
-            &WhisperDecoderGraphExecutionInput {
-                decoder_prefix_tokens: vec![1],
-                encoder_hidden_state,
-                encoder_layout: WhisperDecoderHiddenStateLayout::SequenceHidden,
-            },
-            &source,
-            WhisperDecoderGraphExecutionConfig {
-                attention_heads: HEADS,
-                use_self_flash_attention: false,
-                use_cross_flash_attention: true,
-                collect_cross_attention: true,
-                layer_norm_epsilon: 1.0e-5,
-            },
-        )
-        .expect("one-step decoder graph must expose cross attention");
-        let frame_probs = output
-            .last_token_cross_attention_frame_probs
-            .expect("cross-attention collection should return frame probabilities");
-        assert_eq!(frame_probs.len(), FRAMES);
-        assert!(frame_probs.iter().all(|value| value.is_finite()));
-        let sum = frame_probs.iter().sum::<f32>();
-        assert!((sum - 1.0).abs() < 1.0e-4, "sum={sum}");
-    }
-
-    #[test]
-    fn batched_reused_incremental_logits_match_serial_slots() {
-        let plan = tiny_decoder_plan();
-        let source = MockTensorSource::from_plan(&plan);
-        let config = WhisperDecoderGraphExecutionConfig {
-            attention_heads: 2,
-            use_self_flash_attention: false,
-            use_cross_flash_attention: false,
-            collect_cross_attention: false,
-            layer_norm_epsilon: 1.0e-5,
-        };
-        let encoders = [
-            vec![
-                0.1, 0.2, 0.3, 0.4, //
-                0.5, 0.6, 0.7, 0.8,
-            ],
-            vec![
-                0.8, 0.7, 0.6, 0.5, //
-                0.4, 0.3, 0.2, 0.1,
-            ],
-        ];
-        let token_ids = [1_u32, 2_u32];
-        let positions = [0_usize, 0_usize];
-        let total_tokens = [1_usize, 1_usize];
-
-        let serial_logits = token_ids
-            .iter()
-            .enumerate()
-            .map(|(slot, &token_id)| {
-                let mut runner =
-                    GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
-                        .expect("serial runner should initialize");
-                let mut tensor_cache = WhisperDecoderExecutionTensorCache::default();
-                let persistent = WhisperDecoderPersistentWeightCache::build_static_stage_synthetic(
-                    &mut runner,
-                    &plan,
-                    &source,
-                    &mut tensor_cache,
-                    plan.position_embedding.vocab_size,
-                )
-                .expect("serial persistent cache should build");
-                persistent
-                    .populate_cross_attention_stage(
-                        &mut runner,
-                        &plan,
-                        &encoders[slot],
-                        WhisperDecoderHiddenStateLayout::SequenceHidden,
-                    )
-                    .expect("serial cross-cache should populate");
-                let state = WhisperDecoderSelfKvCacheState::new();
-                let mut reuse = None;
-                run_whisper_decoder_reused_incremental_step_ggml_v0(
-                    &mut reuse,
-                    &mut runner,
-                    &persistent,
-                    &state,
-                    positions[slot],
-                    &plan,
-                    token_id,
-                    &source,
-                    config,
-                    &mut tensor_cache,
-                )
-                .expect("serial reusable step should run")
-                .logits
-            })
-            .collect::<Vec<_>>();
-
-        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
-            .expect("batched runner should initialize");
-        let mut tensor_cache = WhisperDecoderExecutionTensorCache::default();
-        let persistent =
-            WhisperDecoderPersistentWeightCache::build_static_stage_with_n_seq_synthetic(
-                &mut runner,
-                &plan,
-                &source,
-                &mut tensor_cache,
-                plan.position_embedding.vocab_size,
-                token_ids.len(),
-            )
-            .expect("batched persistent cache should build");
-        for (slot, encoder) in encoders.iter().enumerate() {
-            persistent
-                .populate_cross_attention_stage_slot(
-                    &mut runner,
-                    &plan,
-                    encoder,
-                    WhisperDecoderHiddenStateLayout::SequenceHidden,
-                    slot,
-                )
-                .expect("batched cross-cache slot should populate");
-        }
-        let mut reuse = None;
-        let batched = run_whisper_decoder_reused_batched_incremental_step_ggml_v0(
-            &mut reuse,
-            &mut runner,
-            &persistent,
-            &plan,
-            &token_ids,
-            &positions,
-            &total_tokens,
-            &source,
-            config,
-            &mut tensor_cache,
-        )
-        .expect("batched reusable step should run");
-
-        assert_eq!(batched.vocab_size, plan.output_projection.vocab_size);
-        assert_eq!(batched.n_seq, token_ids.len());
-        assert_eq!(batched.logits.len(), batched.vocab_size * batched.n_seq);
-        for (slot, expected) in serial_logits.iter().enumerate() {
-            let start = slot * batched.vocab_size;
-            let actual = &batched.logits[start..start + batched.vocab_size];
-            assert_f32_slice_close(actual, expected, 1.0e-4);
-        }
-    }
-
-    #[test]
-    fn batched_prefill_logits_match_serial_prefixes_and_seeds_reused_step() {
-        let plan = tiny_decoder_plan();
-        let source = MockTensorSource::from_plan(&plan);
-        let config = WhisperDecoderGraphExecutionConfig {
-            attention_heads: 2,
-            use_self_flash_attention: false,
-            use_cross_flash_attention: false,
-            collect_cross_attention: false,
-            layer_norm_epsilon: 1.0e-5,
-        };
-        let encoders = [
-            vec![
-                0.1, 0.2, 0.3, 0.4, //
-                0.5, 0.6, 0.7, 0.8,
-            ],
-            vec![
-                0.8, 0.7, 0.6, 0.5, //
-                0.4, 0.3, 0.2, 0.1,
-            ],
-        ];
-        let prompt = vec![1_u32, 2_u32];
-        let followup = 3_u32;
-
-        let serial_prefill_logits = encoders
-            .iter()
-            .map(|encoder| {
-                run_whisper_decoder_greedy_step_ggml_v0(
-                    &plan,
-                    &WhisperDecoderGraphExecutionInput {
-                        decoder_prefix_tokens: prompt.clone(),
-                        encoder_hidden_state: encoder.clone(),
-                        encoder_layout: WhisperDecoderHiddenStateLayout::SequenceHidden,
-                    },
-                    &source,
-                    config,
-                )
-                .expect("serial prefill graph should run")
-                .logits
-            })
-            .collect::<Vec<_>>();
-        let serial_followup_logits = encoders
-            .iter()
-            .map(|encoder| {
-                let mut prefix = prompt.clone();
-                prefix.push(followup);
-                run_whisper_decoder_greedy_step_ggml_v0(
-                    &plan,
-                    &WhisperDecoderGraphExecutionInput {
-                        decoder_prefix_tokens: prefix,
-                        encoder_hidden_state: encoder.clone(),
-                        encoder_layout: WhisperDecoderHiddenStateLayout::SequenceHidden,
-                    },
-                    &source,
-                    config,
-                )
-                .expect("serial followup graph should run")
-                .logits
-            })
-            .collect::<Vec<_>>();
-
-        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
-            .expect("batched runner should initialize");
-        let mut tensor_cache = WhisperDecoderExecutionTensorCache::default();
-        let persistent =
-            WhisperDecoderPersistentWeightCache::build_static_stage_with_n_seq_synthetic(
-                &mut runner,
-                &plan,
-                &source,
-                &mut tensor_cache,
-                plan.position_embedding.vocab_size,
-                encoders.len(),
-            )
-            .expect("batched persistent cache should build");
-        for (slot, encoder) in encoders.iter().enumerate() {
-            persistent
-                .populate_cross_attention_stage_slot(
-                    &mut runner,
-                    &plan,
-                    encoder,
-                    WhisperDecoderHiddenStateLayout::SequenceHidden,
-                    slot,
-                )
-                .expect("batched cross-cache slot should populate");
-        }
-        let batched_prefill = run_whisper_decoder_batched_prefill_step_ggml_v0(
-            &mut runner,
-            &persistent,
-            &plan,
-            &prompt,
-            &source,
-            config,
-            &mut tensor_cache,
-        )
-        .expect("batched prefill should run");
-        assert_eq!(
-            batched_prefill.vocab_size,
-            plan.output_projection.vocab_size
-        );
-        assert_eq!(batched_prefill.n_seq, encoders.len());
-        assert_eq!(
-            batched_prefill.logits.len(),
-            batched_prefill.vocab_size * batched_prefill.n_seq
-        );
-        for (slot, expected) in serial_prefill_logits.iter().enumerate() {
-            let start = slot * batched_prefill.vocab_size;
-            let actual = &batched_prefill.logits[start..start + batched_prefill.vocab_size];
-            assert_f32_slice_close(actual, expected, 1.0e-3);
-        }
-
-        let mut reuse = None;
-        let batched_followup = run_whisper_decoder_reused_batched_incremental_step_ggml_v0(
-            &mut reuse,
-            &mut runner,
-            &persistent,
-            &plan,
-            &[followup, followup],
-            &[2, 2],
-            &[3, 3],
-            &source,
-            config,
-            &mut tensor_cache,
-        )
-        .expect("batched followup should run");
-        for (slot, expected) in serial_followup_logits.iter().enumerate() {
-            let start = slot * batched_followup.vocab_size;
-            let actual = &batched_followup.logits[start..start + batched_followup.vocab_size];
-            assert_f32_slice_close(actual, expected, 1.0e-3);
+            assert_eq!(output.prefix_len, 1);
+            assert_eq!(output.vocab_size, 16);
+            assert_eq!(output.logits.len(), 16);
+            assert!(output.logits.iter().all(|value| value.is_finite()));
+            assert_f32_slice_close(&output.logits, expected, 1.0e-3);
+            if !collect_cross_attention {
+                assert!(output.last_token_cross_attention_frame_probs.is_none());
+                continue;
+            }
+            let frame_probs = output
+                .last_token_cross_attention_frame_probs
+                .expect("cross-attention collection should return frame probabilities");
+            assert_eq!(frame_probs.len(), 2);
+            assert!(frame_probs.iter().all(|value| value.is_finite()));
+            let sum = frame_probs.iter().sum::<f32>();
+            assert!((sum - 1.0).abs() < 1.0e-4, "sum={sum}");
         }
     }
 
     #[test]
     fn linear_weights_are_cached_across_decoder_steps_for_same_source() {
-        let metadata = WhisperDecoderGraphMetadata {
-            decoder_layers: 1,
-            decoder_hidden_size: 4,
-            decoder_attention_heads: 2,
-            vocab_size: 16,
-            semantic_context_positions: 8,
-        };
-        let binding = WhisperDecoderTensorBindingSeam {
-            token_embedding_weight: Some(tensor("model.decoder.embed_tokens.weight", &[16, 4])),
-            position_embedding_weight: Some(tensor(
-                "model.decoder.embed_positions.weight",
-                &[8, 4],
-            )),
-            final_norm_weight: Some(tensor("model.decoder.layer_norm.weight", &[4])),
-            final_norm_bias: Some(tensor("model.decoder.layer_norm.bias", &[4])),
-            output_projection_weight: Some(tensor("model.decoder.embed_tokens.weight", &[16, 4])),
-            output_projection_bias: None,
-            layers: vec![one_layer_binding()],
-        };
-        let materialization = WhisperDecoderTensorMaterializationSeam {
-            source_label: "test-fixture",
-            materialized_tensor_count: 32,
-        };
-        let input_shape = WhisperDecoderGraphInputShape {
-            token_count: 3,
-            encoder_frames: 2,
-            hidden_size: 4,
-        };
-        let plan =
-            build_whisper_decoder_graph_plan(metadata, &binding, &materialization, input_shape)
-                .expect("decoder graph plan should succeed");
-
+        let plan = tiny_decoder_plan();
         let source = CountingTensorSource::from_plan(&plan);
-        let input = WhisperDecoderGraphExecutionInput {
-            decoder_prefix_tokens: vec![1],
-            encoder_hidden_state: vec![
-                0.1, 0.2, 0.3, 0.4, //
-                0.5, 0.6, 0.7, 0.8,
-            ],
-            encoder_layout: WhisperDecoderHiddenStateLayout::SequenceHidden,
-        };
-
+        let encoder = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
         let mut cache = WhisperDecoderExecutionTensorCache::default();
-        run_whisper_decoder_greedy_step_with_cache_ggml_v0(
-            &plan,
-            &input,
-            &source,
-            WhisperDecoderGraphExecutionConfig {
-                attention_heads: 2,
-                use_self_flash_attention: false,
-                use_cross_flash_attention: false,
-                collect_cross_attention: false,
-                layer_norm_epsilon: 1.0e-5,
-            },
-            &mut cache,
-        )
-        .expect("first decoder step should succeed");
-        run_whisper_decoder_greedy_step_with_cache_ggml_v0(
-            &plan,
-            &input,
-            &source,
-            WhisperDecoderGraphExecutionConfig {
-                attention_heads: 2,
-                use_self_flash_attention: false,
-                use_cross_flash_attention: false,
-                collect_cross_attention: false,
-                layer_norm_epsilon: 1.0e-5,
-            },
-            &mut cache,
-        )
-        .expect("second decoder step should succeed");
+        for _ in 0..2 {
+            let output = run_synthetic_prefix(
+                &plan,
+                &source,
+                &mut cache,
+                &encoder,
+                &[1],
+                WhisperDecoderGraphExecutionConfig {
+                    attention_heads: 2,
+                    use_self_flash_attention: false,
+                    use_cross_flash_attention: false,
+                    collect_cross_attention: false,
+                    layer_norm_epsilon: 1.0e-5,
+                },
+            );
+            assert_f32_slice_close(&output.logits, &ONE_STEP_LOGITS[0], 1.0e-3);
+        }
 
         assert_eq!(
             source.count_for("model.decoder.layers.0.self_attn.q_proj.weight"),
@@ -6969,94 +4617,6 @@ mod tests {
                 delta <= tolerance,
                 "mismatch at {idx}: actual={actual} expected={expected} delta={delta}"
             );
-        }
-    }
-
-    /// Layer binding sized for the synthetic one-step test's hidden width
-    /// (`hidden` with a 2x MLP), keeping head_dim = hidden / heads at 4 so the
-    /// flash-attention q plane strides satisfy the stock ggml >= 1.2.0 contract.
-    fn tiny_synthetic_layer_binding(
-        hidden: usize,
-        mlp_hidden: usize,
-    ) -> WhisperDecoderLayerTensorBinding {
-        let h = hidden as u64;
-        let m = mlp_hidden as u64;
-        WhisperDecoderLayerTensorBinding {
-            self_attn_norm_weight: Some(tensor(
-                "model.decoder.layers.0.self_attn_layer_norm.weight",
-                &[h],
-            )),
-            self_attn_norm_bias: Some(tensor(
-                "model.decoder.layers.0.self_attn_layer_norm.bias",
-                &[h],
-            )),
-            self_attn_q_weight: Some(tensor(
-                "model.decoder.layers.0.self_attn.q_proj.weight",
-                &[h, h],
-            )),
-            self_attn_q_bias: Some(tensor("model.decoder.layers.0.self_attn.q_proj.bias", &[h])),
-            self_attn_k_weight: Some(tensor(
-                "model.decoder.layers.0.self_attn.k_proj.weight",
-                &[h, h],
-            )),
-            self_attn_v_weight: Some(tensor(
-                "model.decoder.layers.0.self_attn.v_proj.weight",
-                &[h, h],
-            )),
-            self_attn_v_bias: Some(tensor("model.decoder.layers.0.self_attn.v_proj.bias", &[h])),
-            self_attn_out_weight: Some(tensor(
-                "model.decoder.layers.0.self_attn.out_proj.weight",
-                &[h, h],
-            )),
-            self_attn_out_bias: Some(tensor(
-                "model.decoder.layers.0.self_attn.out_proj.bias",
-                &[h],
-            )),
-            cross_attn_norm_weight: Some(tensor(
-                "model.decoder.layers.0.encoder_attn_layer_norm.weight",
-                &[h],
-            )),
-            cross_attn_norm_bias: Some(tensor(
-                "model.decoder.layers.0.encoder_attn_layer_norm.bias",
-                &[h],
-            )),
-            cross_attn_q_weight: Some(tensor(
-                "model.decoder.layers.0.encoder_attn.q_proj.weight",
-                &[h, h],
-            )),
-            cross_attn_q_bias: Some(tensor(
-                "model.decoder.layers.0.encoder_attn.q_proj.bias",
-                &[h],
-            )),
-            cross_attn_k_weight: Some(tensor(
-                "model.decoder.layers.0.encoder_attn.k_proj.weight",
-                &[h, h],
-            )),
-            cross_attn_v_weight: Some(tensor(
-                "model.decoder.layers.0.encoder_attn.v_proj.weight",
-                &[h, h],
-            )),
-            cross_attn_v_bias: Some(tensor(
-                "model.decoder.layers.0.encoder_attn.v_proj.bias",
-                &[h],
-            )),
-            cross_attn_out_weight: Some(tensor(
-                "model.decoder.layers.0.encoder_attn.out_proj.weight",
-                &[h, h],
-            )),
-            cross_attn_out_bias: Some(tensor(
-                "model.decoder.layers.0.encoder_attn.out_proj.bias",
-                &[h],
-            )),
-            mlp_norm_weight: Some(tensor(
-                "model.decoder.layers.0.final_layer_norm.weight",
-                &[h],
-            )),
-            mlp_norm_bias: Some(tensor("model.decoder.layers.0.final_layer_norm.bias", &[h])),
-            mlp_fc1_weight: Some(tensor("model.decoder.layers.0.fc1.weight", &[m, h])),
-            mlp_fc1_bias: Some(tensor("model.decoder.layers.0.fc1.bias", &[m])),
-            mlp_fc2_weight: Some(tensor("model.decoder.layers.0.fc2.weight", &[h, m])),
-            mlp_fc2_bias: Some(tensor("model.decoder.layers.0.fc2.bias", &[h])),
         }
     }
 

@@ -19,15 +19,13 @@ use crate::arch::{
     OpenAsrDecoderStateTopology, OpenAsrDialectCapability, OpenAsrEncoderAttentionSpan,
     OpenAsrExecutionContract, OpenAsrIdentityContract, OpenAsrInvocationSpan,
     OpenAsrLongformSliceShape, OpenAsrOptimizationContract, OpenAsrPackContract,
-    OpenAsrPackImportSurface, OpenAsrPhraseBiasStrategy, OpenAsrPreparedRuntimeStrategy,
-    OpenAsrQuantizationContract, OpenAsrTopologyContract, OpenAsrWordTimestampStrategy,
-    SpeakerSegmentationSource, StreamingPartialGranularity, WordTimestampSource,
+    OpenAsrPackImportSurface, OpenAsrPhraseBiasStrategy, OpenAsrQuantizationContract,
+    OpenAsrTopologyContract, OpenAsrWordTimestampStrategy, SpeakerSegmentationSource,
+    StreamingPartialGranularity, WordTimestampSource,
 };
 use crate::device::execution_policy::ExecutionCapabilities;
 use crate::ggml_runtime::AutoGpuPolicy;
-use crate::models::ggml_family_adapter::{
-    GgmlAdapterBindingStrategy, GgmlExecutionCapability, LanguageFamilyHint,
-};
+use crate::models::ggml_family_adapter::{GgmlExecutionCapability, LanguageFamilyHint};
 use crate::models::pack_quant::{QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 pub(crate) mod conformance;
@@ -137,10 +135,6 @@ pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescript
             runtime_validator: fixture_runtime_validator,
         },
         execution_contract: OpenAsrExecutionContract {
-            in_model_speaker_timeline: false,
-            dtw_word_times_buffer_sensitive: false,
-            preferred_longform_window_seconds: None,
-            max_word_span_original_seconds: None,
             executor_component_id: FIXTURE_EXECUTOR_COMPONENT_ID,
             runtime_factory: fixture_runtime_factory,
             execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
@@ -149,8 +143,6 @@ pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescript
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
             supports_translation_task: false,
             supports_source_language_hint: false,
-            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
             word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
@@ -177,6 +169,7 @@ pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescript
             },
         },
         optimization_contract: OpenAsrOptimizationContract {
+            decoder_reuse: crate::arch::OpenAsrDecoderReuse::ProviderDefault,
             prefer_cpu_decoder_for_multichunk_metal: false,
             auto_gpu_policy: AutoGpuPolicy::AllBackends,
             encoder_attention_span: OpenAsrEncoderAttentionSpan::GlobalQuadratic {

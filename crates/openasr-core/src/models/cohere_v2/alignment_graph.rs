@@ -210,9 +210,8 @@ pub(super) fn alignment_logits(
         let mel_bias = Ops { g: &g, weights }.w(&format!("{boundary_prefix}.mel_proj.bias"))?;
         encoded = g.add(g.add(encoded, mel_bias)?, mel_conv)?;
 
-        for block in 0..metadata.boundary_dilations.len() {
+        for (block, &dilation) in metadata.boundary_dilations.iter().enumerate() {
             let prefix = format!("{boundary_prefix}.blocks.{block}");
-            let dilation = metadata.boundary_dilations[block];
             let residual = encoded;
             // Channel-major [hidden, frames] -> time-major [frames, hidden] so
             // ggml_group_norm's channel axis (ne2) spans all hidden channels;
@@ -307,7 +306,7 @@ mod tests {
         // State [in=4, frames=2], flat index = in + 4 * frame.
         let x = g.new_tensor_2d_f32(4, 2, "x").expect("state tensor");
         g.set_input(x).expect("state input");
-        let x_vals = vec![1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        let x_vals = [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
         let w2 = g.reshape_2d(w, 4, 3).expect("reshape weight");
         let y = g.mul_mat_f32(w2, x).expect("mul_mat");
         let y = match mode {
@@ -329,7 +328,7 @@ mod tests {
     #[test]
     fn reshaped_3d_weight_mul_mat_matches_hand_computed() {
         let w_vals: Vec<f32> = (0..12).map(|i| i as f32).collect();
-        let x_vals = vec![1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+        let x_vals = [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
         let mut frame_major = vec![0.0f32; 6];
         for frame in 0..2 {
             for out in 0..3 {
@@ -433,7 +432,7 @@ mod tests {
         let x_vals: Vec<f32> = (0..12).map(|i| i as f32).collect();
         let weight = g.new_tensor_1d_f32(3, "weight").expect("weight tensor");
         g.set_input(weight).expect("weight input");
-        let weight_vals = vec![2.0f32, 3.0, 4.0];
+        let weight_vals = [2.0f32, 3.0, 4.0];
         let y = g
             .add(x, g.reshape_2d(weight, 1, 3).expect("reshape"))
             .expect("add");
@@ -496,9 +495,9 @@ mod tests {
         g.set_input(residual).expect("input");
         let vals: Vec<f32> = (0..12).map(|i| (i * 3 - 10) as f32).collect();
         let weight = g.new_tensor_1d_f32(3, "weight").expect("weight tensor");
-        let weight_vals = vec![2.0f32, 3.0, 4.0];
+        let weight_vals = [2.0f32, 3.0, 4.0];
         let bias = g.new_tensor_1d_f32(3, "bias").expect("bias tensor");
-        let bias_vals = vec![0.5f32, -0.5, 1.0];
+        let bias_vals = [0.5f32, -0.5, 1.0];
         if mode >= 1 {
             g.set_input(weight).expect("weight input");
         }
@@ -545,8 +544,8 @@ mod tests {
     #[test]
     fn norm_affine_chain_matches_hand_computed() {
         let vals: Vec<f32> = (0..12).map(|i| (i * 3 - 10) as f32).collect();
-        let weight_vals = vec![2.0f32, 3.0, 4.0];
-        let bias_vals = vec![0.5f32, -0.5, 1.0];
+        let weight_vals = [2.0f32, 3.0, 4.0];
+        let bias_vals = [0.5f32, -0.5, 1.0];
         let mean = vals.iter().sum::<f32>() / vals.len() as f32;
         let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / vals.len() as f32;
         let std = (var + 1e-5).sqrt();

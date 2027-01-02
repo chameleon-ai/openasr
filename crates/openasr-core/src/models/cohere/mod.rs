@@ -20,18 +20,14 @@
 //!
 //! Family-varying semantics stay in typed descriptor facets plus narrow
 //! adapters: phrase bias is `OpenAsrPhraseBiasStrategy::Always` with the SPM
-//! encoder riding the shared [`crate::models::phrase_bias_decode`] seam;
-//! eligible batched serving goes through the shared seq2seq serve-batch owner
-//! ([`batched_decode`] is the family adapter, not a second batch loop); and
+//! encoder riding the shared [`crate::models::phrase_bias_decode`] seam; and
 //! source-language steering is the descriptor's `SelectsViaPrompt` hint,
 //! whose conditioned default is read from the facet in [`prompt`].
 
-mod batched_decode;
 pub(crate) mod capacity;
 mod decode_budget;
 mod decoder_graph;
 mod decoder_weights;
-mod dtw_word_timestamps;
 pub(crate) mod encoder_graph;
 mod encoder_weights;
 mod ggml_executor;
@@ -46,13 +42,9 @@ mod weights;
 
 pub const COHERE_TRANSCRIBE_MODEL_FAMILY: &str = "cohere-transcribe";
 
-pub(crate) use dtw_word_timestamps::COHERE_MAX_WORD_SPAN_ORIGINAL_SECONDS;
 pub(crate) use ggml_executor::CohereTranscribeGgmlExecutor;
 pub(crate) use package_import::TENSOR_QUANTIZATION_CONTRACT;
 pub use package_import::{
     CohereLocalSourceError, CohereLocalSourceImportRequest, CohereLocalSourceImportRuntimeResult,
     CohereRuntimeQuantizationMode, convert_local_cohere_source_to_runtime_pack,
-};
-pub(crate) use prepared_runtime::{
-    CoherePreparedRuntime, CoherePreparedRuntimeError, build_cohere_prepared_runtime,
 };

@@ -171,8 +171,10 @@ pub fn convert_local_cohere_v2_source_to_runtime_pack(
     let tokens = vocab_tokens(&tokenizer.model.vocab, config.vocab_size)?;
     let alignment_tokenizer: AlignmentTokenizer =
         read_source_json_file(&request.source_root, ALIGNMENT_TOKENIZER)?;
-    let (alignment_tokens, alignment_merges) =
-        alignment_vocab_tokens(&alignment_tokenizer, config.alignment_head_config.vocab_size)?;
+    let (alignment_tokens, alignment_merges) = alignment_vocab_tokens(
+        &alignment_tokenizer,
+        config.alignment_head_config.vocab_size,
+    )?;
     let weights = SafetensorsFile::open(request.source_root.join(WEIGHTS))?;
     let tensors = fuse_new_layout_tensors(
         read_mapped_tensors(&weights, request.quantization)?,
@@ -777,8 +779,14 @@ fn metadata(
         .str("openasr.license.source", &req.license_source)
         .str(TOKENIZER_GGML_MODEL_KEY, "llama")
         .string_array(TOKENIZER_GGML_TOKENS_KEY, tokens)
-        .string_array(hparams::COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY, alignment_tokens)
-        .string_array(hparams::COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY, alignment_merges)
+        .string_array(
+            hparams::COHERE_V2_ALIGNMENT_TOKENIZER_TOKENS_KEY,
+            alignment_tokens,
+        )
+        .string_array(
+            hparams::COHERE_V2_ALIGNMENT_TOKENIZER_MERGES_KEY,
+            alignment_merges,
+        )
         .u32(
             hparams::COHERE_V2_VOCAB_SIZE_KEY,
             u("vocab_size", config.vocab_size)?,
@@ -881,23 +889,38 @@ fn metadata(
         )
         .u32(
             hparams::COHERE_V2_ALIGNMENT_WORD_TIMESTAMP_LAYER_KEY,
-            u("alignment word_timestamp_layer", config.alignment_head_config.word_timestamp_layer)?,
+            u(
+                "alignment word_timestamp_layer",
+                config.alignment_head_config.word_timestamp_layer,
+            )?,
         )
         .u32(
             hparams::COHERE_V2_ALIGNMENT_VOCAB_SIZE_KEY,
-            u("alignment vocab_size", config.alignment_head_config.vocab_size)?,
+            u(
+                "alignment vocab_size",
+                config.alignment_head_config.vocab_size,
+            )?,
         )
         .u32(
             hparams::COHERE_V2_ALIGNMENT_WORD_BOUNDARY_LAYER_KEY,
-            u("alignment word_boundary_layer", config.alignment_head_config.word_boundary_layer)?,
+            u(
+                "alignment word_boundary_layer",
+                config.alignment_head_config.word_boundary_layer,
+            )?,
         )
         .u32(
             hparams::COHERE_V2_ALIGNMENT_HIDDEN_SIZE_KEY,
-            u("alignment hidden_size", config.alignment_head_config.hidden_size)?,
+            u(
+                "alignment hidden_size",
+                config.alignment_head_config.hidden_size,
+            )?,
         )
         .u32(
             hparams::COHERE_V2_ALIGNMENT_KERNEL_SIZE_KEY,
-            u("alignment kernel_size", config.alignment_head_config.kernel_size)?,
+            u(
+                "alignment kernel_size",
+                config.alignment_head_config.kernel_size,
+            )?,
         )
         .u32(
             COHERE_V2_FUSED_PROJECTIONS_LAYOUT_VERSION_KEY,
@@ -1007,7 +1030,7 @@ fn validate_config(c: &Config, p: &FeatureExtractor) -> Result<(), LocalSourceIm
         || alignment.hidden_size == 0
         || alignment.kernel_size == 0
         || alignment.word_boundary_dilations.is_empty()
-        || alignment.word_boundary_dilations.iter().any(|dilation| *dilation == 0)
+        || alignment.word_boundary_dilations.contains(&0)
         || alignment.word_timestamp_layer >= c.encoder_config.num_hidden_layers
         || alignment.word_boundary_layer >= c.encoder_config.num_hidden_layers
     {
@@ -1168,7 +1191,11 @@ mod tests {
                 PackQuant::Q4_K,
             )
             .unwrap(),
-            Some(("aux_ctc.heads.8.net.1.weight".into(), vec![1, 1280, 14965], true))
+            Some((
+                "aux_ctc.heads.8.net.1.weight".into(),
+                vec![1, 1280, 14965],
+                true
+            ))
         );
         assert_eq!(
             map_tensor(
@@ -1196,7 +1223,11 @@ mod tests {
                 PackQuant::Q4_K,
             )
             .unwrap(),
-            Some(("aux_ctc.heads.8.net.1.weight".into(), vec![1, 768, 14965], true))
+            Some((
+                "aux_ctc.heads.8.net.1.weight".into(),
+                vec![1, 768, 14965],
+                true
+            ))
         );
         assert_eq!(
             map_tensor(

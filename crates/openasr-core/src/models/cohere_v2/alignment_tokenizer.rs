@@ -352,10 +352,10 @@ fn merge_symbols(
         symbols[top.position].len += right.len;
         symbols[top.position].next = old_next;
         symbols[next_position].len = 0;
-        if old_next >= 0 {
-            if let Some(after) = symbols.get_mut(old_next as usize) {
-                after.prev = top.position as isize;
-            }
+        if old_next >= 0
+            && let Some(after) = symbols.get_mut(old_next as usize)
+        {
+            after.prev = top.position as isize;
         }
         let current = symbols[top.position];
         if current.prev >= 0 {
@@ -559,12 +559,12 @@ pub(super) fn decode_piece_display(piece: &str) -> String {
         if let Some(start) = rest.find("<0x") {
             output.push_str(&rest[..start].replace(WORD_START, " "));
             let after = &rest[start..];
-            if after.len() >= 6 {
-                if let Ok(byte) = u8::from_str_radix(&after[3..5], 16) {
-                    bytes.push(byte);
-                    rest = &after[6..];
-                    continue;
-                }
+            if after.len() >= 6
+                && let Ok(byte) = u8::from_str_radix(&after[3..5], 16)
+            {
+                bytes.push(byte);
+                rest = &after[6..];
+                continue;
             }
             output.push('<');
             rest = &after[1..];

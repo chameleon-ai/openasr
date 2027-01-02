@@ -6,10 +6,9 @@ mod slicing;
 mod timeline;
 mod vad;
 
-pub(crate) use assembler::normalize_words;
 pub use assembler::{
     LongFormAssembleStats, SegmentMergePolicy, SegmentTimeDomain, SliceTranscript,
-    TimelineAudioLevels, TranscriptAssembler,
+    TranscriptAssembler,
 };
 pub(crate) use duration::{ExecutorWindowLimitError, executor_window_limit_samples};
 pub use options::{LongFormMode, LongFormOptions, LongFormOptionsError, LongFormVadOptions};

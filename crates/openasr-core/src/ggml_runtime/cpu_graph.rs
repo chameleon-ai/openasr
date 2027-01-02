@@ -97,8 +97,13 @@ fn flash_attn_ext_head_dim_supported_on_backend(
     backend_kind: GgmlCpuGraphBackend,
     head_dim: usize,
 ) -> bool {
-    backend_kind != GgmlCpuGraphBackend::Metal
-        || METAL_FLASH_ATTN_EXT_SUPPORTED_HEAD_DIMS.contains(&head_dim)
+    // Stock ggml requires the q plane's row stride (head_dim * 4 bytes for
+    // f32) to be a multiple of 16 bytes, so flash attention is only usable
+    // for head dimensions divisible by four; smaller synthetic geometries
+    // take the naive-attention fallback instead of aborting in ggml.
+    head_dim.is_multiple_of(4)
+        && (backend_kind != GgmlCpuGraphBackend::Metal
+            || METAL_FLASH_ATTN_EXT_SUPPORTED_HEAD_DIMS.contains(&head_dim))
 }
 
 fn backend_satisfies_execution_placement(
@@ -530,7 +535,6 @@ impl GgmlLaneDecodeEvidence {
         }
     }
 
-    #[cfg(test)]
     const fn validated_native_first_max_token() -> Self {
         Self {
             compact_selector: GgmlLaneCompactSelectorEvidence {
@@ -593,6 +597,7 @@ pub(crate) fn provider_decode_reuse_policy(
 fn lane_decode_evidence_for_preference(
     preference: Option<&RequestBackendPreference>,
     backend: GgmlCpuGraphBackend,
+    reusable_compact: bool,
 ) -> GgmlLaneDecodeEvidence {
     let Some(device) = selected_backend_device(preference, backend) else {
         return GgmlLaneDecodeEvidence::unknown();
@@ -600,7 +605,7 @@ fn lane_decode_evidence_for_preference(
     let capabilities = GgmlBackendCapabilities::resolve(backend, &device.name)
         .with_native_argmax_first_op(device.supports_argmax_first());
     let provider = ExecutionProvider::from_backend_name(&device.name);
-    lane_decode_evidence_for_backend_capabilities(backend, capabilities, provider)
+    lane_decode_evidence_for_backend_capabilities(backend, capabilities, provider, reusable_compact)
 }
 
 fn selected_backend_device(
@@ -632,13 +637,19 @@ fn lane_decode_evidence_for_backend_capabilities(
     backend: GgmlCpuGraphBackend,
     capabilities: GgmlBackendCapabilities,
     provider: ExecutionProvider,
+    reusable_compact: bool,
 ) -> GgmlLaneDecodeEvidence {
     // `supports_op` is only the native operator declaration. Compact
     // authorization also requires the proven evidence dimensions. Unknown
     // stays FullLogits.
-    if capabilities.supports_native_argmax_first_op() && native_first_max_compact_is_proven(backend)
+    if capabilities.supports_native_argmax_first_op()
+        && native_first_max_compact_is_proven(backend, provider, reusable_compact)
     {
-        GgmlLaneDecodeEvidence::cpu_native_first_max_token()
+        if backend == GgmlCpuGraphBackend::Cpu {
+            GgmlLaneDecodeEvidence::cpu_native_first_max_token()
+        } else {
+            GgmlLaneDecodeEvidence::validated_native_first_max_token()
+        }
     } else if gpu_reuse_is_proven(provider) {
         GgmlLaneDecodeEvidence::gpu_reusable_full_logits()
     } else {
@@ -710,11 +721,20 @@ fn discrete_gpu_provider_from_exact_route(
     }
 }
 
-const fn native_first_max_compact_is_proven(backend: GgmlCpuGraphBackend) -> bool {
-    // CPU is the only lane with three-layer compact receipts. CUDA/Vulkan/HIP
-    // may declare GGML_OP_ARGMAX_FIRST through supports_op, but that is not
-    // production compact authorization. Metal does not implement the op.
-    matches!(backend, GgmlCpuGraphBackend::Cpu)
+pub(super) const fn native_first_max_compact_is_proven(
+    backend: GgmlCpuGraphBackend,
+    provider: ExecutionProvider,
+    reusable_compact: bool,
+) -> bool {
+    // HIP also compiles the CUDA source; operator presence alone is not proof.
+    match (backend, provider) {
+        (GgmlCpuGraphBackend::Cpu, _) => true,
+        (GgmlCpuGraphBackend::Gpu, ExecutionProvider::Cuda)
+        | (GgmlCpuGraphBackend::Metal, ExecutionProvider::Metal) => {
+            reusable_compact && gpu_reuse_is_proven(provider)
+        }
+        _ => false,
+    }
 }
 
 fn graph_backend_matches_device(
@@ -734,6 +754,7 @@ fn graph_backend_matches_device(
     }
 }
 
+#[cfg(test)]
 fn native_argmax_first_op_supported_for_name(
     backend: GgmlCpuGraphBackend,
     backend_name: &str,
@@ -1197,6 +1218,7 @@ impl GgmlCpuGraphConfig {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_backend_name_for(
         backend: GgmlCpuGraphBackend,
     ) -> Result<String, GgmlCpuGraphError> {
@@ -1206,16 +1228,6 @@ impl GgmlCpuGraphConfig {
             GgmlCpuGraphBackend::Gpu => GgmlBackendGuard::gpu()?,
         };
         Ok(guard.name())
-    }
-
-    /// Resolve implementation-specific provider spelling once at the shared
-    /// runtime boundary and expose only typed facts to family policy code.
-    pub(crate) fn resolve_backend_capabilities_for(
-        backend: GgmlCpuGraphBackend,
-    ) -> Result<GgmlBackendCapabilities, GgmlCpuGraphError> {
-        let name = Self::resolve_backend_name_for(backend)?;
-        Ok(GgmlBackendCapabilities::resolve(backend, &name)
-            .with_native_argmax_first_op(native_argmax_first_op_supported_for_name(backend, &name)))
     }
 }
 
@@ -1315,7 +1327,36 @@ impl ResolvedFamilyRuntimeInput {
         // timestamps, suppression, debug logits, and host-visible adapter
         // consumers independently force the complete-output plan without
         // changing placement.
-        let evidence = lane_decode_evidence_for_preference(preference.as_ref(), backend);
+        let evidence = lane_decode_evidence_for_preference(preference.as_ref(), backend, false);
+        Self {
+            backend,
+            native_gqa: resolve_native_gqa_capability(preference.as_ref(), backend),
+            output_contract,
+            decode_evidence: evidence,
+            evidence_revision: decode_lane_evidence_revision(backend == GgmlCpuGraphBackend::Metal),
+            output_plan: plan_decode_output(output_contract, evidence, logits_consumers),
+            reuse_mode: evidence.reuse.mode(),
+        }
+    }
+
+    /// Resolves a family request with an explicit output contract and the
+    /// request features that consume complete logits or scores.
+    ///
+    /// Reusable compact selection is qualified per graph, not for every
+    /// family using a GPU runner. Unqualified callers keep their host oracle.
+    pub(crate) fn resolve_decode(
+        preference: Option<RequestBackendPreference>,
+        policy: AutoGpuPolicy,
+        output_contract: GgmlDecodeOutputContract,
+        logits_consumers: GgmlDecodeLogitsConsumers,
+        reusable_compact: bool,
+    ) -> Self {
+        let backend =
+            GgmlCpuGraphConfig::resolve_family_backend_for_preference(preference.clone(), policy);
+        // Only the distinct ARGMAX_FIRST declaration can qualify a scalar
+        // result. Row consumers force complete output without changing KV reuse.
+        let evidence =
+            lane_decode_evidence_for_preference(preference.as_ref(), backend, reusable_compact);
         Self {
             backend,
             native_gqa: resolve_native_gqa_capability(preference.as_ref(), backend),
@@ -2128,6 +2169,7 @@ pub struct GgmlCpuGraphRunner {
     context_bytes: usize,
     backend: GgmlBackendGuard,
     backend_kind: GgmlCpuGraphBackend,
+    #[allow(dead_code)]
     backend_name: String,
     backend_capabilities: GgmlBackendCapabilities,
     backend_graph_lifecycle: super::backend_graph_lifecycle::BackendGraphLifecycleBinding,
@@ -3018,30 +3060,6 @@ impl GgmlLoadedWeightContext {
     }
 }
 
-impl ResidentHostImportCapability {
-    pub(crate) fn proves_preflight(self, preflight: &super::GgufRuntimeSourcePreflight) -> bool {
-        self.source_identity == preflight.runtime_source().strong_file_identity()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(source_identity: super::StrongFileIdentity) -> Self {
-        Self { source_identity }
-    }
-}
-
-impl ResidentDeviceCopyCapability {
-    pub(crate) fn lane(&self) -> &crate::models::native_execution_services::ExecutionLaneKey {
-        &self.lane
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_test(
-        lane: crate::models::native_execution_services::ExecutionLaneKey,
-    ) -> Self {
-        Self { lane }
-    }
-}
-
 /// Opaque diagnostic identity for one pack-wide native weight binding.
 /// Keeping this typed prevents family code from sharing or dereferencing raw
 /// backend pointers while still allowing it to prove that co-located stages
@@ -3350,6 +3368,7 @@ pub(crate) struct GgmlCpuGraphBuilder<'a> {
 type MixedOutputs = (Vec<Vec<f32>>, Vec<Vec<i32>>);
 
 enum IndexReadback {
+    #[cfg(test)]
     Independent,
     GreedyInputs,
 }
@@ -3814,6 +3833,7 @@ impl GgmlCpuGraphRunner {
     /// Human-readable backend identity for diagnostics only. Family code gets
     /// no raw provider-name accessor; executable decisions must use typed
     /// capabilities so platform spelling cannot leak back into graph policy.
+    #[cfg(test)]
     pub(crate) fn backend_label(&self) -> String {
         format!("{:?}:{}", self.backend_kind, self.backend_name)
     }
@@ -5635,34 +5655,6 @@ impl GgmlStaticTensorArena {
             expected,
             tensor_name,
             false,
-        )
-    }
-
-    pub(crate) fn set_f16_bits_slice_with_offset(
-        &mut self,
-        tensor: GgmlStaticTensor,
-        offset_elements: usize,
-        values: &[u16],
-        tensor_name: &'static str,
-    ) -> Result<(), GgmlCpuGraphError> {
-        self.ensure_backend_buffer()?;
-        let offset_bytes = offset_elements.checked_mul(F16_WIDTH_BYTES).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte offset overflow",
-            },
-        )?;
-        let expected = values.len().checked_mul(F16_WIDTH_BYTES).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte width overflow",
-            },
-        )?;
-        self.write_tensor_bytes_checked(
-            tensor,
-            values.as_ptr().cast::<c_void>(),
-            offset_bytes,
-            expected,
-            tensor_name,
-            true,
         )
     }
 
@@ -8626,33 +8618,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         )
     }
 
-    pub(crate) fn set_f32_slice_with_offset(
-        &mut self,
-        tensor: GgmlCpuTensor<'a>,
-        offset_elements: usize,
-        values: &[f32],
-        tensor_name: &'static str,
-    ) -> Result<(), GgmlCpuGraphError> {
-        self.ensure_backend_buffer()?;
-        let offset_bytes = offset_elements.checked_mul(F32_WIDTH_BYTES).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte offset overflow",
-            },
-        )?;
-        let expected = values.len().checked_mul(F32_WIDTH_BYTES).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "tensor byte width overflow",
-            },
-        )?;
-        self.write_tensor_bytes_checked(
-            tensor,
-            values.as_ptr().cast::<c_void>(),
-            offset_bytes,
-            expected,
-            tensor_name,
-        )
-    }
-
     pub(crate) fn prepare_outputs_for_upload(
         &mut self,
         outputs: &[GgmlCpuTensor<'a>],
@@ -9838,23 +9803,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         )
     }
 
-    pub(crate) fn set_bytes_slice_with_offset(
-        &mut self,
-        tensor: GgmlCpuTensor<'a>,
-        offset_bytes: usize,
-        values: &[u8],
-        tensor_name: &'static str,
-    ) -> Result<(), GgmlCpuGraphError> {
-        self.ensure_backend_buffer()?;
-        self.write_tensor_bytes_checked(
-            tensor,
-            values.as_ptr().cast::<c_void>(),
-            offset_bytes,
-            values.len(),
-            tensor_name,
-        )
-    }
-
     pub(crate) fn set_i32_slice(
         &mut self,
         tensor: GgmlCpuTensor<'a>,
@@ -10401,6 +10349,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
     /// state taps that ggml intentionally does not mark as outputs. It still
     /// validates every requested type/byte width before one graph compute and
     /// never exposes a raw readback operation.
+    #[cfg(test)]
     pub(crate) fn compute_outputs_f32_i32(
         &mut self,
         f32_outputs: &[(GgmlCpuTensor<'a>, usize)],
@@ -10553,6 +10502,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             };
             // Greedy IDs are decoder inputs. Only the logits are a selection buffer.
             match index_readback {
+                #[cfg(test)]
                 IndexReadback::Independent => {
                     self.finish_output_read(status, output_nbytes)?;
                 }
@@ -11201,6 +11151,45 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             });
         }
         Ok(())
+    }
+
+    /// View the written position axis with the cache's original head strides.
+    /// Preserve the native layout, including blocked (Q8) row strides.
+    pub(crate) fn view_position_prefix(
+        &self,
+        tensor: GgmlCpuTensor<'a>,
+        positions: usize,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("KV position prefix")?;
+        self.ensure_tensor_contiguous(tensor, "KV position prefix")?;
+        let shape = self.tensor_shape_4d(tensor)?;
+        if positions == 0 || positions > shape[1] {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "KV prefix exceeds arena capacity",
+            });
+        }
+        if positions == shape[1] {
+            return Ok(tensor);
+        }
+        let layout = self.tensor_layout_prefix(tensor);
+        let [head, _, heads, slots] = layout.ne;
+        let [_, row, plane, slot] = layout.nb;
+        // positions <= ne[1], so this narrows a valid i64 tensor dimension.
+        let raw = unsafe {
+            ffi::ggml_view_4d(
+                self.context.as_ptr(),
+                tensor.raw.as_ptr(),
+                head,
+                positions as i64,
+                heads,
+                slots,
+                row,
+                plane,
+                slot,
+                0,
+            )
+        };
+        self.new_tensor_checked(raw, "KV position prefix")
     }
 
     fn tensor_layout_prefix(&self, tensor: GgmlCpuTensor<'a>) -> ffi::GgmlTensorLayoutPrefix {
@@ -11981,8 +11970,14 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         &self,
         q: GgmlCpuTensor<'a>,
     ) -> Result<(), GgmlCpuGraphError> {
+        // Only Metal's kernel dispatch whitelists head sizes here; the
+        // stock-ggml plane-stride assert is enforced separately by
+        // `ensure_flash_attn_ext_q_plane_stride_aligned` below.
+        if self.backend_kind != GgmlCpuGraphBackend::Metal {
+            return Ok(());
+        }
         let head_dim = self.tensor_shape_4d(q)?[0];
-        if flash_attn_ext_head_dim_supported_on_backend(self.backend_kind, head_dim) {
+        if METAL_FLASH_ATTN_EXT_SUPPORTED_HEAD_DIMS.contains(&head_dim) {
             return Ok(());
         }
         Err(GgmlCpuGraphError::FlashAttnExtUnsupportedMetalHeadDim {
@@ -17868,6 +17863,7 @@ mod tests {
             ResolvedFamilyRuntimeInput, native_argmax_first_op_supported_for_name,
             native_first_max_compact_is_proven,
         };
+        use crate::device::execution_route::ExecutionProvider;
         use crate::ggml_runtime::{GgmlBackendKind, ggml_available_devices};
 
         let cpu_device = ggml_available_devices()
@@ -17882,7 +17878,11 @@ mod tests {
             GgmlCpuGraphBackend::Cpu,
             &cpu_device.name,
         ));
-        assert!(native_first_max_compact_is_proven(GgmlCpuGraphBackend::Cpu));
+        assert!(native_first_max_compact_is_proven(
+            GgmlCpuGraphBackend::Cpu,
+            ExecutionProvider::Cpu,
+            false
+        ));
 
         let cpu = ResolvedFamilyRuntimeInput::resolve_with_output_contract(
             Some(RequestBackendPreference::CpuOnly),
@@ -17913,7 +17913,9 @@ mod tests {
             }
         }
         assert!(!native_first_max_compact_is_proven(
-            GgmlCpuGraphBackend::Metal
+            GgmlCpuGraphBackend::Metal,
+            ExecutionProvider::Metal,
+            false,
         ));
 
         let metal = ResolvedFamilyRuntimeInput::resolve_with_output_contract(
@@ -17956,12 +17958,15 @@ mod tests {
                 "{name} fixture must inject a fake supports_op declaration"
             );
             assert!(!native_first_max_compact_is_proven(
-                GgmlCpuGraphBackend::Gpu
+                GgmlCpuGraphBackend::Gpu,
+                provider,
+                false,
             ));
             let evidence = lane_decode_evidence_for_backend_capabilities(
                 GgmlCpuGraphBackend::Gpu,
                 capabilities,
                 provider,
+                false,
             );
             assert_eq!(
                 plan_decode_output(
@@ -18061,6 +18066,7 @@ mod tests {
                     backend,
                     capabilities,
                     provider,
+                    false,
                 );
                 let (exported, revision) = super::provider_decode_reuse_policy(provider);
                 assert_eq!(
@@ -24550,15 +24556,23 @@ mod tests {
                 "head_dim={head_dim} should not be Metal-supported"
             );
         }
-        // Cpu/Gpu never enforce the whitelist -- only Metal's kernel dispatch
-        // is fixed to this set of head sizes.
-        for head_dim in [1, 36, 52, 64, 577] {
+        // Cpu/Gpu never enforce the Metal whitelist, but stock ggml's
+        // plane-stride assert limits flash attention to head dimensions
+        // divisible by four; graph builders fall back to naive attention
+        // for any other size.
+        for head_dim in [4, 36, 52, 64, 128] {
             assert!(flash_attn_ext_head_dim_supported_on_backend(
                 GgmlCpuGraphBackend::Cpu,
                 head_dim
             ));
             assert!(flash_attn_ext_head_dim_supported_on_backend(
                 GgmlCpuGraphBackend::Gpu,
+                head_dim
+            ));
+        }
+        for head_dim in [1, 2, 577] {
+            assert!(!flash_attn_ext_head_dim_supported_on_backend(
+                GgmlCpuGraphBackend::Cpu,
                 head_dim
             ));
         }

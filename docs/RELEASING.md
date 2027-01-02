@@ -1,0 +1,451 @@
+# Releasing
+
+OpenASR uses a single workspace version. A version bump and annotated
+`vX.Y.Z` tag pin the commit; they do **not** publish. Publishing is a
+maintainer-triggered `workflow_dispatch` of `.github/workflows/release-core.yml`,
+the same posture as the desktop product's `release-desktop.yml`.
+
+Feature, fix, and other content changes go through pull requests as usual.
+The release bump may be pushed directly to `main` as a single
+`chore(release)` commit plus its annotated tag; ordinary CI still runs, but
+the release workflows do not. Routine CI is PR-only to avoid rebuilding every
+merge; its narrow `main` push gate runs only for this direct `chore(release)`
+commit.
+
+## Versioning
+
+The version lives in exactly one place: `[workspace.package] version` in the
+root `Cargo.toml`. Every member crate inherits it via `version.workspace =
+true`, and the `openasr-core` / `openasr-server` / `openasr-system-audio`
+entries under `[workspace.dependencies]` are plain path dependencies with no
+version pin to keep in sync.
+
+Two lockfiles pin the workspace crates and must be regenerated alongside the
+bump, or CI's `--locked` builds fail:
+
+- the root `Cargo.lock`
+- `tooling/system-audio-check/Cargo.lock` (standalone CI-gate workspace,
+  depends on `openasr-system-audio` by path)
+
+## Catalog compatibility
+
+Verify every source against its identity and strict signature envelope. Reject
+malformed JSON, unsupported catalog majors and missing required fields. Verify,
+parse, filter and validate before replacing a good cache. Production network
+and cache entries must be public; keep staged previews out of the shared cache.
+On failure, including invalid signed content, try the verified cache. Only the
+default source may then fall back to the signed embedded snapshot. Network
+and cache must meet `$OPENASR_HOME/catalog.epoch`.
+Only verified embedded and explicit local/bundled boot catalogs may fall below
+that floor: warn, report degradation and never lower the floor. Check
+`catalog.degraded.json`, `openasr doctor` and `GET /health` (`catalog_degraded`).
+
+Ignore additive business fields and preserve unknown language codes. Hide only
+entries with unknown model kind, license class, capability role, backend vendor,
+file role or activation state, or unsupported host ABI schemas. Do not print compatibility filtering details on stderr. Unknown
+speaker/timestamp sources require external processing, not native support.
+Filtering follows deserialization: mixed signed catalogs for v0.2.4–v0.2.10
+must retain `ggml_revision` and `ggml_headers_sha256` on schema 4 entries.
+Preserve [historical lookups](../tooling/release-manifest/README.md#historical-backend-lookups),
+including IDs, payloads and availability requirements.
+
+## Windows GPU plugins
+
+Windows x64 ships a neutral BACKEND_DL host with CPU rescue, not static GPU
+sidecars. Windows ARM64 remains CPU-only. Rebuild schema 3 modules for host ABI
+`schema_version = 4`. Match the host fingerprint and `ggml_host_surface_sha256`;
+revision and header digest are provenance only. For Git-free builds supply the
+original 40-digit lowercase commit via `OPENASR_GGML_REVISION_OVERRIDE`.
+Use a fresh `git -c core.autocrlf=false clone --recurse-submodules <url>` for
+both builds. The surface hashes raw bytes, including shared `ggml-cpu-impl.h`,
+GPU sources and build rules. Changing Git settings does not restore LF after
+checkout. Never repin `SCREENED_SURFACE` to work around CRLF differences.
+
+With MSVC v143, Ninja and Python 3.11+, set `CUDA_PATH` for CUDA 12.8.1 or
+`HIP_PATH` for HIP SDK 26.Q1, put the SDK's `bin` on `PATH`, then run
+`python tooling/release-manifest/windows_shared_plugin.py cuda --build C:\oa\cuda`
+(or `hip` with a fresh short output path). Recheck target selection after ggml
+updates. Shared binaries do not confer qualification across targets. Verify the
+signed catalog, rehash every plugin and vendor file, and probe the exported API
+on the exact provider, device and supported driver. Ordinary product use,
+including Auto, requires activation; local import alone is not activation.
+Isolated qualification and verified local trials have separate gates.
+
+## Cutting a release
+
+1. On `main`, run:
+
+   ```bash
+   scripts/bump-version.sh X.Y.Z --notes "Release highlights go here."
+   ```
+
+   `--notes` is **required** (the script fails closed without it, or with a
+   blank/whitespace-only value): it becomes the message of an *annotated*
+   `vX.Y.Z` git tag, which `release-core.yml` reads verbatim as the
+   release's **Highlights** section. Write it like the top of a changelog
+   entry -- one or a few lines of plain markdown, no need to restate the
+   version number.
+
+   The script bumps the version, regenerates both lockfiles, self-checks the
+   result with `cargo metadata --locked`, commits `chore(release): vX.Y.Z`,
+   and creates the annotated `vX.Y.Z` tag on that commit. It is idempotent:
+   rerunning with the same version and no pending file changes skips the
+   commit, and if the tag already exists locally it is left alone (delete it
+   first with `git tag -d vX.Y.Z` to redo the notes).
+
+2. Push the commit **and** the tag together (this is only the pin; it must
+   not start a release):
+
+   ```bash
+   git push --follow-tags
+   ```
+
+   Pushing just the commit without the tag (plain `git push`) leaves nothing
+   for `release-core.yml` to check out. The dispatch fails closed until the
+   annotated tag exists on origin.
+
+3. Confirm `main` is green at that bump commit, then dispatch `Release core`
+   (`release-core.yml`) from **protected `main`**. The `version` input must
+   equal `Cargo.toml` -- it confirms the committed pin and cannot override
+   it. For a new draft the annotated tag must peel to this same commit.
+   Agents do not dispatch this workflow.
+
+   ```bash
+   gh workflow run release-core.yml --ref main -f version=X.Y.Z -f stage=draft
+   ```
+
+   - If no GitHub Release exists yet, the workflow creates the **draft**, then
+     calls `release-binaries.yml` with `formal_release: true` (Linux
+     x86_64/arm64, macOS x86_64/arm64, Windows, plus Vulkan/CUDA/HIP
+     variants). The Windows GPU backend packs and every plugin/vendor byte
+     they declare are public as GitHub release assets from that point: the
+     `dl.openasr.org` origin is retired and stays only the signed identity
+     in the catalog. There is no bootstrap macOS/Linux rebuild and no
+     `push: tags` matrix racing the orchestrator. Completeness fails the run
+     if a required archive is missing.
+   - If the matching release is still a draft, a second dispatch runs the
+     pre-publication family gate, deploys the committed PublishedInert
+     catalog, and waits for `core-release` Environment approval to publish
+     the draft (see below).
+   - A published (non-draft) release is a no-op.
+
+### Release notes structure
+
+Every release body has three sections:
+
+- **Highlights** -- the `--notes` text from the annotated tag, verbatim.
+- **What's Changed** -- GitHub's auto-generated PR list between this tag and
+  the previous one, plus a "Full Changelog" compare link.
+- **Install & Verify** -- one bullet per shipped platform archive (label +
+  direct download link) plus a `sha256sum -c` snippet, generated from the
+  release's actual asset list. Never hand-written, so it can't drift the way
+  a fixed "macOS arm64 and Linux x86_64" sentence would once more platforms
+  ship.
+
+No pre-release channels: the core releases plain `X.Y.Z` versions only.
+
+## Manual runs
+
+`Release core` is `workflow_dispatch` only. The first dispatch (no GitHub
+Release yet) creates the draft and builds the attested release matrix; the
+backend payload bytes are live as GitHub release assets from that point.
+After the generated
+PublishedInert catalog has been reviewed, signed, committed, and pushed,
+dispatch it again with the same `version` to run the pre-publication family
+gate, catalog deployment, and `publish-release` (same Environment approval)
+for that draft. Failed build or aggregation jobs are recovered only with
+GitHub's **Re-run failed jobs** on the original release run, which preserves
+its exact tag/source/artifact lineage.
+
+`workflow_dispatch` on `Release binaries` (`.github/workflows/release-binaries.yml`)
+is diagnostic-only: `only_target` is mandatory and the run may publish only an
+Actions artifact for that one matrix row. It cannot aggregate or attest a
+release subject set and cannot upload, replace, or delete either draft or
+public GitHub Release assets. Full release assembly is available only through
+the `formal_release` capability declared on `workflow_call` and supplied by
+`Release core`.
+
+### Releasing without Windows legs (`skip_windows`)
+
+`Release core` accepts an optional `skip_windows` boolean (default `false`).
+Set it while Windows signing is unavailable: the matrix selection drops every
+`pc-windows-msvc` leg (neutral host, GPU plugins, ARM64) and every downstream
+gate derives its expectation from the release's own artifacts -- a release
+carries all 21 Windows backend packs or none, and anything in between fails
+closed. A skip-windows release ships no Windows artifacts, no update hints,
+and a backend catalog candidate that carries the previous backends forward
+unchanged; the install notes render from real assets, so Windows simply does
+not appear. Dispatching without the flag restores the full matrix with no
+code changes, so this is the only supported way to ship a windows-less
+release -- do not delete matrix rows or relax the signing gate instead.
+
+### Releasing without Apple legs (`skip_apple`)
+
+`Release core` accepts an optional `skip_apple` boolean (default `false`).
+Set it while macOS runner capacity is unavailable: the matrix selection drops
+both `apple-darwin` CLI legs (macOS Intel and arm64), the `xcframework` SDK
+job is skipped, and the pre-publication family regression drops its macOS
+lane. Downstream gates derive their expectation from the release's own
+artifacts -- the xcframework is required exactly when the matrix has Apple
+legs -- so a release carries either every Apple subject or none, and anything
+in between fails closed. A skip-apple release ships no macOS/iOS artifacts;
+the install notes render from real assets, so Apple platforms simply do not
+appear. Dispatching without the flag restores the full matrix with no code
+changes, so this is the only supported way to ship an Apple-free release --
+do not delete matrix rows instead. Pass the same `skip_apple` value on later
+`sync-cdn`/`publish` dispatches of the same draft, since the family gate uses
+it to drop the macOS lane.
+
+The core GitHub Release is created as a **draft**. This is load-bearing for the
+Windows plugin topology: provider payload hashes exist only after the release
+matrix has built them, while the neutral host resolves those hashes from the
+production-signed catalog. Core 0.1.34 and later publish no legacy whole-engine
+Windows sidecars and no per-release `backends-manifest.json`.
+
+Artifact publication and runtime capability activation are separate. A signed
+provider pack may be public as `PublishedInert`, but ordinary Auto and explicit
+selection reject it. Real-hardware evidence can therefore test the exact public
+bytes without exposing an unqualified provider to users.
+
+### Publish backend assets and their signed catalog
+
+Review and test the draft before staging the bytes. Keep both signing steps
+on the maintainer's machine. GitHub Environment approval is required again
+for publication.
+
+1. Dispatch `Release core` with `stage=draft`. It creates the draft and lets its single
+   formal `release-binaries.yml` call build and checksum the complete release
+   matrix, sign the applicable Windows binaries, and attest the full subject
+   set. Do not use the diagnostic one-target dispatch to assemble or mutate a
+   release.
+2. After testing the draft, dispatch `stage=sync-cdn` and approve the
+   `sync-backend-cdn` job in the Actions UI. It runs under the
+   `core-release` GitHub Environment (required reviewers) and executes
+   `scripts/sync-windows-backend-cdn.sh vX.Y.Z --allow-ci`. The job verifies
+   and copies each unique file declared by the 1 Vulkan, 6 CUDA, and 14 HIP
+   release entries. The [shared Windows builds](#windows-gpu-plugins)
+   produce one signed DLL per provider. Qualification stays target-specific.
+   Both local and CI staging take the draft mutation lock. The job verifies
+   the release workflow, hosted runner, tag commit and Sigstore subjects
+   before checking the six objects against every referring entry. It
+   checks all existing B2 keys before the first upload to
+   `https://dl.openasr.org/core/vX.Y.Z/`. Uploads are idempotent
+   and never overwrite a different object at the same key. GitHub is the
+   provenance mirror, not a runtime download fallback.
+3. On a clean checkout of the exact `vX.Y.Z` tag commit, supply the production
+   catalog seed locally using your usual secure method. Run both steps together.
+   The first verifies the source and signs the qualification manifests. The
+   second runs only after the draft signatures have been read back and verified.
+
+   ```bash
+   tag=vX.Y.Z
+   scripts/sign-and-verify-qualification-manifests.sh "$tag" &&
+     scripts/prepare-windows-backend-catalog-release.sh "$tag"
+   ```
+
+   Each script isolates the seed from Cargo and network tools. The catalog
+   signer uses the same executable for both the public and full catalogs.
+   Starting with 0.2.2, GitHub carries a single
+   `openasr-X.Y.Z-windows-qualification-index.json` and its detached
+   `.signature.json` index. The signer uploads only the latter, downloads
+   both, and verifies every original signed pair. From 0.2.3, the attested
+   `catalog.backends.candidate.json` also carries the 21 backend descriptions.
+   Use `gh_release.py download-packs` to materialize them locally. Keep the
+   separate descriptions on 0.2.2 because its tagged workflow reads them
+   directly. The finalizer refuses to publish
+   without the full signature set. If an aborted run leaves
+   `openasr-X.Y.Z-qualification-mutation.lock` on the draft and no other
+   signer is running, delete that asset before retrying.
+3. Run `scripts/prepare-windows-backend-catalog-release.sh vX.Y.Z` locally
+   with the same seed. It downloads the plugin and vendor payloads from the
+   draft release, verifies all 21 exact entries and their live release
+   mirrors, merges the exact release entries, bumps the epoch, and signs
+   the full/public catalogs. Through 0.2.2 the initial state is
+   `published-inert`; from 0.2.3 it is `local-trial`, which authorizes only
+   explicit local self-testing. Both states require independent evidence
+   for official activation. It consumes no hardware or
+   token-correctness receipt. Review, commit, and push the five catalog/epoch
+   files.
+4. Dispatch `Release core` again. Stage 2 re-verifies the draft's complete
+   attested subject set (the same completeness gate as the original matrix, so
+   a later CI-only fix can still see the draft), then runs the reusable
+   pre-publication family contract against the immutable draft CLI and the
+   real-pack CPU family gate.
+6. Approve `authorize-publication` in the `core-release` Environment for both
+   catalog deployment and GitHub publication. The job rechecks the draft,
+   tag commit and current main before calling the sole deployment
+   entrypoint, `.github/workflows/deploy-catalog.yml`, with
+   `activation_transition: ${{ needs.resolve.outputs.catalog_transition }}`
+   (`initial-publication` from 0.2.3, `published-inert` for earlier releases).
+   The deploy job checks the signed catalog, release-mirror payloads, and
+   released-binary compatibility before writing it. It compares the candidate
+   with both currently served signed catalog pairs to preserve historical
+   backend lookup and revocation. Changing a released pack or adding a target
+   on a shipped ABI requires a new ABI. `finalize-notes` then rewrites Install
+   & Verify from the real asset list.
+5. Approve the `publish-release` job in the Actions UI (same `core-release`
+   Environment). It runs `scripts/finalize-core-release.sh` with
+   `OPENASR_DEPLOY_CATALOG_RUN_ID` set to this orchestrator run. The
+   reusable deploy workflow shares that run id, so the finalizer looks up
+   the initial catalog deployment job on this run, binds the
+   exact tag, source commit, catalog SHA, signature SHA, release subjects,
+   and live catalog bytes (retrying the no-credential catalog plane for up
+   to 10 minutes), then removes the GitHub draft flag.
+
+Any failure leaves the GitHub release as a draft.
+
+### GitHub Environment `core-release`
+
+Create this Environment on `chameleon-ai/openasr` before the first
+Actions-driven publish. Required reviewers must be enabled so the undraft
+step is not available until a human approves the `publish-release` job in
+the Actions UI.
+
+No Environment secrets are required: the B2 write credentials of the retired
+`dl.openasr.org` origin are no longer consumed by any workflow, and those
+Environment secrets (and the B2 application key behind them) can be deleted
+on the repository.
+
+After publishing, no secondary artifact is published anymore: the Docker Hub
+and Homebrew channels are retired. The post-publication distribution gate
+(`verify-release-distribution.yml`) re-verifies the canonical distribution
+state instead of publishing it. A token-created release does not trigger a
+`release: published` workflow run, so the gate runs automatically only for
+maintainer-created releases; it can also be dispatched manually against any
+published tag (see "Post-publication distribution gate" below).
+
+### Qualify and activate one exact backend after publication
+
+1. Dispatch `.github/workflows/qualify-windows-backend.yml` on the exact release
+   tag (`--ref vX.Y.Z`) for one `(provider, device_target, backend_id, model_id,
+   quant)` cell. The workflow accepts only an already-public stable release and
+   re-hashes every executed release subject against `SHA256SUMS` and build
+   provenance.
+2. The qualification workflow emits separately attested placement/resource
+   evidence (`backend-hardware-evidence-*.json` plus its raw audit) and
+   token/transcript evidence (the projected matrix, receipts, and traces). It
+   proves the exact provider, target, backend id, artifact tree, pack, fixture,
+   driver, FullDevice placement, cold/reuse behavior, and fresh-process nonces.
+   It never edits a release or catalog and never grants runtime authority.
+3. Once the run ids cover every required matrix cell for that exact backend,
+   run `scripts/activate-windows-backend-catalog-release.sh vX.Y.Z BACKEND_ID
+   RUN_ID...` locally with the production signing seed. The script independently
+   authenticates and replays `PublishedInert -> Qualified -> Activated`, verifies
+   the intermediate Qualified projection, and signs one new reviewed catalog
+   epoch. A separate public Qualified epoch is not required.
+4. Review, commit, and push the catalog/epoch files, then dispatch
+   `.github/workflows/activate-backend-catalog.yml` with those run ids and the
+   exact authorization text `activate:<backend_id>`. The reusable deploy workflow
+   replays both gates before deployment; qualification success alone cannot
+   activate anything.
+5. To fail safe, prepare a one-way exact-backend revocation with
+   `scripts/revoke-windows-backend-catalog-release.sh`, then dispatch
+   `.github/workflows/revoke-backend-catalog.yml` with
+   `revoke:<backend_id>`. Revocation preserves old bindings for audit and cannot
+   activate another backend as a side effect.
+
+Hardware qualification is exact-target and exact-backend scoped: an `sm_89`
+receipt cannot approve `sm_75`, a HIP/Vulkan/CPU result cannot approve CUDA, and
+placement evidence cannot replace token correctness. A failed post-publication
+qualification leaves the release public but the provider inert and unselectable.
+See `tooling/release-manifest/README.md` for the two gate authorities and local
+validation commands.
+
+## Reusing a signed Windows backend set
+
+Core and Windows accelerator releases have separate identities. For a new
+Windows pack set, omit the target from `tooling/release-manifest/backend_reuse.json`.
+For reuse, pin the target to a previous stable release that owns the original
+assets and its peeled commit. Never point to another reference. Review this
+decision before tagging. A pending review blocks a changed recipe before draft
+creation. A failed check must not silently start a replacement build.
+
+The normal Windows compile job compares the pre-release neutral host ABI with
+the signed source pack set. This does not test a physical GPU. For unchanged
+plugin inputs the original recipe comparison is sufficient to select reuse.
+For changed inputs, review the diff and collect compatibility evidence before
+authorizing a reference. For a later delivery-only edit to the same version,
+pin the original `review_commit` and preserve the device receipts. The
+verifier checks ancestry, the exact file list and the original digest.
+See [the release tooling guide](../tooling/release-manifest/README.md).
+Do not use this path to deliver changed accelerator code or a security fix in
+a plugin. A conflicting same-ABI replacement requires a separate migration.
+
+For a CLI or Skill update, compare two annotated tags before spending GPU
+build time. Both tags must be available locally and in the canonical
+repository. Use Python 3.11 or newer, authenticated GitHub CLI, a clean
+checkout with the current production-signed public catalog, and the exact
+target neutral host archive. Run from the Core root.
+
+```sh
+scripts/prepare-windows-backend-catalog-release.sh --backend-reference v0.2.4 \
+  --reuse-from v0.2.3 --staged-host /path/openasr-0.2.4-windows-x86_64-neutral.zip \
+  --reference /path/backend-reference.json
+scripts/verify-release-completeness.sh --backend-reference v0.2.4 \
+  --reuse-from v0.2.3 --reference /path/backend-reference.json
+```
+
+Only builds with the v2 rescue contract qualify. A previous v1 candidate
+with the same version fails the contract check. Before restaging, verify
+that the CDN serves the new digests for every reused URL. Catalog epoch
+2026081515 is reserved for a retired signed candidate.
+
+Preparation writes a new local plan. Add `--dry-run` to check without
+writing. Both modes read GitHub and the CDN. Neither uses a signing seed.
+The plan preserves the source names, versions and SHA-256 digests. Never
+rename an old DLL, copy entries into a new ABI slot or relax a revocation.
+The source host, candidate, pack records and payloads must be covered by
+the original build statement. Both public replicas must match the signed
+snapshot. The input comparison covers the tracked build recipe, including
+toolchain pins and the ggml revision. It ignores CLI sources, Skill files,
+signed catalog snapshots and local package version bumps. It does not
+measure the actual compiler installation on a runner.
+
+A staged neutral host supplies an early ABI check only. Verification fetches
+the target host and its own release attestation independently, rechecks the
+live catalog and compares the complete reference including both host hashes.
+An unverified plan grants no permission to install, load or publish. The
+reference check covers GPU assets only. Keep the full release, qualification,
+signing and deployment gates. The hosted workflow selects the full matrix by default. Reuse removes only
+the three Windows plugin builds and publishes `windows-backend-reference.json`
+under the new host build attestation. Keep the original URLs, filenames, pack
+versions, qualification manifests and signatures. Do not sign new manifests,
+sync GPU bytes or bump the catalog epoch for a reference. The catalog job still
+checks the current signed pair and records the release binding without pushing
+a new deployment. A missing target attestation blocks final verification.
+
+Before publication, stop on failure and retain the last stable release. Fix the
+review or build in a new candidate according to the release policy. After
+publication, preserve both tags and handle revocations through the signed
+catalog process. Do not replace assets in either stable release.
+
+## Legacy backends manifests
+
+`backends-manifest.json`, its signature, and the whole-engine Windows GPU
+sidecars are historical compatibility tooling for core 0.1.33 and earlier.
+Do not generate, sign, or attach them for core 0.1.34 or later.
+Current releases distribute one neutral Windows host plus target-scoped
+CUDA, HIP and Vulkan backend packs. The production-signed model/backend catalog is their
+only activation trust plane.
+
+## Post-publication distribution gate
+
+The Docker Hub and Homebrew secondary channels are retired: no user-facing
+artifact is published outside the GitHub Release. What remains after
+publication is verification of the canonical distribution state.
+
+`verify-release-distribution.yml` re-verifies the live signed catalog plane
+and the backend release mirrors against the just-published release. It checks
+out its helper scripts from the repository default branch, not the release
+tag, so a later CI-only fix still applies when re-checking an already-public
+tag; the release bytes themselves come from the published tag via
+`download-packs`, `SHA256SUMS`, and the live catalog. It runs on
+`release: published` (maintainer-created releases only -- a token-created
+release does not trigger it) and can be dispatched manually against any
+published tag:
+```bash
+gh workflow run verify-release-distribution.yml -f tag=vX.Y.Z
+```
+
+Local source-build Dockerfiles (`docker/Dockerfile`, `docker/Dockerfile.cuda`) remain for
+development and `docker-smoke.yml`; they are not the release path.

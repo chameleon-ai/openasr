@@ -183,26 +183,6 @@ pub(crate) fn prevalidate_gguf_buffer(
     Ok(())
 }
 
-/// Structural-byte estimate for one GGUF context holding `n_kv` key/value
-/// pairs and `n_tensors` tensor descriptors. Used for resource planning
-/// before the C parser runs. Stock ggml has no query for this, so the
-/// estimate mirrors the layout of `struct gguf_context` on LP64: a vector of
-/// key/values plus a vector of tensor infos, plus per-entry heap payload.
-/// Values are upper bounds on the CPU-side structures only (never the
-/// tensor payload, which is mmap-backed by the caller).
-pub(crate) fn structural_bytes(n_kv: u64, n_tensors: u64) -> Option<u64> {
-    const CONTEXT_PREFIX: u64 = 128;
-    const PER_KV_STRUCT: u64 = 192; // std::string key + vectors + type tags
-    const PER_TENSOR_INFO: u64 = 384; // ggml_tensor + offset
-    n_kv.checked_mul(PER_KV_STRUCT)?
-        .checked_add(n_tensors.checked_mul(PER_TENSOR_INFO)?)?
-        .checked_add(CONTEXT_PREFIX)
-}
-
-/// Estimated ratio of heap bytes to wire bytes while parsing a GGUF header.
-/// Retained for the adapter resource planner; see [`structural_bytes`].
-pub(crate) const PAYLOAD_WIRE_MULTIPLIER: u64 = 8;
-
 #[cfg(test)]
 mod tests {
     use super::*;

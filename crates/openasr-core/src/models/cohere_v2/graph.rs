@@ -432,7 +432,6 @@ fn encode_impl(
         }
     }
     x = op.linear(op.norm(x, "enc.final_norm")?, "dec.bridge", false)?;
-    drop(op);
     g.set_output(x)?;
     let mut outputs = vec![(x, 1024 * t)];
     let has_ctc_tap = ctc_tap.is_some();

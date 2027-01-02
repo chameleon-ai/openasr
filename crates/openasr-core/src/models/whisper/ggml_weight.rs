@@ -1,7 +1,10 @@
 //! Host tensor materialization shared by Whisper encoder and decoder bundles.
 
 use super::ggml_tensor_binding::{WhisperGgufTensorBinding, WhisperGgufTensorSlot};
-use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
+use crate::ggml_runtime::{
+    GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GgmlCpuGraphError,
+    GgmlStaticTensor, GgmlStaticTensorArena, HostF16Bits, HostTensorBytes,
+};
 use crate::{GgufTensorDataReadError, GgufTensorDataReader};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +90,34 @@ impl<T: Clone> NormPlan<T> {
             weight: weight.clone(),
             bias: bias.clone(),
         })
+    }
+}
+
+// Both owners defer uploads until the arena is allocated. Keep the original
+// Vec (encoder) or shared slice (decoder) for F32, and pin mapped host views
+// without copying or decoding their payloads.
+pub(super) enum PersistentTensorUpload<F> {
+    F16(GgmlStaticTensor, HostF16Bits, &'static str),
+    F32(GgmlStaticTensor, F, &'static str),
+    Bytes(GgmlStaticTensor, HostTensorBytes, &'static str),
+}
+
+impl<F: AsRef<[f32]>> PersistentTensorUpload<F> {
+    pub(super) fn upload(
+        self,
+        arena: &mut GgmlStaticTensorArena,
+    ) -> Result<(), (&'static str, GgmlCpuGraphError)> {
+        match self {
+            Self::F16(tensor, values, name) => arena
+                .set_f16_bits_slice(tensor, &values, name)
+                .map_err(|err| ("ggml_backend_tensor_set(persistent_f16)", err)),
+            Self::F32(tensor, values, name) => arena
+                .set_f32_slice(tensor, values.as_ref(), name)
+                .map_err(|err| ("ggml_backend_tensor_set(persistent_f32)", err)),
+            Self::Bytes(tensor, values, name) => arena
+                .set_bytes_slice(tensor, &values, name)
+                .map_err(|err| ("ggml_backend_tensor_set(persistent_bytes)", err)),
+        }
     }
 }
 

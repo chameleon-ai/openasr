@@ -548,6 +548,7 @@ fn log_attribution(
 /// adopts the label of the segment it overlaps most; a turn no segment covers
 /// adopts the nearest segment's label. Unlabeled segments and an empty
 /// segment list leave the turn untouched.
+#[cfg(test)]
 pub(crate) fn reconcile_turn_labels_with_segments(
     turns: &mut [crate::api::backend::DiarizationTurn],
     segments: &[Segment],
@@ -597,6 +598,7 @@ pub(crate) fn reconcile_turn_labels_with_segments(
 /// speaker it overlaps most; a span no turn covers adopts the nearest turn's
 /// label. The in-decoder tag stream already carved the text into turns, so
 /// this only unifies the namespace -- it never re-splits text.
+#[cfg(test)]
 pub(crate) fn reconcile_transcript_with_timeline(
     transcription: &mut crate::Transcription,
     timeline: &[crate::api::backend::DiarizationTurn],
@@ -628,6 +630,7 @@ pub(crate) fn reconcile_transcript_with_timeline(
 /// assignment. Words keep the recording-local label; only segments carry the
 /// matched person. Text is never re-carved, so this cannot fail on a word/text
 /// mismatch the way `assign_speakers` can.
+#[cfg(test)]
 pub(crate) fn apply_timeline_identities(
     transcription: &mut crate::Transcription,
     timeline: &[crate::api::backend::DiarizationTurn],
@@ -665,6 +668,7 @@ pub(crate) fn apply_timeline_identities(
     transcription.diarization = timeline.to_vec();
 }
 
+#[cfg(test)]
 fn speaker_id_from_label(label: &str) -> Option<SpeakerId> {
     label
         .strip_prefix("SPEAKER_")
@@ -674,6 +678,7 @@ fn speaker_id_from_label(label: &str) -> Option<SpeakerId> {
 
 /// The timeline label a span overlaps most, or the nearest one when it
 /// overlaps none.
+#[cfg(test)]
 fn best_timeline_label(
     start: f32,
     end: f32,

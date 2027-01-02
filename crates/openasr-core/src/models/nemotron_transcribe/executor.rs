@@ -2216,36 +2216,9 @@ impl NemotronTranscribeGgmlExecutor {
                         decode_work_progress.as_ref(),
                         unstable_decode_text.as_ref(),
                     );
-                    match decoded {
-                        Ok(result) => Ok(result),
-                        Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-                            generated_tokens,
-                            generated_probabilities,
-                            ..
-                        }) => {
-                            // Reaching the budget is a degraded decode, not a
-                            // failed request: keep the generated prefix and
-                            // report the shortfall as a budget truncation (the
-                            // same salvage the other seq2seq families use).
-                            let text = decode_text_token_ids(&generated_tokens).map_err(|error| {
-                                NemotronTranscribeGgmlExecutorError::DecodeFailed {
-                                    reason: error.to_string(),
-                                }
-                            })?;
-                            Ok(crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeResult {
-                                generated_tokens,
-                                generated_probabilities,
-                                text,
-                                stop_reason:
-                                    crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
-                                guard_trip_ngram_len: None,
-                            })
-                        }
-                        Err(error) => Err(NemotronTranscribeGgmlExecutorError::DecodeFailed {
-                            reason: error.to_string(),
-                        }),
-                    }
-                };
+                    decoded.map_err(|error| NemotronTranscribeGgmlExecutorError::DecodeFailed {
+                        reason: error.to_string(),
+                    })                };
                 let mut result = decode_pass(
                     &mut prepared.decoder,
                     &prepared.embed_table,
@@ -3366,13 +3339,6 @@ impl GgmlAsrViewExecutor for NemotronTranscribeGgmlExecutor {
 
     fn executor_id(&self) -> &'static str {
         NEMOTRON_TRANSCRIBE_EXECUTOR_ID
-    }
-
-    fn supports_phrase_bias(&self) -> bool {
-        // No phrase-bias plumbing for this family (Unsupported in the
-        // descriptor); a hotword set must be silently ignored rather than
-        // falsely acknowledged.
-        false
     }
 
     fn decoder_state_contract(

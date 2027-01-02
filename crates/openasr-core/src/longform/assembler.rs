@@ -444,6 +444,7 @@ impl TranscriptAssembler {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_max_word_span_original_seconds(mut self, max_span: Option<f32>) -> Self {
         self.max_word_span_original_seconds = max_span;
         self

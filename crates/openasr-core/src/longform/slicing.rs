@@ -2886,6 +2886,10 @@ fn first_low_energy_split(
     None
 }
 
+pub(super) fn silence_threshold_linear(options: &LongFormOptions) -> f32 {
+    10.0_f32.powf(options.energy_silence_threshold_db / 20.0)
+}
+
 pub(super) fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
