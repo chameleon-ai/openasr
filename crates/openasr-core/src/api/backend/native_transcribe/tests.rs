@@ -3290,18 +3290,41 @@ fn whisper_semantic_window_caps_padded_executor_inputs_at_thirty_seconds() {
         crate::WHISPER_GGML_ARCHITECTURE_ID,
         GgmlCpuGraphBackend::Cpu,
     );
-    assert_eq!(resolution.options.chunk_seconds, 30.0);
+    // Whisper's *target* window is the 27s quality window (the whole
+    // point: a full 30s window is where whisper's greedy decode bails
+    // soft speech to no-speech); the 30s invocation ceiling stays as the
+    // max, so a silence-aware cut may grow into (27, 30] to reach a pause.
+    // The mode pin overrides the requested `Fixed`: the family's quality
+    // window comes with the energy planner family's pause-aware cuts.
+    assert_eq!(resolution.options.mode, LongFormMode::EnergyAuto);
+    assert_eq!(resolution.options.chunk_seconds, 27.0);
     assert_eq!(resolution.options.max_chunk_seconds, 30.0);
+    // Whisper's cross-attention-DTW word times are buffer-absolute while the
+    // assembler rebases from `content_start_sample`, so the padding rule
+    // must zero it.
+    assert_eq!(resolution.options.padding_seconds, 0.0);
     assert!(
         resolution
             .provenance
             .iter()
             .any(|entry| entry.contains("invocation-span-cap=30"))
     );
+    assert!(
+        resolution
+            .provenance
+            .iter()
+            .any(|entry| entry.contains("whisper-xattn-dtw-no-padding"))
+    );
+    assert!(
+        resolution
+            .provenance
+            .iter()
+            .any(|entry| entry.contains("whisper-window=27"))
+    );
 
     let samples = vec![0.05_f32; 61 * 16_000];
-    let plan = plan_longform_slices(&samples, 16_000, &resolution.options, None)
-        .expect("fixed Whisper slices");
+    let plan =
+        plan_longform_slices(&samples, 16_000, &resolution.options, None).expect("Whisper slices");
     assert!(plan.slices.len() >= 3);
     assert!(
         plan.slices

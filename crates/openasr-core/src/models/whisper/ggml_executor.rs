@@ -121,6 +121,9 @@ use super::mel::{
 use super::runtime_contract::{WhisperGgmlExecutionMetadata, validate_whisper_execution_metadata};
 use super::{
     WHISPER_LONGFORM_PROMPT_TOKEN_TAIL_LIMIT,
+    dtw_word_timestamps::{
+        whisper_cross_attention_word_timestamps, whisper_dtw_word_audio_rms_frames,
+    },
     greedy_decode::{greedy_decode_message, run_whisper_greedy_decode_loop},
     prompt::{
         WhisperPromptError,
@@ -137,10 +140,7 @@ use crate::models::decode_token_history::{
 use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
 };
-use crate::models::seq2seq_word_timestamps::{
-    MIDPOINT_BOUNDARY_FRACTION, NO_ONSET_LEAD, Seq2SeqTokenTime,
-    seq2seq_word_timestamps_from_generated_tokens, seq2seq_word_timestamps_from_token_times,
-};
+use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 
 const WHISPER_STREAMING_EXECUTOR_ID: &str = "whisper-ggml-snapshot-streaming-executor-v1";
 /// Largest vocab of an English-only (`.en`) Whisper checkpoint. The canonical
@@ -680,6 +680,7 @@ struct WhisperDecodeRequest {
     control: Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<crate::api::backend::UnstableDecodeTextObserver>,
+    word_audio_rms_frames: Option<Vec<f32>>,
 }
 
 impl WhisperDecodeRequest {
@@ -747,6 +748,7 @@ impl WhisperDecodeRequest {
                 self.decode_work_progress.as_ref(),
                 self.unstable_decode_text.as_ref(),
                 self.reuse_mode,
+                self.word_audio_rms_frames.as_deref(),
             )
         })();
         if result.is_err() {
@@ -3248,6 +3250,8 @@ impl WhisperGgmlExecutor {
         let context = Arc::clone(&request.execution_context);
         let options = request.request_options.clone();
         let duration = audio_duration_seconds(&request.prepared_audio);
+        let word_audio_rms_frames =
+            whisper_dtw_word_audio_rms_frames(&request.prepared_audio, &options);
         let (encoder_proof, decoder_proof) = (proof.clone(), proof.clone());
         let output = self
             .0
@@ -3295,6 +3299,7 @@ impl WhisperGgmlExecutor {
                         control: Arc::clone(&context.control),
                         decode_work_progress: context.decode_work_progress_observer().cloned(),
                         unstable_decode_text: context.unstable_decode_text_observer().cloned(),
+                        word_audio_rms_frames,
                     }
                     .run(decoder, prepared, encoded)
                 },
@@ -4225,7 +4230,7 @@ fn audio_duration_seconds(prepared_audio: &GgmlAsrPreparedAudioView) -> f32 {
 
 /// How a whisper decode derives word timestamps for a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WhisperWordTimestampMode {
+pub(super) enum WhisperWordTimestampMode {
     /// No word timestamps requested.
     Off,
     /// User-requested word timestamps: collect per-token cross-attention
@@ -4239,7 +4244,7 @@ enum WhisperWordTimestampMode {
     PostHocAnchors,
 }
 
-fn whisper_word_timestamp_mode(
+pub(super) fn whisper_word_timestamp_mode(
     request_options: &GgmlAsrExecutionOptions,
 ) -> WhisperWordTimestampMode {
     if !request_options.word_timestamps {
@@ -4261,81 +4266,6 @@ fn whisper_decoder_cross_attention_flags(
     let collect_cross_attention =
         whisper_word_timestamp_mode(request_options) == WhisperWordTimestampMode::CrossAttention;
     (!collect_cross_attention, collect_cross_attention)
-}
-
-fn whisper_cross_attention_word_timestamps(
-    tokenizer: &WhisperTokenizer,
-    token_alignments: &[WhisperGeneratedTokenAlignment],
-    generated_probabilities: &[f32],
-    audio_duration_seconds: f32,
-) -> Result<Vec<crate::WordTimestamp>, WhisperGgmlExecutorError> {
-    if token_alignments.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Alignments are recorded one per generated token; a step that yielded no
-    // cross-attention probs breaks that parity, in which case confidence is
-    // withheld rather than misattributed by position.
-    let probabilities_aligned = generated_probabilities.len() == token_alignments.len();
-    let duration = audio_duration_seconds.max(0.0);
-    let token_times = token_alignments
-        .iter()
-        .enumerate()
-        .map(|(index, alignment)| {
-            Ok(Seq2SeqTokenTime {
-                token_id: alignment.token_id,
-                center_seconds: cross_attention_center_seconds(&alignment.frame_probs, duration)?,
-                probability: probabilities_aligned.then(|| generated_probabilities[index]),
-            })
-        })
-        .collect::<Result<Vec<_>, WhisperGgmlExecutorError>>()?;
-    seq2seq_word_timestamps_from_token_times(
-        &token_times,
-        0.0,
-        duration,
-        BuiltinDecodePolicySeq2SeqTextPostprocessKind::Identity,
-        &|token_ids| tokenizer.decode_text_token_ids(token_ids),
-        MIDPOINT_BOUNDARY_FRACTION,
-        NO_ONSET_LEAD,
-        f32::INFINITY,
-        f32::INFINITY,
-        f32::INFINITY,
-    )
-    .map_err(
-        |error| WhisperGgmlExecutorError::DecoderInvalidTokenDecode {
-            reason: format!("whisper cross-attention word timestamp token decode failed: {error}"),
-        },
-    )
-}
-
-fn cross_attention_center_seconds(
-    frame_probs: &[f32],
-    audio_duration_seconds: f32,
-) -> Result<f32, WhisperGgmlExecutorError> {
-    if frame_probs.is_empty() || audio_duration_seconds <= 0.0 {
-        return Ok(0.0);
-    }
-    let mut weighted_frame = 0.0_f32;
-    let mut total = 0.0_f32;
-    for (frame_index, prob) in frame_probs.iter().copied().enumerate() {
-        if !prob.is_finite() {
-            return Err(WhisperGgmlExecutorError::DecoderGraphExecutionFailed {
-                reason:
-                    "whisper cross-attention word timestamp probabilities contain non-finite values"
-                        .to_string(),
-            });
-        }
-        let prob = prob.max(0.0);
-        weighted_frame += (frame_index as f32 + 0.5) * prob;
-        total += prob;
-    }
-    if total <= 0.0 || !total.is_finite() {
-        return Ok(0.0);
-    }
-    let center_frame = weighted_frame / total;
-    Ok(
-        (center_frame / frame_probs.len() as f32 * audio_duration_seconds)
-            .clamp(0.0, audio_duration_seconds),
-    )
 }
 
 fn small_float_cpu_decoder(
@@ -4560,6 +4490,7 @@ fn run_whisper_decode_loop(
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<&crate::api::backend::UnstableDecodeTextObserver>,
     reuse_mode: GgmlDecodeReuseMode,
+    word_audio_rms_frames: Option<&[f32]>,
 ) -> Result<WhisperExecutionOutput, WhisperGgmlExecutorError> {
     let WhisperEncoderPreludeOutput {
         runner_id,
@@ -4782,35 +4713,48 @@ fn run_whisper_decode_loop(
             &encoder_summary,
         )
     })?;
-    if decode.text.trim().is_empty() {
-        return Err(WhisperGgmlExecutorError::DecoderInvalidTokenDecode {
-            reason: format!(
-                "{prelude_summary}; {encoder_summary}; tokenizer decode produced empty text"
-            ),
-        });
-    }
     let text = decode.text.trim().to_string();
-    let words = match word_timestamp_mode {
-        WhisperWordTimestampMode::Off => Vec::new(),
-        WhisperWordTimestampMode::CrossAttention => whisper_cross_attention_word_timestamps(
-            tokenizer,
-            &step_runner.token_alignments,
-            &decode.generated_probabilities,
-            audio_duration_seconds,
-        )?,
-        WhisperWordTimestampMode::PostHocAnchors => seq2seq_word_timestamps_from_generated_tokens(
-            &decode.generated_tokens,
-            &decode.generated_probabilities,
-            0.0,
-            audio_duration_seconds.max(0.0),
-            BuiltinDecodePolicySeq2SeqTextPostprocessKind::Identity,
-            &|token_ids| tokenizer.decode_text_token_ids(token_ids),
-        )
-        .map_err(
-            |error| WhisperGgmlExecutorError::DecoderInvalidTokenDecode {
-                reason: format!("whisper post-hoc word anchor token decode failed: {error}"),
-            },
-        )?,
+    // A decode that emitted only special/timestamp tokens (or stopped
+    // immediately) said nothing: that is an honest empty result for a silent
+    // or non-speech window, not a decode failure. Longform callers rely on
+    // this -- an empty slice is dropped by the assembler and the run
+    // continues, with `stop_reason` carried as a decode truncation. The
+    // pre-merge executor behaved this way; erroring here aborted the whole
+    // recording on one silent slice. Word-timestamp folding is skipped: a
+    // timestamp-only alignment has no content words to place.
+    let words = if text.is_empty() {
+        Vec::new()
+    } else {
+        match word_timestamp_mode {
+            WhisperWordTimestampMode::Off => Vec::new(),
+            WhisperWordTimestampMode::CrossAttention => {
+                whisper_cross_attention_word_timestamps(
+                    tokenizer,
+                    &step_runner.token_alignments,
+                    &decode.generated_probabilities,
+                    audio_duration_seconds,
+                    word_audio_rms_frames,
+                )?
+                .0
+            }
+            WhisperWordTimestampMode::PostHocAnchors => {
+                seq2seq_word_timestamps_from_generated_tokens(
+                    &decode.generated_tokens,
+                    &decode.generated_probabilities,
+                    0.0,
+                    audio_duration_seconds.max(0.0),
+                    BuiltinDecodePolicySeq2SeqTextPostprocessKind::Identity,
+                    &|token_ids| tokenizer.decode_text_token_ids(token_ids),
+                )
+                .map_err(|error| {
+                    WhisperGgmlExecutorError::DecoderInvalidTokenDecode {
+                        reason: format!(
+                            "whisper post-hoc word anchor token decode failed: {error}"
+                        ),
+                    }
+                })?
+            }
+        }
     };
     let segments = Segment::from_timed_words(&text, audio_duration_seconds.max(0.0), words);
     let carry_prompt_token_ids =

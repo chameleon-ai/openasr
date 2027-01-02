@@ -1078,9 +1078,13 @@ fn family_policy_is_independent_of_process_and_package_identity() {
         // unset or malformed, so no shipped policy depends on the process
         // environment; digest, model-id and provider-name parsing stay
         // banned for the family.
+        // whisper's DTW timing module likewise keeps documented
+        // OPENASR_WHISPER_DTW_* measurement knobs with the served constants
+        // as defaults.
         let environment_exempt = path
             .components()
-            .any(|component| component.as_os_str() == "nemotron_transcribe");
+            .any(|component| component.as_os_str() == "nemotron_transcribe")
+            || path.ends_with("whisper/dtw_word_timestamps.rs");
         if (!environment_exempt && !syntax.environment_access.is_empty())
             || !syntax.package_digests.is_empty()
             || !syntax.model_id_literals.is_empty()

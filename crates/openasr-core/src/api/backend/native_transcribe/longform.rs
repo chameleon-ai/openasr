@@ -315,6 +315,8 @@ fn apply_longform_safety_policy(
 ) {
     apply_invocation_span_longform_policy(model_architecture, options, provenance);
     apply_conservative_seq2seq_longform_safety_policy(model_architecture, options, provenance);
+    apply_dtw_buffer_absolute_longform_no_padding_policy(model_architecture, options, provenance);
+    apply_preferred_longform_window_policy(model_architecture, options, provenance);
     apply_encoder_attention_span_longform_safety_policy(model_architecture, options, provenance);
 }
 
@@ -411,6 +413,101 @@ fn apply_conservative_seq2seq_longform_safety_policy(
             CONSERVATIVE_SEQ2SEQ_LONGFORM_MAX_CHUNK_SECONDS
         ));
     }
+}
+
+/// Zeroes slice padding for families whose word timestamps are computed
+/// from a buffer-relative alignment (cross-attention/DTW fold): padding
+/// shifts every word's absolute time. Families that timestamp from token
+/// or alignment times (CTC, forced alignment) are padding-invariant and
+/// leave the flag `false`. Only ever narrows, so it composes with the
+/// invocation-span cap above.
+fn apply_dtw_buffer_absolute_longform_no_padding_policy(
+    model_architecture: &str,
+    options: &mut crate::LongFormOptions,
+    provenance: &mut Vec<String>,
+) {
+    let Some(descriptor) =
+        OpenAsrArchitectureRegistry::with_builtins().find_by_model_architecture(model_architecture)
+    else {
+        return;
+    };
+    if !descriptor.dtw_word_times_buffer_sensitive() {
+        return;
+    }
+    if options.padding_seconds > 0.0 {
+        options.padding_seconds = 0.0;
+        provenance.push("core.native.longform.policy:whisper-xattn-dtw-no-padding".to_string());
+    }
+}
+
+/// Narrows the longform *target* window to the family's preferred quality
+/// window, when it declares one (see
+/// [`OpenAsrExecutionContract::preferred_longform_window_seconds`]).
+///
+/// Today only whisper declares one (27s). That window is a *quality* bound,
+/// distinct from the architectural ceiling: the 30s figure is whisper's hard
+/// fail-closed envelope, whereas 27s is the point below which whisper's
+/// greedy decode reliably *completes* a 30s-class window instead of bailing
+/// soft, repetitive speech to no-speech or tripping the degenerate-repeat
+/// guard. The ceiling is kept as `max_chunk_seconds`: it is the value
+/// `apply_invocation_span_longform_policy` already clamped it to, so the
+/// target can never widen past the crash boundary, and the retained head
+/// room lets a silence-aware cut grow *toward* the ceiling to land in a
+/// natural pause. The mode is pinned to the energy planner family
+/// ([`LongFormMode::EnergyAuto`]) for the same reason the
+/// `ScopedSlices` policy pins to `Energy`: the fixed grid `Auto` would elect
+/// cuts blind to the audio, while the energy planner's cuts honor the pause
+/// preference order (and, for `EnergyAuto` only, the packed elision path
+/// stays available for music-bed recordings).
+fn apply_preferred_longform_window_policy(
+    model_architecture: &str,
+    options: &mut crate::LongFormOptions,
+    provenance: &mut Vec<String>,
+) {
+    let Some(preferred) = OpenAsrArchitectureRegistry::with_builtins()
+        .find_by_model_architecture(model_architecture)
+        .and_then(|descriptor| descriptor.preferred_longform_window_seconds())
+    else {
+        return;
+    };
+    let requested = preferred.min(options.max_chunk_seconds);
+    if let Some(window) = apply_preferred_longform_window(options, requested) {
+        provenance.push(format!(
+            "core.native.longform.policy:whisper-window={window}"
+        ));
+    }
+    if !matches!(options.mode, LongFormMode::EnergyAuto) {
+        options.mode = LongFormMode::EnergyAuto;
+        provenance
+            .push("core.native.longform.policy:preferred-window-mode=energy_auto".to_string());
+    }
+}
+
+/// Set the longform *target* chunk to the family's preferred quality
+/// `requested` seconds, or `None` when the options already sit there (so a
+/// request at the current value is a no-op). Only narrows the target, never
+/// the ceiling: `max_chunk_seconds` stays at whatever the safety caps
+/// installed ahead of it (the caller clamps `requested` to that ceiling, so
+/// the target can never go past the hard bound), preserving the head room a
+/// silence-aware cut needs to grow to a pause.
+fn apply_preferred_longform_window(
+    options: &mut crate::LongFormOptions,
+    requested: f32,
+) -> Option<f32> {
+    let mut changed = false;
+    if (options.chunk_seconds - requested).abs() > f32::EPSILON {
+        options.chunk_seconds = requested;
+        changed = true;
+    }
+    if options.max_chunk_seconds < requested {
+        options.max_chunk_seconds = requested;
+        changed = true;
+    }
+    if options.min_chunk_seconds > requested {
+        options.min_chunk_seconds = requested;
+        changed = true;
+    }
+    if changed { Some(requested) } else { None }
 }
 
 /// Caps longform chunking to the architecture's declared

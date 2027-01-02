@@ -1,4 +1,5 @@
 pub(crate) mod capacity;
+mod dtw_word_timestamps;
 mod ggml_decoder_graph;
 mod ggml_decoder_weights;
 mod ggml_encoder_graph;

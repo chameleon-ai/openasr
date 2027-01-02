@@ -909,6 +909,15 @@ pub(crate) struct OpenAsrExecutionContract {
     pub speaker_segmentation: SpeakerSegmentationSource,
     /// Source of usable word anchors for transcript/speaker attribution.
     pub word_timestamp_source: WordTimestampSource,
+    /// Preferred longform *target* window in seconds, when the family has a
+    /// measured quality window below its hard invocation ceiling. Only ever
+    /// narrows the target chunk; the ceiling stays in force.
+    pub preferred_longform_window_seconds: Option<f32>,
+    /// Whether word timestamps are computed from a buffer-relative alignment
+    /// (cross-attention/DTW fold) whose placement shifts with slice padding.
+    /// Such families get zero padding so a padded slice cannot bias every
+    /// word's absolute time.
+    pub dtw_word_times_buffer_sensitive: bool,
     pub longform_slice_shape: OpenAsrLongformSliceShape,
     pub default_file_policy: Option<DefaultFilePolicy>,
     pub(crate) invocation_span: OpenAsrInvocationSpan,
@@ -1063,6 +1072,16 @@ impl OpenAsrArchitectureDescriptor {
             OpenAsrEncoderAttentionSpan::FixedWindow
             | OpenAsrEncoderAttentionSpan::LocalChunked => None,
         }
+    }
+
+    /// The family's preferred longform target window, if it declares one.
+    pub(crate) fn preferred_longform_window_seconds(self) -> Option<f32> {
+        self.execution_contract.preferred_longform_window_seconds
+    }
+
+    /// Whether this family's word timestamps are buffer-relative.
+    pub(crate) fn dtw_word_times_buffer_sensitive(self) -> bool {
+        self.execution_contract.dtw_word_times_buffer_sensitive
     }
 
     #[cfg(test)]
@@ -1880,6 +1899,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeApproximate,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: true,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
@@ -1973,6 +1994,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // Word timestamps come from the model's own CTC and word-boundary
             // heads (models::cohere_v2::alignment), not a generic forced aligner.
             word_timestamp_source: WordTimestampSource::Native,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: Some(crate::models::cohere_v2::longform::DEFAULT_FILE_POLICY),
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
@@ -2043,6 +2066,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::Native,
+            preferred_longform_window_seconds: Some(27.0),
+            dtw_word_times_buffer_sensitive: true,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 30.0 },
@@ -2112,6 +2137,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeApproximate,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: Some(crate::models::qwen::rumble::DEFAULT_FILE_POLICY),
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
@@ -2200,6 +2227,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::Native,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
@@ -2269,6 +2298,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::FrameSyncAppend,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeEmission,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
@@ -2349,6 +2380,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // emitting per-word speaker ids through the same CTC alignment pass.
             speaker_segmentation: SpeakerSegmentationSource::InDecoder,
             word_timestamp_source: WordTimestampSource::Native,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::ScopedSlices {
                 // Onboarding plumbing: one named constant drives the whole
@@ -2444,6 +2477,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::FrameSyncAppend,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeEmission,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
@@ -2525,6 +2560,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeApproximate,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
@@ -2607,6 +2644,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
@@ -2687,6 +2726,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
@@ -2752,6 +2793,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
@@ -2829,6 +2872,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 40.0 },
@@ -2904,6 +2949,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 40.0 },
@@ -2984,6 +3031,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 30.0 },
@@ -3049,6 +3098,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
             speaker_segmentation: SpeakerSegmentationSource::InDecoder,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             // Product invocation envelope: ordinary VAD slicing aims at 30s and
             // may stretch to 60s to reach a clean cut. Recordings at or below 60s
             // decode whole. This bound is machine-independent, so a recording has
@@ -3168,6 +3219,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // hand-rolled argmax loop.
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             // External families ride the shared generic longform window (slices
             // are never their own speaker scope). This is not the whole-recording
             // single-prompt `ScopedSlices` case (only moss-transcribe-diarize is),

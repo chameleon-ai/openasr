@@ -147,6 +147,8 @@ pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescript
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::Native,
+            preferred_longform_window_seconds: None,
+            dtw_word_times_buffer_sensitive: false,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             default_file_policy: None,
             // Long audio goes through the shared pipeline segmentation in
